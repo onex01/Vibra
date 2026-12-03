@@ -277,11 +277,29 @@ pub fn read_file(name: &str) -> Result<Vec<u8>, FsError> {
 /// Нужно для `cp`/`mv`: раньше они читали файл целиком, и копирование
 /// крупного лога на реальной машине исчерпывало кучу.
 pub fn copy_file(source: &str, dest: &str) -> Result<u64, FsError> {
-    let mut src = open_file(source)?;
+    copy_file_inner(source, dest, false)
+}
+
+/// Скопировать для `mv`, сохранив замену существующих файлов в RamFS.
+pub fn copy_for_move(source: &str, dest: &str) -> Result<u64, FsError> {
+    copy_file_inner(source, dest, true)
+}
+
+fn copy_file_inner(source: &str, dest: &str, replace_existing: bool) -> Result<u64, FsError> {
     let path = resolve_path(&get_current_dir(), dest);
+    let mut src = open_file(source)?;
+    if replace_existing && resolve_path(&get_current_dir(), source) == path {
+        return Err(FsError::InvalidPath);
+    }
 
     let mut dst: Box<dyn File> = match vfs_create(&path) {
         Ok(file) => file,
+        Err(FsError::AlreadyExists) if replace_existing => {
+            // RamFS не пересоздаёт файлы через create, в отличие от FAT32.
+            // Удаляем только файл, не каталог, и только после открытия источника.
+            vfs_remove(&path)?;
+            vfs_create(&path)?
+        }
         Err(FsError::NotFound) => {
             let mut ramfs = ROOT_RAMFS.lock();
             let _ = ramfs.remove(&path);

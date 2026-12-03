@@ -1,8 +1,8 @@
 # Vibra Kernel — статус проекта
 
-**Версия:** `0.2.0-rc.25.7` «Foundation RC25.7»
-**Поддерживаемая архитектура:** только `x86_64-unknown-none`  
-**Загрузка:** Limine через UEFI; QEMU — основная тестовая среда
+- **Версия:** `0.2.0-rc.25.8` «Foundation RC25.8»
+- **Архитектура сборки:** только `x86_64-unknown-none`
+- **Загрузка:** Limine через UEFI; QEMU — основная тестовая среда
 
 ## Назначение
 
@@ -13,18 +13,20 @@ Vibra Kernel — экспериментальное ядро на Rust `no_std`,
 
 ## Подтверждённое и экспериментальное
 
-Подтверждено только прохождение компиляции и QEMU-путь, когда он явно
-зафиксирован тестом. Наличие исходного файла не является поддержкой железа.
+QEMU подтверждает только сценарий, который проверяет тест. Результаты на
+физических машинах фиксируются отдельно в [журнале прогонов](verified-hardware.md).
+Найденные статически дефекты и блокеры финального `0.2.0` — в
+[аудите rc.25.7](known-issues.md).
 
-| Подсистема | Состояние 0.2.0-rc.25.7 |
+| Подсистема | Состояние 0.2.0-rc.25.8 |
 |---|---|
 | Limine, serial, framebuffer | базовый x86_64 boot path |
 | PMM, heap, paging/VMM | экспериментально, требуется стресс на железе |
 | PS/2, PIC/PIT, GDT/IDT | базовый диагностический путь |
 | PCI/ACPI | инвентаризация и частичная инициализация |
-| AHCI/IDE/NVMe/ATAPI, FAT32/ext2/3/4/NTFS/exFAT/ISO9660 | AHCI + IDE + NVMe + ATAPI CD + block layer + MBR/EBR/GPT + mount/umount/sync; FAT32 rw для `VIBRALOG`, ext/NTFS/exFAT ro (ext4: extents/64bit) в QEMU |
-| xHCI/UHCI/HID/storage | lifecycle, HID boot keyboard, BOT+SCSI mass storage и hotplug в QEMU; UHCI — клавиатура |
-| EHCI (USB 2.0) | lifecycle, mass storage и hotplug в QEMU; на реальном железе не подтверждён |
+| AHCI/IDE/NVMe/ATAPI, FAT32/ext2/3/4/NTFS/exFAT/ISO9660 | MBR/EBR/GPT и монтирование; запись через shell — экспериментальный FAT32 `rw`. `sync` не подтверждает сохранность. Остальные дисковые ФС read-only |
+| xHCI / UHCI | HID boot keyboard в QEMU; BOT-накопители и hotplug — через xHCI, не UHCI. На T450 флешка видна на xHCI с rc.25.4; надёжная запись не подтверждена |
+| EHCI (USB 2.0) | BOT-накопители и hotplug в QEMU; на T450 в rc.25.1 перечислен внутренний хаб, работа накопителя через EHCI не подтверждена |
 | e1000/RTL8139, IPv4/ICMP | QEMU-ориентированный прототип, без DHCP/TCP |
 | ARM64 / Orange Pi Zero 3 | не поддерживается |
 
@@ -46,7 +48,7 @@ Vibra Kernel — экспериментальное ядро на Rust `no_std`,
 | `make ro-mount-test` | FAT32 read-only по умолчанию; запись только с `rw` |
 | `make bad-fs-test` | повреждённые ФС не роняют ядро |
 | `make fs-test` | FAT32/ext2/ext4/NTFS read-only + MBR-раздел через shell по serial |
-| `make big-fs-test` | NTFS 2 ТБ, GPT выше 2 ТБ, MBR на 4Kn, exFAT и LABEL= |
+| `make big-fs-test` | NTFS 2 ТБ, GPT выше 2 ТБ, MBR на NVMe 4Kn, exFAT и LABEL= |
 | `make iso-test` | ISO9660 с CD-ROM через ATAPI: Joliet/Rock Ridge, подкаталог |
 | `make boot-log-test` | запись `/VIBRA.LOG` на `VIBRALOG` и инкрементальный flush |
 | `make debug-image-test` | три раздела USB debug-образа и запись `/VIBRA.LOG` |
@@ -78,13 +80,12 @@ Vibra Kernel — экспериментальное ядро на Rust `no_std`,
 между шагами не действует. Пакеты `rustup`/`rust`/`cargo` из apt или dnf для
 сборки не подходят.
 
-В CI выполняются `doctor`, `setup`, бюджеты предупреждений, `smoke`,
-`clock-test`, `ramfs-test`, `ro-mount-test`, `bad-fs-test`, `keyboard-test`,
-`fs-test`, `vktst-test`, сборка и загрузка debug-образов с тремя разделами,
-сборка ISO и его загрузка в UEFI/BIOS, сборка GPT/ESP-образа и его загрузка в
-QEMU/OVMF, panic/page-fault отчёты и матрица последовательных загрузок
-(10 по умолчанию, `workflow_dispatch` → `boot_iterations`). Логи QEMU
-выкладываются артефактом `qemu-logs` даже при падении.
+В CI есть проверки загрузки, ФС, NVMe, xHCI hotplug, клавиатур, `vktst`,
+ISO/USB-образов и отчётов panic/page fault. Матрица последовательных
+загрузок выполняет 10 итераций по умолчанию (`workflow_dispatch` →
+`boot_iterations`). Логи QEMU выкладываются артефактом `qemu-logs` даже при
+падении. Разница между локальными целями и CI, а также границы проверок —
+в [testing.md](testing.md#что-проверяет-kernel-ci).
 
 Релиз собирается `.github/workflows/release.yml` по тегу `v*`: release/debug
 ISO, UEFI/USB образы, `SHA256SUMS` и GitHub Release. Подробности —
@@ -105,12 +106,16 @@ ISO, UEFI/USB образы, `SHA256SUMS` и GitHub Release. Подробност
 - `hardware/README.md` — как снять паспорт железа под Linux (`scripts/hw-probe.sh`).
 - `hardware/matrix.md` — сводная таблица тестовых машин.
 - `usb_and_boot.md` — QEMU/UEFI-процедуры и статус USB.
-- `roadmap.md` — измеримые критерии версий.
+- [Статический аудит и известные дефекты](known-issues.md) — приоритеты,
+  ссылки на код, покрытие и план физических прогонов.
+- [Дорожная карта](roadmap.md) — блокеры `0.2.0` и последующие этапы.
 - `usb_progress.md` — инженерные заметки: xHCI/UHCI/storage/EHCI.
 
 ## Версионирование
 
 Единственная публичная версия — версия ядра. До `0.5.0` minor-версии отражают
 достигнутые проверяемые hardware milestones, а не количество файлов или
-демонстраций. `0.2.0-rc.25.7` — prerelease Foundation; финальный `0.2.0` ждёт
-закрытия `rc.25.2`–`rc.30`, CI, QEMU boot matrix и проверки на реальном x86_64.
+демонстраций. `0.2.0-rc.25.8` — prerelease Foundation; финальный `0.2.0` ждёт
+[закрытия блокеров и приёмки](roadmap.md#020-финал--критерии) в CI, QEMU и на
+реальном x86_64. Нативные C/C++-приложения, пакеты и Linux ABI — отдельные
+будущие этапы, а не критерии этого релиза.

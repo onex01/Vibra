@@ -28,7 +28,7 @@ vktst help            краткая справка
 | `fs` | корневой RamFS, `/proc`, запись/чтение `/tmp/vktst-probe.txt`, список монтирований |
 | `disk` | блочные устройства, разделы, `fs_type`, счётчики I/O |
 | `net` | MAC/IP и счётчики RX/TX |
-| `kernel` | версия, число devices/drivers/modules |
+| `kernel` | версия и счётчики devices/drivers/modules; PASS требует только `modules > 0`, не проверяет перечисление и завершение драйверов |
 | `log` | `/var/log/boot.log` и состояние USB-приёмника |
 
 ## Отчёт

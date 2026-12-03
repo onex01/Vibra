@@ -12,7 +12,7 @@
 | `make smoke` | UEFI boot, маркеры boot-пути, prompt, heartbeat | qemu, mtools |
 | `make clock-test` | `date`, `uptime`, `diag timer`, `/proc/uptime`, `ls /` | qemu, mtools |
 | `make ramfs-test` | корневой RamFS: `ls`, запись, `hostname`, `/var/log/boot.log`, heap stress | qemu, mtools |
-| `make ro-mount-test` | FAT32 read-only по умолчанию, запись только с `rw` | qemu, mtools, dosfstools |
+| `make ro-mount-test` | FAT32 read-only по умолчанию, запись с `rw`, сохранность назначения `mv` при отсутствующем источнике | qemu, mtools, dosfstools, python3 |
 | `make bad-fs-test` | битые FAT32/ext2/NTFS/MBR не роняют ядро | qemu, python3 |
 | `make nvme-test` | NVMe Identify/queues, 32K-кластеры, файл 200K, `diag heap-check` | qemu, mtools |
 | `make build-script-test` | `./build.sh`: таблица команд, меню, соответствие командам CI, существование make-целей | bash, make |
@@ -23,7 +23,7 @@
 | `make ehci-test` | EHCI (USB 2.0): USB2-диск, монтирование, чтение, hotplug | qemu, mtools |
 | `make boot-log-test` | запись `/VIBRA.LOG` на раздел `VIBRALOG` и инкрементальный flush | qemu, mtools |
 | `make iso-test` | ISO9660 с CD-ROM (ATAPI), Joliet/Rock Ridge, подкаталог | qemu, genisoimage |
-| `make big-fs-test` | NTFS 2 ТБ, GPT-раздел за 2 ТБ, MBR на 4Kn, exFAT по метке, FAT16-диагностика | qemu, ntfs-3g, mtools, python3 |
+| `make big-fs-test` | NTFS 2 ТБ, GPT-раздел за 2 ТБ, MBR на NVMe 4Kn, exFAT по метке, FAT16-диагностика | qemu, ntfs-3g, mtools, python3 |
 | `make shell-test` | Tab, история, `help`, `diag timer`, отсутствие битого prompt | qemu, mtools |
 | `make fs-test` | FAT32/ext2/ext4/NTFS read-only и MBR-раздел | qemu, mtools, e2fsprogs, ntfs-3g, util-linux |
 | `make vktst-test` | `vktst run all`, `free`, `top -b`, `tree` из `/proc` | qemu, mtools |
@@ -34,7 +34,7 @@
 | `make iso-smoke` | загрузка гибридного ISO в UEFI и BIOS | qemu, xorriso, OVMF, SeaBIOS |
 | `BOOT_ITERATIONS=10 python3 scripts/qemu-boot-matrix.py` | повторяемость загрузки | qemu, python3 |
 
-Полный прогон перед релизом:
+Расширенный локальный прогон перед релизом (не список шагов CI):
 
 ```sh
 ./build.sh doctor
@@ -51,6 +51,7 @@ make check
 ./build.sh usb3-test
 ./build.sh usb-storage-test
 ./build.sh ehci-test
+./build.sh boot-log-test
 ./build.sh noserial-test
 ./build.sh build-script-test
 ./build.sh serial-input-test
@@ -72,6 +73,32 @@ BOOT_ITERATIONS=100 python3 scripts/qemu-boot-matrix.py
 `BAD_FS_TEST_TIMEOUT`, `NVME_TEST_TIMEOUT`, `BIG_FS_TEST_TIMEOUT`,
 `SHELL_TEST_TIMEOUT`, `FS_TEST_TIMEOUT`, `KEYBOARD_TEST_TIMEOUT`.
 
+## Что проверяет Kernel CI
+
+Источник — [kernel.yml](../.github/workflows/kernel.yml). Среди проверок:
+
+- `fs-test` сверяет маркеры в общем логе, но не подтверждает отдельным
+  маркером чтение после повторного `mount`; `sync: done` не проверяет сброс
+  кэша. `ro-mount-test` проверяет хеш RO-образа и читает RW-копию с хоста.
+  Счётчик свободных кластеров FSInfo в этой фикстуре помечен как неизвестный:
+  проверка не покрывает его обновление при освобождении кластеров.
+- `bad-fs-test` пробует в том числе MBR-раздел без ФС *внутри* диска;
+  это не проверка доступа за границу раздела. `big-fs-test` не покрывает
+  SATA 4Kn, а `iso-test` не перечисляет большой каталог ATAPI.
+- `usb3-test` проверяет одно переподключение xHCI после `umount`.
+  Отдельных шагов `usb-storage-test`, `ehci-test`, `boot-log-test`,
+  `noserial-test` и `serial-input-test` в Kernel CI нет.
+- Kernel CI по умолчанию запускает boot matrix на 10 загрузок, для
+  приёмки нужно 100. Матрица требует ранний serial-маркер, VMM и
+  heartbeat, а не приглашение shell (`smoke` проверяет его отдельно).
+- Тесты debug-образов читают файл лога с образа. Тесты panic/fault
+  проверяют отчёт при диагностическом вызове, не отказ контроллера
+  и не изоляцию пользовательских процессов.
+
+Проверки, которые ещё нужны для приёмки, перечислены в
+[статическом аудите](known-issues.md) и
+[чек-листе 0.2.0](roadmap.md#020-финал--критерии).
+
 ## exFAT-фикстура
 
 `mkfs.exfat` умеет только форматировать том, а положить в него файлы без
@@ -92,7 +119,8 @@ root и loop-устройства нечем. Поэтому `scripts/mk-exfat-f
 - `diag heap-test` показывает утечку;
 - `diag heap-check` находит битый заголовок free-list;
 - `diag heap-big 12` не может вырастить кучу (`heap-big: FAILED`);
-- `cat` файла больше 2 МиБ падает в OOM вместо потокового вывода;
+- `cat` падает в OOM на большом файле. Это известный пробел для FAT32
+  и ext2/3/4, а не гарантия, которую уже проверяет CI;
 - `vktst run all` показывает `failed`;
 - debug-образ не находит `VIBRALOG` или `/VIBRA.LOG` пуст;
 - `tree` без аргумента начинает с `/` вместо текущего каталога.
@@ -107,5 +135,6 @@ root и loop-устройства нечем. Поэтому `scripts/mk-exfat-f
 4. После загрузки выполнить `diag hw`, `diag timer`, `diag keyboard`,
    `date`, `uptime`, `ls /`, `mount` и сохранить лог (`log`, `/var/log/boot.log`).
 
-Результаты и модель машины/прошивки стоит фиксировать в отдельном файле
-`docs/verified-hardware.md` (шаблон можно добавить при первом прогоне).
+Результаты записывайте по [шаблону физического прогона](verified-hardware.md#шаблон-для-новой-машины).
+Для накопителей разделяйте обнаружение, чтение, запись, сброс и повторное
+чтение; используйте [физическую матрицу](known-issues.md#физическая-приёмка).

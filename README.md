@@ -3,7 +3,7 @@
 <p align="center"><b>Экспериментальное x86_64-ядро на Rust</b></p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.2.0--rc.25.7--Foundation-blue?style=flat-square" alt="Version"/>
+  <img src="https://img.shields.io/badge/version-0.2.0--rc.25.8--Foundation-blue?style=flat-square" alt="Version"/>
   <img src="https://img.shields.io/badge/target-x86__64-orange?style=flat-square" alt="Target"/>
   <img src="https://img.shields.io/badge/Rust-no__std-red?style=flat-square" alt="Rust"/>
   <img src="https://img.shields.io/badge/license-MIT-yellow?style=flat-square" alt="License"/>
@@ -13,15 +13,15 @@
 
 Vibra — **не операционная система и не готовый дистрибутив**. Это раннее
 монолитное ядро для x86_64, разрабатываемое для освоения bare-metal Rust и
-достижения устойчивой работы на реальном оборудовании. Версия `0.2.0-rc.25.7`
+достижения устойчивой работы на реальном оборудовании. Версия `0.2.0-rc.25.8`
 обозначает prerelease этапа Foundation; API, структура репозитория и форматы образов могут
 меняться без обратной совместимости.
 
 Текущая цель — надёжный запуск с UEFI/Limine, диагностика через serial и
 framebuffer, безопасная память, прерывания, PCI, блочное I/O и базовые
 устройства. Desktop, приложения, скриптовый язык и пользовательская среда не
-являются целями текущего релиза. ARM64 будет начат только после выполнения
-критериев `0.5.0` на реальном x86_64-железе.
+являются целями текущего релиза. ARM64 — отдельный этап после стабилизации
+x86_64, см. [дорожную карту](docs/roadmap.md).
 
 Во время загрузки serial-лог также отображается на Limine framebuffer и
 остаётся на экране после перехода в shell; отдельный ASCII-баннер отключён.
@@ -33,17 +33,16 @@ framebuffer, безопасная память, прерывания, PCI, бл�
 - PMM, heap и экспериментальный VMM;
 - PS/2-клавиатура, ACPI и PCI-инвентаризация;
 - AHCI/NVMe/ATAPI (CD), IDE/PATA, e1000/RTL8139, xHCI и UHCI (USB 1.1);
-- FAT32 (rw для `VIBRALOG`), ext2/3/4 (ro, включая extents и 64bit),
+- FAT32 (экспериментальный `rw`), ext2/3/4 (ro, включая extents и 64bit),
   NTFS (ro), exFAT (ro, включая contiguous-файлы и FAT-цепочки) и ISO9660
   на CD/DVD (ro, Joliet/Rock Ridge);
 - RAM-файловая система, встроенная shell, `vktst` и `disks` для диагностики.
 
-Это не подтверждает работу соответствующих драйверов на реальном железе.
-В частности, OHCI, автомонтирование дисков, DHCP/TCP и ARM64 не реализованы;
-HID boot keyboard, UHCI-клавиатура, USB-накопители на xHCI и EHCI работают в
-QEMU (`make keyboard-test`, `make uhci-test`, `make usb-storage-test`,
-`make ehci-test`), но на физическом железе подтверждены не для всех платформ.
-Подробности и критерии готовности — в [roadmap](docs/roadmap.md).
+OHCI, автомонтирование дисков, DHCP/TCP и ARM64 не реализованы. Тесты QEMU
+покрывают HID-клавиатуры (`make keyboard-test`, `make uhci-test`) и
+USB-накопители на xHCI/EHCI (`make usb-storage-test`, `make ehci-test`).
+Физические результаты — отдельно в [журнале прогонов](docs/verified-hardware.md),
+блокеры и критерии готовности — в [дорожной карте](docs/roadmap.md).
 
 ## Быстрый старт
 
@@ -172,10 +171,12 @@ sudo dnf install make qemu-system-x86 mtools dosfstools wget tar xz-utils xorris
 Образ USB — экспериментальный. Не записывайте его на единственный носитель с
 данными и не тестируйте операции записи драйверов на ценных дисках.
 
-Монтирование дисков по умолчанию **read-only**. Запись включается только явным
-аргументом: `mount /mnt fat32 sda1 rw`. ext2/3/4, NTFS, exFAT и ISO9660
-остаются read-only:
-драйверы не поддерживают запись. Boot-лог пишется на FAT32-раздел `VIBRALOG`.
+Монтирование дисков по умолчанию **read-only**. Для записи через shell нужен
+явный `rw` на FAT32; ext2/3/4, NTFS, exFAT и ISO9660 остаются read-only.
+Файловый приёмник журналов работает отдельно от `mount`: ищет `VIBRALOG`,
+а после загрузки может выбрать другой FAT32-том с ядром или EFI-загрузчиком.
+`sync` и `umount` не гарантируют сохранность записи. Подробнее — в
+[статическом аудите](docs/known-issues.md).
 
 Имена образов содержат дату и версию, например
 `vibra_2026-10-31_0.2.0-rc.25.iso` и
@@ -217,6 +218,7 @@ docs/      актуальные ограничения, архитектура �
 - [Сборка и релиз](docs/release.md)
 - [USB и загрузка](docs/usb_and_boot.md)
 - [Тестовые машины](docs/hardware/matrix.md)
+- [Статический аудит и известные дефекты](docs/known-issues.md)
 - [Дорожная карта](docs/roadmap.md)
 - [Changelog](CHANGELOG.md)
 
