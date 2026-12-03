@@ -5,7 +5,7 @@
 Единственный источник версии — `kernel/src/version.rs`:
 
 ```rust
-pub const KERNEL_VERSION: &str = "0.2.0-rc.25.8";
+pub const KERNEL_VERSION: &str = "0.2.0-rc.25.9";
 pub const KERNEL_CODENAME: &str = "Foundation RC25.7";
 ```
 
@@ -137,11 +137,11 @@ make check
 ./build.sh smoke
 ./build.sh fs-test
 git add -A
-git commit -m "release: 0.2.0-rc.25.8"
+git commit -m "release: 0.2.0-rc.25.9"
 git push origin main      # этого достаточно: тег и релиз создаст CI
 ```
 
-Тег можно поставить и руками (`git tag v0.2.0-rc.25.8 && git push --tags`) —
+Тег можно поставить и руками (`git tag v0.2.0-rc.25.9 && git push --tags`) —
 тогда `release.yml` пересоберёт и перезальёт релиз, а не создаст дубликат.
 
 ### Что попадает в релиз

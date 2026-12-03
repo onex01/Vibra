@@ -8,6 +8,7 @@
 #   4. На хосте: COPY.TXT отсутствует, SHA256 образа не изменился.
 #   5. Повторная загрузка с `mount /mnt fat32 sdb rw` — копия появляется
 #      и остаётся неизменной после mv с отсутствующим источником.
+#   6. `touch` запрещён на RO; на RW сохраняет HELLO.TXT и создаёт EMPTY.TXT.
 #
 # Требует собранный hdd.img (`make build`) и OVMF.fd.
 set -euo pipefail
@@ -98,6 +99,10 @@ run_case() {
             send_text "mv /tmp/source /tmp/target"; send_text $'\n'; sleep 1
             send_text "mv /tmp/target /tmp/./target"; send_text $'\n'; sleep 1
             send_text "cp /tmp/target /mnt/ramfs.txt"; send_text $'\n'; sleep 1
+            send_text "touch /mnt/hello.txt"; send_text $'\n'; sleep 1
+            send_text "touch /mnt/empty.txt"; send_text $'\n'; sleep 1
+        else
+            send_text "touch /mnt/empty.txt"; send_text $'\n'; sleep 1
         fi
         send_text "ls /mnt";                send_text $'\n'; sleep 1
         echo "quit"
@@ -149,6 +154,11 @@ before_hash="$(sha256sum "$ro_img" | awk '{print $1}')"
 
 echo "==> Case 1: mount without rw (must be read-only)"
 run_case ro "$serial_ro" "mount /mnt fat32 sdb" "Read-only file system"
+if ! awk '/touch \/mnt\/empty\.txt\r?$/ { getline; if ($0 ~ /^Error: Read-only file system\r?$/) ok=1 } END { exit !ok }' "$serial_ro"; then
+    echo "ro-mount test failed: touch did not report a read-only filesystem" >&2
+    tail -n 30 "$serial_ro" >&2
+    exit 1
+fi
 
 after_hash="$(sha256sum "$ro_img" | awk '{print $1}')"
 if [[ "$before_hash" != "$after_hash" ]]; then
@@ -174,6 +184,14 @@ if ! mtype -i "$ro_img" ::/COPY.TXT | cmp -s "$hello" -; then
     exit 1
 fi
 echo "  ok: COPY.TXT written with explicit rw and preserved after failed mv"
+
+if ! grep -Fq 'Unchanged: /mnt/hello.txt' "$serial_rw" ||
+    ! grep -Fq 'Created: /mnt/empty.txt' "$serial_rw" ||
+    ! mtype -i "$ro_img" ::/EMPTY.TXT | cmp -s /dev/null - ||
+    ! mtype -i "$ro_img" ::/HELLO.TXT | cmp -s "$hello" -; then
+    echo "ro-mount test failed: touch did not create an empty file and preserve HELLO.TXT" >&2
+    exit 1
+fi
 
 if ! mtype -i "$ro_img" ::/TARGET.TXT | cmp -s "$hello" - ||
     mdir -i "$ro_img" ::/MOVE.TXT >/dev/null 2>&1; then

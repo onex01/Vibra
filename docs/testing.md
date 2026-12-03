@@ -12,7 +12,7 @@
 | `make smoke` | UEFI boot, маркеры boot-пути, prompt, heartbeat | qemu, mtools |
 | `make clock-test` | `date`, `uptime`, `diag timer`, `/proc/uptime`, `ls /` | qemu, mtools |
 | `make ramfs-test` | корневой RamFS: `ls`, запись, `hostname`, `/var/log/boot.log`, heap stress | qemu, mtools |
-| `make ro-mount-test` | FAT32 read-only по умолчанию, запись с `rw`, сохранность назначения `mv` при отсутствующем источнике | qemu, mtools, dosfstools, python3 |
+| `make ro-mount-test` | FAT32 read-only по умолчанию, запись с `rw`, сохранность назначения `mv` при отсутствующем источнике; `touch` отклоняется на RO, создаёт пустой файл и сохраняет существующий на RW | qemu, mtools, dosfstools, python3 |
 | `make bad-fs-test` | битые FAT32/ext2/NTFS/MBR не роняют ядро | qemu, python3 |
 | `make nvme-test` | NVMe Identify/queues, 32K-кластеры, файл 200K, `diag heap-check` | qemu, mtools |
 | `make build-script-test` | `./build.sh`: таблица команд, меню, соответствие командам CI, существование make-целей | bash, make |

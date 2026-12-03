@@ -248,6 +248,28 @@ pub fn create_file(name: &str) -> Result<(), FsError> {
     }
 }
 
+/// Создать отсутствующий файл, не меняя уже существующий.
+/// Возвращает true, если файл создан.
+pub fn touch_file(name: &str) -> Result<bool, FsError> {
+    fn touch(fs: &mut dyn FileSystem, path: &str) -> Result<bool, FsError> {
+        match fs.stat(path) {
+            Ok(meta) if meta.file_type == FileType::Directory => Err(FsError::IsADirectory),
+            Ok(meta) if meta.file_type == FileType::File => Ok(false),
+            Ok(_) => Err(FsError::ReadOnly),
+            Err(FsError::NotFound) => fs.create(path).map(|_| true),
+            Err(error) => Err(error),
+        }
+    }
+
+    let path = resolve_path(&get_current_dir(), name);
+    match resolve_fs(&path) {
+        Ok((_, _, true)) => Err(FsError::ReadOnly),
+        Ok((handle, target, false)) => touch(handle.lock().as_mut(), &target),
+        Err(FsError::NotFound) => touch(&mut *ROOT_RAMFS.lock(), &path),
+        Err(error) => Err(error),
+    }
+}
+
 /// Открыть файл для чтения (VFS, затем корневой RamFS).
 ///
 /// Нужен командам с потоковым чтением: `cat` читает кусками и не держит файл
