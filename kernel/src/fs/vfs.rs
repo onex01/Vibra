@@ -27,6 +27,8 @@ pub enum FsError {
     SameFile,
     Cancelled,
     CleanupFailed,
+    StagedCleanupFailed,
+    ResourceLimit,
 }
 
 impl fmt::Display for FsError {
@@ -47,6 +49,8 @@ impl fmt::Display for FsError {
             FsError::SameFile => write!(f, "Source and destination are the same file"),
             FsError::Cancelled => write!(f, "Operation cancelled"),
             FsError::CleanupFailed => write!(f, "Directory updated, failed to reclaim old clusters"),
+            FsError::StagedCleanupFailed => write!(f, "Could not reclaim unpublished clusters"),
+            FsError::ResourceLimit => write!(f, "Filesystem traversal memory limit reached"),
         }
     }
 }
@@ -165,13 +169,32 @@ pub trait PendingWrite {
     fn write(&mut self, data: &[u8]) -> Result<usize, FsError>;
     fn commit(self: Box<Self>) -> Result<(), FsError>;
     fn abort(self: Box<Self>) -> Result<(), FsError>;
+    fn commit_transfer(self: Box<Self>) -> Result<(), CommitError> {
+        self.commit().map_err(|error| CommitError::new(error, "publishing destination"))
+    }
+}
+
+#[derive(Debug)]
+pub struct CommitError {
+    pub error: FsError,
+    pub phase: &'static str,
+    pub cleanup: Option<FsError>,
+}
+
+impl CommitError {
+    pub(super) fn new(error: FsError, phase: &'static str) -> Self {
+        Self { error, phase, cleanup: None }
+    }
 }
 
 /// Трейт для файловой системы
 pub trait FileSystem: Send + Sync {
+    /// Preflight sibling names before merging into an existing directory.
+    fn check_merge_names(&self, _dir: &str, _entries: &[DirEntry]) -> Result<(), FsError> { Ok(()) }
     fn name(&self) -> &str;
     fn mount(&mut self) -> Result<(), FsError>;
     fn unmount(&mut self) -> Result<(), FsError>;
+    fn is_unavailable_usb(&self) -> bool { false }
     fn open(&self, path: &str) -> Result<Box<dyn File>, FsError>;
     /// Только создание нового файла. Существующее имя никогда не усекается.
     fn create(&mut self, path: &str) -> Result<Box<dyn File>, FsError>;
@@ -189,6 +212,10 @@ pub trait FileSystem: Send + Sync {
     fn same_file(&self, source: &str, dest: &str) -> Result<bool, FsError> {
         Ok(source == dest)
     }
+    /// Check known restrictions before a staged move writes anything to its destination.
+    fn check_move_source(&self, _path: &str) -> Result<(), FsError> { Ok(()) }
+    /// Check ownership once, before publishing the first entry of a move.
+    fn check_move_volume(&self) -> Result<(), FsError> { Ok(()) }
     fn remove(&mut self, path: &str) -> Result<(), FsError>;
     fn mkdir(&mut self, path: &str) -> Result<(), FsError>;
     fn rmdir(&mut self, path: &str) -> Result<(), FsError>;

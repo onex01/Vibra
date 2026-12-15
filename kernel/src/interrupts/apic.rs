@@ -287,8 +287,11 @@ pub fn start_periodic_timer(hz: u32) -> bool {
         lapic_write(LAPIC_TIMER_INIT, 0xFFFF_FFFF);
 
         let t0 = crate::timer::uptime_us();
-        while crate::timer::uptime_us().wrapping_sub(t0) < 10_000 {
-            core::hint::spin_loop();
+        crate::timer::sleep_ms(10);
+        if crate::timer::uptime_us().saturating_sub(t0) < 10_000 {
+            lapic_write(LAPIC_TIMER_INIT, 0);
+            println!("[APIC] LAPIC calibration clock stalled");
+            return false;
         }
 
         let remaining = lapic_read(LAPIC_TIMER_CURRENT);

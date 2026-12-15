@@ -6,6 +6,14 @@ use std::cell::Cell;
 pub use std::println;
 
 mod file_operations;
+#[path = "../../kernel/src/boot_log/append.rs"]
+mod log_append;
+#[path = "../../kernel/src/drivers/ahci_protocol.rs"]
+mod ahci_protocol;
+#[path = "../../kernel/src/commands/cp.rs"]
+mod cp;
+#[path = "../../kernel/src/timer/deadline.rs"]
+mod deadline;
 #[path = "../../kernel/src/fs/mod.rs"]
 pub mod fs;
 #[path = "../log_policy.rs"]
@@ -15,8 +23,19 @@ mod memdisk;
 mod mount_args;
 #[path = "../../kernel/src/commands/mv.rs"]
 mod mv;
+#[path = "../../kernel/src/drivers/nvme_protocol.rs"]
+mod nvme_protocol;
+#[allow(dead_code)]
+#[path = "../../kernel/src/drivers/nvme.rs"]
+mod nvme;
+#[path = "../../kernel/src/drivers/pci_bar.rs"]
+mod pci_bar;
 #[path = "../../kernel/src/commands/touch.rs"]
 mod touch;
+#[path = "../../kernel/src/commands/umount.rs"]
+mod umount;
+#[path = "../../kernel/src/commands/transfer.rs"]
+mod transfer;
 
 pub enum CmdResult {
     Ok,
@@ -42,6 +61,7 @@ mod framebuffer {
 }
 
 mod timer {
+    pub fn tsc_hz() -> Option<u64> { unreachable!("unexpected NVMe I/O") }
     pub struct Clock {
         pub rtc: Option<Rtc>,
     }
@@ -67,6 +87,33 @@ mod timer {
     }
     pub fn uptime_ms() -> u64 {
         1234
+    }
+}
+
+mod pci {
+    pub struct Device {
+        pub bus: u8, pub dev: u8, pub func: u8, pub vendor_id: u16, pub device_id: u16,
+    }
+    impl Device {
+        pub fn bar0_phys(&self) -> u64 { unreachable!("unexpected NVMe MMIO") }
+    }
+    pub fn find_device(_: u8, _: u8) -> Option<Device> { None }
+    pub unsafe fn enable_bus_master(_: u8, _: u8, _: u8) { unreachable!("unexpected NVMe MMIO") }
+}
+
+mod memory {
+    pub mod dma {
+        pub struct DmaBuffer;
+        impl DmaBuffer {
+            pub fn allocate(_: usize) -> Option<Self> { unreachable!("unexpected NVMe DMA") }
+            pub fn as_mut_slice(&mut self) -> &mut [u8] { unreachable!("unexpected NVMe DMA") }
+            pub fn physical_address(&self) -> usize { unreachable!("unexpected NVMe DMA") }
+        }
+    }
+    pub mod paging {
+        pub fn dma_address(_: u64) -> Option<u64> { unreachable!("unexpected NVMe DMA") }
+        pub fn hhdm_offset() -> u64 { unreachable!("unexpected NVMe MMIO") }
+        pub fn virt_to_phys(_: u64) -> Option<u64> { unreachable!("unexpected NVMe MMIO") }
     }
 }
 

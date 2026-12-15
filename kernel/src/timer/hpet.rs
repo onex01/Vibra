@@ -152,7 +152,7 @@ pub fn read_counter() -> u64 {
     }
     let virt = hhdm_virt(HPET_BASE.load(Ordering::Relaxed));
     unsafe {
-        loop {
+        for _ in 0..4 {
             let hi1 = read32(virt, REG_COUNTER_HI) as u64;
             let lo = read32(virt, REG_COUNTER_LO) as u64;
             let hi2 = read32(virt, REG_COUNTER_HI) as u64;
@@ -160,6 +160,9 @@ pub fn read_counter() -> u64 {
                 return (hi2 << 32) | lo;
             }
         }
+        // На x86_64 регистр COUNTER выровнен на 8 байт. Если все раздельные
+        // чтения не согласованы, последняя попытка — один 64-битный доступ.
+        core::ptr::read_volatile((virt + REG_COUNTER_LO) as *const u64)
     }
 }
 

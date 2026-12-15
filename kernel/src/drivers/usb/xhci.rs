@@ -27,18 +27,23 @@ const TRB_DATA_STAGE: u32 = 3;
 const TRB_STATUS_STAGE: u32 = 4;
 const TRB_LINK: u32 = 6;
 const TRB_ENABLE_SLOT: u32 = 9;
+const TRB_DISABLE_SLOT: u32 = 10;
 const TRB_ADDRESS_DEVICE: u32 = 11;
 const TRB_CONFIGURE_ENDPOINT: u32 = 12;
 const TRB_EVALUATE_CONTEXT: u32 = 13;
 const TRB_RESET_ENDPOINT: u32 = 14;
+const TRB_STOP_ENDPOINT: u32 = 15;
 const TRB_SET_TR_DEQUEUE: u32 = 16;
 const TRB_TRANSFER_EVENT: u32 = 32;
 const TRB_COMMAND_COMPLETION: u32 = 33;
 const TRB_PORT_STATUS_CHANGE: u32 = 34;
 
+fn command_control(trb_type: u32, slot: u8, dci: u8) -> u32 {
+    (trb_type << 10) | ((dci as u32 & 0x1f) << 16) | ((slot as u32) << 24)
+}
+
 // Completion codes
 const CC_SUCCESS: u32 = 1;
-const CC_TRB_ERROR: u32 = 5;
 const CC_STALL: u32 = 6;
 const CC_SHORT_PACKET: u32 = 13;
 
@@ -71,6 +76,7 @@ const PORTSC_PR: u32 = 1 << 4;
 const PORTSC_PP: u32 = 1 << 9;
 const PORTSC_SPEED_SHIFT: u32 = 10;
 const PORTSC_CSC: u32 = 1 << 17;
+const PORTSC_WRC: u32 = 1 << 19;
 const PORTSC_PRC: u32 = 1 << 21;
 const PORTSC_WPR: u32 = 1 << 31;
 /// Write-1-to-clear bits (CSC..CEC).
@@ -167,9 +173,10 @@ pub enum UsbError {
     /// Transfer/command не завершился за отведённый бюджет итераций.
     Timeout,
     /// Endpoint ответил STALL.
-    Stall,
-    /// Ненулевой completion code.
+    Stall(u32),
+    /// Некорректная длина или формат transfer.
     TransferFailed,
+    Completion(u32),
     /// Не удалось выделить DMA-буфер.
     NoMemory,
     /// Запрос не поддержан драйвером.
@@ -195,6 +202,7 @@ pub struct UsbDeviceInfo {
 /// Параметры mass storage устройства, которое можно использовать как диск.
 #[derive(Clone, Copy)]
 pub struct StorageInfo {
+    pub connection: u64,
     pub host: crate::drivers::usb::UsbHost,
     pub controller: usize,
     pub slot: u8,
@@ -224,16 +232,6 @@ unsafe fn wr64(addr: u64, value: u64) {
     wr32(addr + 4, (value >> 32) as u32);
 }
 
-/// Выделяет zeroed DMA-буфер и «забывает» его: буферы живут до перезагрузки,
-/// а хранить `DmaBuffer` в статике нельзя (NonNull не Send).
-fn alloc_dma(size: usize) -> Option<(u64, u64)> {
-    let buffer = DmaBuffer::allocate(size)?;
-    let phys = buffer.physical_address() as u64;
-    let virt = buffer.as_ptr() as u64;
-    core::mem::forget(buffer);
-    Some((phys, virt))
-}
-
 /// Небольшая задержка без таймера (USB init идёт до timer::init).
 fn delay(spins: u32) {
     for _ in 0..spins {
@@ -241,50 +239,9 @@ fn delay(spins: u32) {
     }
 }
 
-/// Ожидание по времени, а не по числу итераций.
-///
-/// Число итераций не является единицей времени: при смене `opt-level`
-/// (а в этом проекте это уже ломало NVMe) 5 000 000 прокруток превращаются
-/// то в 15 мс, то в 150. На реальном железе MMIO-чтение порта стоит
-/// микросекунды, и итерационный бюджет незаметно растягивается в секунды —
-/// именно это делало загрузку «долгой на этапах xHCI» и задерживало ввод.
-///
-/// `cap` остаётся только предохранителем от зависания при неработающем
-/// таймере; он заведомо больше любого разумного времени ожидания.
-fn deadline_ms(ms: u64) -> Deadline {
-    Deadline {
-        started: crate::timer::uptime_ms(),
-        budget_ms: ms,
-        spins: 0,
-        cap: ms.saturating_mul(2_000).saturating_add(200_000),
-    }
-}
+use crate::timer::deadline_ms;
 
-struct Deadline {
-    started: u64,
-    budget_ms: u64,
-    spins: u64,
-    cap: u64,
-}
-
-impl Deadline {
-    #[inline]
-    fn expired(&mut self) -> bool {
-        self.spins = self.spins.saturating_add(1);
-        // Часы ещё не инициализированы (ранний boot): остаётся только счётчик.
-        if crate::timer::source_hz() == 0 {
-            return self.spins > self.cap;
-        }
-        crate::timer::uptime_ms().saturating_sub(self.started) > self.budget_ms
-    }
-}
-
-/// Пауза в миллисекундах.
-///
-/// `init_controller` вызывается на Step 7, а таймер инициализируется на
-/// Step 8, поэтому `sleep_ms` доступен не всегда. Тогда падаем обратно на
-/// прокрутку: для инициализации портов точность не нужна, а зависнуть на
-/// неинициализированных часах нельзя.
+/// Пока аппаратные часы недоступны, ограничиваем паузу числом итераций.
 fn sleep_or_spin(ms: u64) {
     if crate::timer::source_hz() > 0 {
         crate::timer::sleep_ms(ms);
@@ -298,6 +255,7 @@ fn sleep_or_spin(ms: u64) {
 
 /// Кольцо TRB (command / event / endpoint).
 struct Ring {
+    _dma: OwnedDma,
     phys: u64,
     virt: u64,
     /// Индекс следующего TRB для записи (producer) или чтения (consumer).
@@ -307,9 +265,13 @@ struct Ring {
 }
 
 impl Ring {
-    fn new() -> Option<Ring> {
-        let (phys, virt) = alloc_dma(RING_TRBS * TRB_SIZE)?;
-        Some(Ring { phys, virt, index: 0, cycle: true })
+    fn new(ac64: bool) -> Option<Ring> {
+        let dma = OwnedDma::allocate(ac64, RING_TRBS * TRB_SIZE)?;
+        Some(Ring { phys: dma.phys(), virt: dma.virt(), _dma: dma, index: 0, cycle: true })
+    }
+
+    fn next_trb_phys(&self) -> u64 {
+        self.phys + self.index as u64 * TRB_SIZE as u64
     }
 
     unsafe fn write_trb(&self, index: usize, param: u64, status: u32, control: u32) {
@@ -320,13 +282,18 @@ impl Ring {
         core::ptr::write_volatile(base.add(3), control);
     }
 
-    unsafe fn read_trb(&self, index: usize) -> (u64, u32, u32) {
+    unsafe fn read_event(&self, index: usize) -> Option<Event> {
         let base = (self.virt as *const u32).add(index * 4);
+        // The producer publishes the cycle bit after writing the payload.
+        let control = core::ptr::read_volatile(base.add(3));
+        if control & 1 != self.cycle as u32 {
+            return None;
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
         let lo = core::ptr::read_volatile(base) as u64;
         let hi = core::ptr::read_volatile(base.add(1)) as u64;
         let status = core::ptr::read_volatile(base.add(2));
-        let control = core::ptr::read_volatile(base.add(3));
-        ((hi << 32) | lo, status, control)
+        Some(Event { param: (hi << 32) | lo, status, control })
     }
 
     /// Инициализация Link TRB на последнем слоте (замыкает кольцо).
@@ -354,6 +321,34 @@ impl Ring {
             self.cycle = !self.cycle;
         }
     }
+}
+
+struct OwnedDma(DmaBuffer);
+
+// The allocation is uniquely owned and moves with the controller under XHCI.
+// Hardware access is synchronized separately by command/transfer completion.
+unsafe impl Send for OwnedDma {}
+
+impl OwnedDma {
+    fn allocate(ac64: bool, size: usize) -> Option<Self> {
+        let dma = DmaBuffer::allocate(size)?;
+        // Check the physical allocation, including page padding, before it
+        // can be encoded in *any* controller-visible pointer.
+        if !dma_range_supported(ac64, dma.physical_address() as u64, dma.allocated_len() as u64) {
+            println!("[xHCI] DMA allocation outside controller address width");
+            return None;
+        }
+        Some(Self(dma))
+    }
+
+    fn phys(&self) -> u64 { self.0.physical_address() as u64 }
+    fn virt(&self) -> u64 { self.0.as_ptr() as u64 }
+}
+
+fn dma_range_supported(ac64: bool, start: u64, len: u64) -> bool {
+    len.checked_sub(1)
+        .and_then(|last| start.checked_add(last))
+        .is_some_and(|last| ac64 || last <= u64::from(u32::MAX))
 }
 
 #[derive(Clone, Copy)]
@@ -387,8 +382,7 @@ struct HidKeyboard {
     /// Device Context Index (EP1 IN = 3).
     dci: u8,
     ring: Ring,
-    report_phys: u64,
-    report_virt: u64,
+    report: OwnedDma,
     max_packet: u16,
     pending: bool,
     reports: u32,
@@ -404,6 +398,7 @@ struct BulkEndpoint {
 
 /// USB mass storage (Bulk-Only Transport) устройство.
 struct StorageDevice {
+    connection: u64,
     slot: u8,
     port: u8,
     /// Скорость порта: по ней видно, идёт ли устройство как USB3.
@@ -436,14 +431,21 @@ struct SlotState {
     speed: u32,
     /// `None` только на время выполнения control transfer.
     ep0: Option<Ring>,
+    context: Option<OwnedDma>,
+    /// Transfer buffers still visible to the controller after a timeout.
+    pending_dma: Option<OwnedDma>,
+    failed: bool,
 }
 
 struct Controller {
+    ac64: bool,
     op: u64,
     rt: u64,
     db: u64,
     max_ports: u8,
     dcbaa_virt: u64,
+    _controller_dma: Vec<OwnedDma>,
+    context_stride: u64,
     cmd: Ring,
     ev: Ring,
     keys: Vec<HidKeyboard>,
@@ -454,18 +456,18 @@ struct Controller {
     scratchpad_pages: usize,
     /// Разобранные расширенные возможности (xECP) — для `diag usb`.
     extended: ExtendedCaps,
-    /// Пришло событие PORT_STATUS_CHANGE: нужно сверять порты.
-    ///
-    /// Само событие CSC очищает (`port_clear_changes`), и раньше это значило,
-    /// что `poll_hotplug` никогда не видит изменений: `poll_keyboard`
-    /// вычитывает event ring гораздо чаще, чем опрашивается hotplug.
-    rescan: bool,
+    /// CSC survives acknowledgement by an event waiter, per root port.
+    connection_changed: [bool; 256],
+    /// After a command timeout the command ring cannot be safely reused.
+    command_timed_out: bool,
+    command_dma: Vec<OwnedDma>,
+    command_rings: Vec<Ring>,
     /// Перечисление портов уже выполнено.
     enumerated: bool,
     /// Неудачные перечисления по портам. Порт с ненулевым счётчиком не
     /// трогаем, пока не придёт новый CSC: перечисление блокирующее, а
     /// опрос идёт из цикла ввода каждые 500 мс.
-    port_fail: [u8; 32],
+    port_fail: [u8; 256],
 }
 
 
@@ -475,7 +477,19 @@ impl Controller {
     }
 
     unsafe fn doorbell(&self, slot: u8, target: u32) {
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         wr32(self.db + (slot as u64) * 4, target);
+    }
+
+    unsafe fn context_command(&mut self, input: OwnedDma, trb_type: u32, slot: u8) -> Option<Event> {
+        if self.command_timed_out {
+            return None;
+        }
+        let event = self.command(input.phys(), trb_type, slot);
+        if event.is_none() {
+            self.command_dma.push(input);
+        }
+        event
     }
 
     /// Запись PORTSC: PED (RW1CS) нельзя выставлять в 1 — это отключит порт.
@@ -485,74 +499,88 @@ impl Controller {
 
     unsafe fn port_clear_changes(&self, port: u8) {
         let value = rd32(self.port_reg(port));
-        self.port_write(port, value & !PORTSC_PR);
+        self.port_write(port, value & !(PORTSC_PR | PORTSC_WPR));
     }
 
     /// Читает следующее событие из event ring.
     unsafe fn next_event(&mut self) -> Option<Event> {
-        let (param, status, control) = self.ev.read_trb(self.ev.index);
-        if (control & 1) != self.ev.cycle as u32 {
-            return None;
-        }
+        let event = self.ev.read_event(self.ev.index)?;
         self.ev.index += 1;
         if self.ev.index >= RING_TRBS {
             self.ev.index = 0;
             self.ev.cycle = !self.ev.cycle;
         }
-        // ERDP: dequeue pointer + EHB=0
+        // ERDP: advance the dequeue pointer; EHB is RW1C.
         let erdp = self.ev.phys + (self.ev.index as u64) * TRB_SIZE as u64;
         wr64(self.rt + IR0_ERDP, erdp);
-        Some(Event { param, status, control })
+        Some(event)
     }
 
     /// Отправляет команду в command ring и ждёт Command Completion Event.
     unsafe fn command(&mut self, param: u64, trb_type: u32, slot: u8) -> Option<Event> {
-        self.command_full(param, 0, trb_type, slot)
+        self.command_full(param, trb_type, slot, 0)
     }
 
-    /// Команда с явным полем status.
-    ///
-    /// Нужна для команд над endpoint'ом: Endpoint ID лежит именно там
-    /// (биты 20:16), и без него Reset Endpoint не знает, что сбрасывать.
     unsafe fn command_full(
         &mut self,
         param: u64,
-        status: u32,
         trb_type: u32,
         slot: u8,
+        dci: u8,
     ) -> Option<Event> {
-        self.cmd
-            .push(param, status, (trb_type << 10) | ((slot as u32) << 24));
+        if self.command_timed_out {
+            return None;
+        }
+        let submitted = self.cmd.phys + self.cmd.index as u64 * TRB_SIZE as u64;
+        self.cmd.push(param, 0, command_control(trb_type, slot, dci));
         self.doorbell(0, 0);
 
         let mut deadline = deadline_ms(COMMAND_TIMEOUT_MS);
         loop {
             if deadline.expired() {
+                self.command_timed_out = true;
+                println!("[xHCI] command {} slot {} dci {} timed out; command ring quarantined", trb_type, slot, dci);
                 return None;
             }
             if let Some(event) = self.next_event() {
-                match event.trb_type() {
-                    TRB_COMMAND_COMPLETION => {
-                        if slot == 0 || event.slot() == slot {
-                            return Some(event);
-                        }
-                    }
-                    TRB_PORT_STATUS_CHANGE => {
-                        // Во время boot порты могут рапортовать об изменениях.
-                        // Читаем и очищаем, чтобы событие не копилось, но
-                        // запоминаем, что порты надо пересмотреть: иначе
-                        // hotplug-опрос не увидит ничего.
-                        let port = ((event.param >> 24) & 0xFF) as u8;
-                        if port >= 1 && port <= self.max_ports {
-                            self.port_clear_changes(port);
-                            self.rescan = true;
-                        }
-                    }
-                    _ => {}
+                if event.trb_type() == TRB_COMMAND_COMPLETION && event.param == submitted {
+                    return Some(event);
                 }
+                self.dispatch_event(event);
             }
         }
-        None
+    }
+
+    unsafe fn drain_events(&mut self) {
+        for _ in 0..64 {
+            let Some(event) = self.next_event() else { break };
+            self.dispatch_event(event);
+        }
+    }
+
+    unsafe fn port_connection_valid(&self, port: u8) -> bool {
+        !self.connection_changed[port as usize]
+            && rd32(self.port_reg(port)) & (PORTSC_CCS | PORTSC_CSC) == PORTSC_CCS
+    }
+
+    unsafe fn disable_slot(&mut self, slot: u8) {
+        // Stop queuing HID transfers while the command waiter dispatches events.
+        if let Some(key) = self.keys.iter_mut().find(|k| k.slot == slot) {
+            key.pending = false;
+        }
+        self.devices.retain(|d| d.slot != slot);
+        let cc = self.command(0, TRB_DISABLE_SLOT, slot).map(|event| event.completion_code());
+        if cc != Some(CC_SUCCESS) {
+            // No proof of quiescence. Leave every allocation owned by the
+            // controller and refuse further commands/IO until reboot.
+            self.command_timed_out = true;
+            println!("[xHCI] Disable Slot {} failed (cc={:?}); retaining DMA until reboot", slot, cc);
+            return;
+        }
+        wr64(self.dcbaa_virt + slot as u64 * 8, 0);
+        self.keys.retain(|k| k.slot != slot);
+        self.storage.retain(|d| d.slot != slot);
+        self.slots.retain(|s| s.slot != slot);
     }
 
     /// Обрабатывает «чужие» события, пока ждём своё: иначе отчёты клавиатуры
@@ -563,8 +591,9 @@ impl Controller {
             TRB_PORT_STATUS_CHANGE => {
                 let port = ((event.param >> 24) & 0xFF) as u8;
                 if port >= 1 && port <= self.max_ports {
-                    self.port_clear_changes(port);
-                    self.rescan = true;
+                    let value = rd32(self.port_reg(port));
+                    self.connection_changed[port as usize] |= value & PORTSC_CSC != 0;
+                    self.port_write(port, value & !(PORTSC_PR | PORTSC_WPR));
                 }
             }
             _ => {}
@@ -582,7 +611,7 @@ impl Controller {
         else {
             return;
         };
-        if !keyboard.pending {
+        if !keyboard.pending || self.command_timed_out {
             return;
         }
 
@@ -590,7 +619,7 @@ impl Controller {
         if code == CC_SUCCESS || code == CC_SHORT_PACKET {
             // Boot-протокол всегда 8 байт; отчёт может быть короче только
             // при ошибке, поэтому читаем ровно 8.
-            let report = core::slice::from_raw_parts(keyboard.report_virt as *const u8, 8);
+            let report = core::slice::from_raw_parts(keyboard.report.virt() as *const u8, 8);
             crate::drivers::usb::hid::handle_boot_report(report);
             keyboard.reports = keyboard.reports.wrapping_add(1);
         } else if code == CC_STALL {
@@ -602,10 +631,11 @@ impl Controller {
 
         // Переотправляем TRB, иначе endpoint остановится после отчёта.
         keyboard.ring.push(
-            keyboard.report_phys,
+            keyboard.report.phys(),
             keyboard.max_packet as u32,
             (TRB_NORMAL << 10) | (1 << 5),
         );
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         wr32(db + (keyboard.slot as u64) * 4, keyboard.dci as u32);
     }
 
@@ -615,6 +645,7 @@ impl Controller {
         &mut self,
         slot: u8,
         dci: u8,
+        trb: u64,
         timeout_ms: u64,
     ) -> Option<(u32, usize)> {
         let mut deadline = deadline_ms(timeout_ms);
@@ -628,6 +659,8 @@ impl Controller {
             if event.trb_type() == TRB_TRANSFER_EVENT
                 && event.slot() == slot
                 && event.endpoint() == dci
+                && event.control & (1 << 2) == 0 // ED=0: parameter is a TRB pointer
+                && trb == event.param
             {
                 return Some((event.completion_code(), event.transfer_length()));
             }
@@ -636,35 +669,17 @@ impl Controller {
     }
 }
 
-/// Control transfer на EP0. `data` — (буфер, физический адрес буфера).
-/// Возвращает длину переданных данных при успехе.
-unsafe fn control_transfer(
-    ctrl: &mut Controller,
-    slot: u8,
-    ring: *mut Ring,
-    bm: u8,
-    request: u8,
-    value: u16,
-    index: u16,
-    data: Option<(&mut [u8], u64)>,
-) -> Option<usize> {
-    control_transfer_raw(ctrl, slot, ring, bm, request, value, index, data).ok()
-}
-
-/// Как `control_transfer`, но с кодом ошибки: классовые драйверы должны
-/// отличать STALL (нормальный ответ на GET_MAX_LUN) от таймаута.
 unsafe fn control_transfer_raw(
     ctrl: &mut Controller,
     slot: u8,
-    ring: *mut Ring,
+    ring: &mut Ring,
     bm: u8,
     request: u8,
     value: u16,
     index: u16,
-    data: Option<(&mut [u8], u64)>,
+    data: Option<(usize, u64)>,
 ) -> Result<usize, UsbError> {
-    let ring = &mut *ring;
-    let len = data.as_ref().map(|(buffer, _)| buffer.len()).unwrap_or(0);
+    let len = data.map_or(0, |(len, _)| len);
     let dir_in = bm & 0x80 != 0;
 
     let setup = (bm as u64)
@@ -672,26 +687,50 @@ unsafe fn control_transfer_raw(
         | ((value as u64) << 16)
         | ((index as u64) << 32)
         | ((len as u64) << 48);
-    // IDT (bit 6) обязателен для Setup Stage.
-    ring.push(setup, 8, (TRB_SETUP_STAGE << 10) | (1 << 6));
+    // IDT is required. TRT describes the direction of the data stage.
+    let trt = if len == 0 { 0 } else if dir_in { 3 } else { 2 };
+    let setup_trb = ring.next_trb_phys();
+    ring.push(setup, 8, (TRB_SETUP_STAGE << 10) | (1 << 6) | (trt << 16));
 
-    if let Some((_, phys)) = data.as_ref() {
-        if len > 0 {
-            let control = (TRB_DATA_STAGE << 10) | if dir_in { 1 << 16 } else { 0 };
-            ring.push(*phys, len as u32, control);
-        }
-    }
+    let data_trb = data.filter(|_| len > 0).map(|(_, phys)| {
+        let ptr = ring.next_trb_phys();
+        // ISP requests a Data Stage Transfer Event on a short IN. Status
+        // has its own IOC; the data event does not complete the request.
+        let control = (TRB_DATA_STAGE << 10) | if dir_in { (1 << 16) | (1 << 2) } else { 0 };
+        ring.push(phys, len as u32, control);
+        ptr
+    });
 
     // Status stage идёт в противоположном направлении к data stage.
     let status_dir = if len == 0 || !dir_in { 1 << 16 } else { 0 };
+    let status_trb = ring.next_trb_phys();
     ring.push(0, 0, (TRB_STATUS_STAGE << 10) | (1 << 5) | status_dir);
 
     ctrl.doorbell(slot, 1);
-    match ctrl.wait_transfer_event(slot, 1, CONTROL_TIMEOUT_MS) {
-        Some((code, _)) if code == CC_SUCCESS || code == CC_SHORT_PACKET => Ok(len),
-        Some((code, _)) if code == CC_STALL => Err(UsbError::Stall),
-        Some(_) => Err(UsbError::TransferFailed),
-        None => Err(UsbError::Timeout),
+    let mut deadline = deadline_ms(CONTROL_TIMEOUT_MS);
+    let mut received = len;
+    loop {
+        if deadline.expired() {
+            return Err(UsbError::Timeout);
+        }
+        let Some(event) = ctrl.next_event() else { continue };
+        if event.trb_type() != TRB_TRANSFER_EVENT || event.slot() != slot
+            || event.endpoint() != 1 || event.control & (1 << 2) != 0
+            || (event.param != setup_trb && Some(event.param) != data_trb && event.param != status_trb)
+        {
+            ctrl.dispatch_event(event);
+            continue;
+        }
+        let code = event.completion_code();
+        let residual = event.transfer_length();
+        match code {
+            CC_SUCCESS if event.param == status_trb && residual == 0 => return Ok(received),
+            CC_SHORT_PACKET if dir_in && Some(event.param) == data_trb && residual <= len => {
+                received = len - residual;
+            }
+            CC_STALL => return Err(UsbError::Stall(CC_STALL)),
+            _ => return Err(UsbError::Completion(code)),
+        }
     }
 }
 
@@ -703,57 +742,51 @@ unsafe fn slot_control(
     request: u8,
     value: u16,
     index: u16,
-    data: Option<&mut [u8]>,
+    mut data: Option<&mut [u8]>,
 ) -> Result<usize, UsbError> {
     let Some(position) = ctrl.slots.iter().position(|s| s.slot == slot) else {
         return Err(UsbError::NoDevice);
     };
-    let Some(mut ring) = ctrl.slots[position].ep0.take() else {
+    if ctrl.slots[position].failed || ctrl.command_timed_out {
         return Err(UsbError::NoDevice);
-    };
-    let ring_ptr = &mut ring as *mut Ring;
-
-    let result = match data {
-        None => control_transfer_raw(ctrl, slot, ring_ptr, bm, request, value, index, None),
-        Some(buffer) if buffer.is_empty() => {
-            control_transfer_raw(ctrl, slot, ring_ptr, bm, request, value, index, None).map(|_| 0)
+    }
+    let len = data.as_ref().map_or(0, |buf| buf.len());
+    if len > 4096 {
+        return Err(UsbError::Unsupported);
+    }
+    let dir_in = bm & 0x80 != 0;
+    let mut dma = None;
+    if let Some(buf) = data.as_ref().filter(|buf| !buf.is_empty()) {
+        let mut buffer = OwnedDma::allocate(ctrl.ac64, len).ok_or(UsbError::NoMemory)?;
+        if !dir_in {
+            buffer.0.as_mut_slice().copy_from_slice(buf);
         }
-        Some(buffer) => {
-            let len = buffer.len();
-            match DmaBuffer::allocate(len) {
-                Some(mut dma) => {
-                    let dir_in = bm & 0x80 != 0;
-                    if !dir_in {
-                        dma.as_mut_slice().copy_from_slice(buffer);
-                    }
-                    let phys = dma.physical_address() as u64;
-                    let transferred = control_transfer_raw(
-                        ctrl,
-                        slot,
-                        ring_ptr,
-                        bm,
-                        request,
-                        value,
-                        index,
-                        Some((dma.as_mut_slice(), phys)),
-                    );
-                    match transferred {
-                        Ok(n) if dir_in => {
-                            let n = n.min(len);
-                            buffer[..n].copy_from_slice(&dma.as_slice()[..n]);
-                            Ok(n)
-                        }
-                        other => other,
-                    }
-                }
-                None => Err(UsbError::NoMemory),
+        dma = Some(buffer);
+    }
+    let mut ring = ctrl.slots[position].ep0.take().ok_or(UsbError::NoDevice)?;
+    let result = control_transfer_raw(
+        ctrl, slot, &mut ring, bm, request, value, index,
+        dma.as_ref().map(|dma| (len, dma.phys())),
+    );
+    match result {
+        Ok(n) if dir_in => {
+            if let (Some(buf), Some(dma)) = (data.take(), dma.as_ref()) {
+                buf[..n].copy_from_slice(&dma.0.as_slice()[..n]);
             }
         }
-    };
-
-    if let Some(state) = ctrl.slots.iter_mut().find(|s| s.slot == slot) {
-        state.ep0 = Some(ring);
+        Err(UsbError::Timeout) => {
+            ctrl.slots[position].failed = true;
+            ctrl.slots[position].pending_dma = dma.take();
+        }
+        Err(UsbError::Stall(_) | UsbError::Completion(_)) => {
+            if !ctrl.recover_endpoint(slot, 1, &ring) {
+                ctrl.slots[position].failed = true;
+                ctrl.slots[position].pending_dma = dma.take();
+            }
+        }
+        _ => {}
     }
+    ctrl.slots[position].ep0 = Some(ring);
     result
 }
 
@@ -911,6 +944,7 @@ pub(crate) fn find_storage_interface(interfaces: &[InterfaceInfo]) -> Option<Int
 /// Заполняет input context для Address Device (slot + EP0).
 unsafe fn fill_address_context(
     in_virt: u64,
+    stride: u64,
     speed: u32,
     port: u8,
     max_packet: u16,
@@ -920,11 +954,11 @@ unsafe fn fill_address_context(
     wr32(in_virt + 0x04, 0x3);
 
     // Slot Context (0x20)
-    wr32(in_virt + 0x20, (speed << 20) | (1 << 27));
-    wr32(in_virt + 0x24, (port as u32) << 16);
+    wr32(in_virt + stride, (speed << 20) | (1 << 27));
+    wr32(in_virt + stride + 4, (port as u32) << 16);
 
     // EP0 Context (0x40)
-    let ep0 = in_virt + 0x40;
+    let ep0 = in_virt + 2 * stride;
     wr32(ep0 + 0x00, 0);
     wr32(ep0 + 0x04, (3 << 1) | (4 << 3) | ((max_packet as u32) << 16));
     wr32(ep0 + 0x08, (ep0_phys as u32) | 1);
@@ -954,9 +988,10 @@ unsafe fn configure_endpoints(
     if eps.is_empty() {
         return true;
     }
-    let Some((in_phys, in_virt)) = alloc_dma(4096) else {
+    let Some(input) = OwnedDma::allocate(ctrl.ac64, 4096) else {
         return false;
     };
+    let in_virt = input.virt();
 
     let mut add_flags: u32 = 1; // bit 0 = slot context
     let mut max_dci = 0u8;
@@ -967,11 +1002,12 @@ unsafe fn configure_endpoints(
     wr32(in_virt + 0x04, add_flags);
 
     // Slot Context: context entries = максимальный DCI
-    wr32(in_virt + 0x20, (speed << 20) | ((max_dci as u32) << 27));
-    wr32(in_virt + 0x24, (port as u32) << 16);
+    let slot_ctx = in_virt + ctrl.context_stride;
+    wr32(slot_ctx, (speed << 20) | ((max_dci as u32) << 27));
+    wr32(slot_ctx + 4, (port as u32) << 16);
 
     for ep in eps {
-        let ctx = in_virt + 0x20 + (ep.dci as u64) * 0x20;
+        let ctx = slot_ctx + (ep.dci as u64) * ctrl.context_stride;
         // Dword 0: interval (bits 16-23). Dword 1: CErr=3 (bits 1-2),
         // EP type (bits 3-5), MaxPacketSize (bits 16-31).
         wr32(ctx + 0x00, (ep.interval as u32) << 16);
@@ -995,7 +1031,7 @@ unsafe fn configure_endpoints(
         wr32(ctx + 0x10, avg_trb);
     }
 
-    match ctrl.command(in_phys, TRB_CONFIGURE_ENDPOINT, slot) {
+    match ctrl.context_command(input, TRB_CONFIGURE_ENDPOINT, slot) {
         Some(event) => event.completion_code() == CC_SUCCESS,
         None => false,
     }
@@ -1010,38 +1046,32 @@ impl Controller {
     /// пользователь на T450: чтение работает, потом I/O error, потом после
     /// повторного монтирования снова работает.
     ///
-    /// Reset Endpoint переводит endpoint в Running, Set TR Dequeue Pointer
-    /// сообщает, с какого TRB продолжать.
-    unsafe fn recover_endpoint(&mut self, device_index: usize, dir_in: bool) -> bool {
-        let slot = self.storage[device_index].slot;
-        let dci = self.storage[device_index].endpoint(dir_in).dci;
-        let Some(ring) = self.storage[device_index].endpoint(dir_in).ring.as_ref() else {
+    /// Reset Endpoint takes a Halted endpoint to Stopped. Set Dequeue
+    /// discards the failed TD, and the next doorbell restarts the endpoint.
+    unsafe fn recover_endpoint(&mut self, slot: u8, dci: u8, ring: &Ring) -> bool {
+        let Some(context) = self.slots.iter().find(|s| s.slot == slot).and_then(|s| s.context.as_ref()) else {
             return false;
         };
+        let state = rd32(context.virt() + self.context_stride * dci as u64) & 7;
         let dequeue = ring.phys + ring.index as u64 * TRB_SIZE as u64;
         let dcs = ring.cycle as u64;
 
-        // Reset Endpoint: Endpoint ID в битах 20:16 поля status.
-        let reset = self.command_full(0, (dci as u32) << 16, TRB_RESET_ENDPOINT, slot);
-        let reset_ok = matches!(reset, Some(event) if event.completion_code() == CC_SUCCESS);
-
-        // Set TR Dequeue Pointer: адрес следующего TRB плюс бит DCS.
-        let dequeue_trb = self.command_full(
-            dequeue | dcs,
-            (dci as u32) << 16,
-            TRB_SET_TR_DEQUEUE,
-            slot,
-        );
-        let dequeue_ok =
-            matches!(dequeue_trb, Some(event) if event.completion_code() == CC_SUCCESS);
-
-        if !reset_ok || !dequeue_ok {
-            println!(
-                "[xHCI] slot {} dci {}: endpoint recovery failed (reset={}, dequeue={})",
-                slot, dci, reset_ok as u8, dequeue_ok as u8
-            );
+        let stop = match state {
+            1 => Some(TRB_STOP_ENDPOINT), // Running
+            2 => Some(TRB_RESET_ENDPOINT), // Halted
+            3 | 4 => None, // Stopped or Error
+            _ => return false,
+        };
+        for (trb_type, param) in stop.into_iter().map(|cmd| (cmd, 0))
+            .chain(core::iter::once((TRB_SET_TR_DEQUEUE, dequeue | dcs)))
+        {
+            let cc = self.command_full(param, trb_type, slot, dci).map(|e| e.completion_code());
+            if cc != Some(CC_SUCCESS) {
+                println!("[xHCI] slot {} dci {}: recovery command {} failed (cc={:?})", slot, dci, trb_type, cc);
+                return false;
+            }
         }
-        reset_ok && dequeue_ok
+        true
     }
 
     /// Сброс порта. Возвращает скорость (PORTSC bits 10-13).
@@ -1061,6 +1091,7 @@ impl Controller {
         // игнорирует неподдерживаемый бит, а таймаут ограничен.
         for attempt in 0..2 {
             let reset_bit = if attempt == 0 { PORTSC_PR } else { PORTSC_WPR };
+            let change_bit = if attempt == 0 { PORTSC_PRC } else { PORTSC_WRC };
             let portsc = rd32(reg);
             self.port_write(
                 port,
@@ -1074,7 +1105,10 @@ impl Controller {
             let mut completed = false;
             loop {
                 let value = rd32(reg);
-                if value & PORTSC_PRC != 0 || (value & PORTSC_PR == 0 && value & PORTSC_PED != 0) {
+                if value & PORTSC_CCS == 0 {
+                    return None;
+                }
+                if value & change_bit != 0 || (value & reset_bit == 0 && value & PORTSC_PED != 0) {
                     completed = true;
                     break;
                 }
@@ -1085,8 +1119,12 @@ impl Controller {
             }
 
             if completed {
-                self.port_clear_changes(port);
                 let value = rd32(reg);
+                self.port_write(port, value & !(PORTSC_PR | PORTSC_WPR));
+                if value & PORTSC_CSC != 0 {
+                    self.connection_changed[port as usize] = true;
+                    return None;
+                }
                 if value & PORTSC_PED != 0 {
                     return Some((value >> PORTSC_SPEED_SHIFT) & 0xF);
                 }
@@ -1107,21 +1145,23 @@ unsafe fn evaluate_ep0(
     max_packet: u16,
     ep0_phys: u64,
 ) -> bool {
-    let Some((in_phys, in_virt)) = alloc_dma(4096) else {
+    let Some(input) = OwnedDma::allocate(ctrl.ac64, 4096) else {
         return false;
     };
+    let in_virt = input.virt();
+    let stride = ctrl.context_stride;
 
     wr32(in_virt + 0x04, 0x3); // slot + EP0
-    wr32(in_virt + 0x20, (speed << 20) | (1 << 27));
-    wr32(in_virt + 0x24, (port as u32) << 16);
+    wr32(in_virt + stride, (speed << 20) | (1 << 27));
+    wr32(in_virt + stride + 4, (port as u32) << 16);
 
-    let ep0 = in_virt + 0x40;
+    let ep0 = in_virt + 2 * stride;
     wr32(ep0 + 0x04, (3 << 1) | (4 << 3) | ((max_packet as u32) << 16));
     wr32(ep0 + 0x08, (ep0_phys as u32) | 1);
     wr32(ep0 + 0x0C, (ep0_phys >> 32) as u32);
     wr32(ep0 + 0x10, 8);
 
-    match ctrl.command(in_phys, TRB_EVALUATE_CONTEXT, slot) {
+    match ctrl.context_command(input, TRB_EVALUATE_CONTEXT, slot) {
         Some(event) => event.completion_code() == CC_SUCCESS,
         None => false,
     }
@@ -1147,20 +1187,32 @@ unsafe fn enumerate_device(
     if slot == 0 {
         return;
     }
+    ctrl.slots.push(SlotState {
+        slot, port, speed, ep0: None, context: None, pending_dma: None, failed: false,
+    });
+    enumerate_slot(ctrl, controller_index, port, speed, slot);
+    if !ctrl.devices.iter().any(|d| d.slot == slot) || !ctrl.port_connection_valid(port) {
+        ctrl.disable_slot(slot);
+    }
+}
 
-    let Some((dev_phys, _)) = alloc_dma(4096) else { return };
-    let Some(mut ep0) = Ring::new() else { return };
+unsafe fn enumerate_slot(ctrl: &mut Controller, controller_index: usize, port: u8, speed: u32, slot: u8) {
+    let Some(context) = OwnedDma::allocate(ctrl.ac64, 4096) else { return };
+    let Some(mut ep0) = Ring::new(ctrl.ac64) else { return };
+    let Some(input) = OwnedDma::allocate(ctrl.ac64, 4096) else { return };
     ep0.init_link();
     let ep0_phys = ep0.phys;
 
     // DCBAA[slot] → device context
-    wr64(ctrl.dcbaa_virt + (slot as u64) * 8, dev_phys);
+    wr64(ctrl.dcbaa_virt + (slot as u64) * 8, context.phys());
+    let state = ctrl.slots.last_mut().unwrap();
+    state.context = Some(context);
+    state.ep0 = Some(ep0);
 
-    let Some((in_phys, in_virt)) = alloc_dma(4096) else { return };
     let max_packet = ep0_max_packet(speed);
-    fill_address_context(in_virt, speed, port, max_packet, ep0_phys);
+    fill_address_context(input.virt(), ctrl.context_stride, speed, port, max_packet, ep0_phys);
 
-    let Some(event) = ctrl.command(in_phys, TRB_ADDRESS_DEVICE, slot) else {
+    let Some(event) = ctrl.context_command(input, TRB_ADDRESS_DEVICE, slot) else {
         println!("[xHCI] slot {}: Address Device timeout", slot);
         return;
     };
@@ -1169,24 +1221,18 @@ unsafe fn enumerate_device(
         return;
     }
 
-    // Слот живёт в контроллере: EP0-кольцо нужно и после перечисления
-    // (class requests: GET_MAX_LUN, Bulk-Only Reset).
-    ctrl.slots.push(SlotState { slot, port, speed, ep0: Some(ep0) });
-
     // Первые 8 байт device descriptor: bMaxPacketSize0 лежит в offset 7.
     let mut short = [0u8; 8];
-    if slot_control(ctrl, slot, 0x80, 6, 0x0100, 0, Some(&mut short)).is_err() {
+    if slot_control(ctrl, slot, 0x80, 6, 0x0100, 0, Some(&mut short)) != Ok(short.len()) {
         println!("[xHCI] slot {}: GET_DESCRIPTOR(device, 8) failed", slot);
         return;
     }
     // bMaxPacketSize0 — это степень двойки: 8, 16, 32, 64 (USB 2.0) или
     // 512 (USB 3.x). Раньше диапазон был 8..=64, поэтому 512 отбрасывался,
     // и Evaluate Context никогда не применял правильный размер на USB3.
-    let device_max_packet = match short[7] {
-        // 2^9 = 512 — обязательное значение для SuperSpeed.
-        9 => 512u16,
-        // 8, 16, 32, 64 байт.
-        3..=6 => 1u16 << short[7],
+    let device_max_packet = match (speed, short[7]) {
+        (SPEED_SUPER, 9) => 512,
+        (SPEED_FULL, size @ (8 | 16 | 32 | 64)) => size as u16,
         // Недопустимое значение (в том числе 0 у некоторых эмуляторов):
         // оставляем размер, вычисленный по скорости.
         _ => max_packet,
@@ -1203,7 +1249,7 @@ unsafe fn enumerate_device(
 
     // Device descriptor (18 bytes)
     let mut device = [0u8; 18];
-    if slot_control(ctrl, slot, 0x80, 6, 0x0100, 0, Some(&mut device)).is_err() {
+    if slot_control(ctrl, slot, 0x80, 6, 0x0100, 0, Some(&mut device)) != Ok(device.len()) {
         println!("[xHCI] slot {}: GET_DESCRIPTOR(device) failed", slot);
         return;
     }
@@ -1213,15 +1259,9 @@ unsafe fn enumerate_device(
         return;
     }
 
-    // Регистрируем устройство в общем реестре (`usb::register_device_from_descriptor`
-    // раньше не вызывался ниоткуда — команда `devices`/`diag usb` была пустой).
-    if let Some(descriptor) = crate::drivers::usb::parse_device_descriptor(&device) {
-        crate::drivers::usb::register_device_from_descriptor(&descriptor);
-    }
-
     // Configuration descriptor: сначала 9 байт, затем целиком.
     let mut header = [0u8; 9];
-    if slot_control(ctrl, slot, 0x80, 6, 0x0200, 0, Some(&mut header)).is_err() {
+    if slot_control(ctrl, slot, 0x80, 6, 0x0200, 0, Some(&mut header)) != Ok(header.len()) {
         println!("[xHCI] slot {}: GET_DESCRIPTOR(config header) failed", slot);
         return;
     }
@@ -1233,7 +1273,7 @@ unsafe fn enumerate_device(
     // Раньше буфер был ограничен 512 байтами: составные устройства и
     // несколько интерфейсов в него не влезали.
     let mut config = alloc::vec![0u8; total];
-    if slot_control(ctrl, slot, 0x80, 6, 0x0200, 0, Some(&mut config)).is_err() {
+    if slot_control(ctrl, slot, 0x80, 6, 0x0200, 0, Some(&mut config)) != Ok(total) {
         println!("[xHCI] slot {}: GET_DESCRIPTOR(config) failed", slot);
         return;
     }
@@ -1253,15 +1293,17 @@ unsafe fn enumerate_device(
 
     let mut kind = "unsupported";
     if let Some(interface) = keyboard {
-        if setup_keyboard(ctrl, slot, speed, port, &interface) {
-            kind = "keyboard";
+        if !setup_keyboard(ctrl, slot, speed, port, &interface) {
+            return;
         }
+        kind = "keyboard";
     }
     if kind == "unsupported" {
         if let Some(interface) = storage {
-            if setup_storage(ctrl, slot, speed, port, vendor, product, &interface) {
-                kind = "storage";
+            if !setup_storage(ctrl, slot, speed, port, vendor, product, &interface) {
+                return;
             }
+            kind = "storage";
         } else if has_uas_interface(&interfaces) {
             // UAS-накопитель: интерфейс class 8 есть, но говорит он на
             // USB Attached SCSI, а не на Bulk-Only. Молча пропускать нельзя —
@@ -1328,14 +1370,14 @@ unsafe fn setup_keyboard(
     let _ = slot_control(ctrl, slot, 0x21, 0x0B, 0, interface.number as u16, None);
     let _ = slot_control(ctrl, slot, 0x21, 0x0A, 0, interface.number as u16, None);
 
-    let Some(mut ring) = Ring::new() else {
+    let Some(mut ring) = Ring::new(ctrl.ac64) else {
         return false;
     };
     ring.init_link();
     // Boot-отчёт всегда 8 байт; буфер с запасом на случай большего
     // wMaxPacketSize (некоторые устройства объявляют 64).
     let report_len: u16 = 8;
-    let Some((report_phys, report_virt)) = alloc_dma(64) else {
+    let Some(report) = OwnedDma::allocate(ctrl.ac64, 64) else {
         return false;
     };
 
@@ -1349,20 +1391,22 @@ unsafe fn setup_keyboard(
         max_burst: endpoint.max_burst,
     }];
     if !configure_endpoints(ctrl, slot, speed, port, &config) {
+        if ctrl.command_timed_out {
+            ctrl.command_rings.push(ring);
+        }
         println!("[xHCI] slot {}: Configure Endpoint (interrupt IN) failed", slot);
         return false;
     }
 
     // Первый interrupt IN transfer.
-    ring.push(report_phys, report_len as u32, (TRB_NORMAL << 10) | (1 << 5));
+    ring.push(report.phys(), report_len as u32, (TRB_NORMAL << 10) | (1 << 5));
     ctrl.doorbell(slot, dci as u32);
 
     ctrl.keys.push(HidKeyboard {
         slot,
         dci,
         ring,
-        report_phys,
-        report_virt,
+        report,
         max_packet: report_len,
         pending: true,
         reports: 0,
@@ -1389,11 +1433,11 @@ unsafe fn setup_storage(
         return false;
     };
 
-    let Some(mut in_ring) = Ring::new() else {
+    let Some(mut in_ring) = Ring::new(ctrl.ac64) else {
         return false;
     };
     in_ring.init_link();
-    let Some(mut out_ring) = Ring::new() else {
+    let Some(mut out_ring) = Ring::new(ctrl.ac64) else {
         return false;
     };
     out_ring.init_link();
@@ -1417,6 +1461,9 @@ unsafe fn setup_storage(
         },
     ];
     if !configure_endpoints(ctrl, slot, speed, port, &configs) {
+        if ctrl.command_timed_out {
+            ctrl.command_rings.extend([in_ring, out_ring]);
+        }
         println!("[xHCI] slot {}: Configure Endpoint (bulk) failed", slot);
         return false;
     }
@@ -1425,6 +1472,7 @@ unsafe fn setup_storage(
     let burst_payload = (in_ep.max_packet as usize).max(64) * (in_ep.max_burst as usize + 1);
     let max_transfer = MAX_BULK_CHUNK.min(burst_payload.max(512) * 16);
     ctrl.storage.push(StorageDevice {
+        connection: super::next_connection(),
         slot,
         port,
         speed,
@@ -1473,15 +1521,7 @@ pub fn poll_events() {
     };
 
     for ctrl in controllers.iter_mut() {
-        let mut budget = 0;
-        loop {
-            let Some(event) = (unsafe { ctrl.next_event() }) else { break };
-            budget += 1;
-            if budget > 64 {
-                break;
-            }
-            unsafe { ctrl.dispatch_event(event) };
-        }
+        unsafe { ctrl.drain_events() };
     }
 }
 
@@ -1533,15 +1573,14 @@ pub fn enumerate_now() {
 /// устройстве и чтение будет падать с `NoDevice`.
 unsafe fn remove_port_devices(ctrl: &mut Controller, port: u8) {
     let slots: Vec<u8> = ctrl
-        .devices
+        .slots
         .iter()
         .filter(|d| d.port == port)
         .map(|d| d.slot)
         .collect();
-    ctrl.devices.retain(|d| d.port != port);
-    ctrl.storage.retain(|d| d.port != port);
-    ctrl.slots.retain(|s| s.port != port);
-    ctrl.keys.retain(|k| !slots.contains(&k.slot));
+    for slot in slots {
+        ctrl.disable_slot(slot);
+    }
 }
 
 /// Обработать изменения на корневых портах (hotplug).
@@ -1564,34 +1603,44 @@ pub fn poll_hotplug() -> (usize, usize) {
 
         for index in 0..controllers.len() {
             let ctrl = &mut controllers[index];
-            // `rescan` выставляется обработчиком событий: он же и очищает CSC,
-            // поэтому одного чтения PORTSC недостаточно.
-            let rescan = ctrl.rescan;
-            ctrl.rescan = false;
-
             for port in 1..=ctrl.max_ports {
+                if ctrl.command_timed_out {
+                    // Report removal once; keep all DMA owned by this controller.
+                    removed += ctrl.devices.len();
+                    ctrl.devices.clear();
+                    for key in &mut ctrl.keys { key.pending = false; }
+                    break;
+                }
                 let portsc = unsafe { rd32(ctrl.port_reg(port)) };
                 // CSC — write-1-to-clear, и его успевает снять обработчик
                 // событий. Поэтому состояние сверяем по факту: подключён ли
                 // порт сейчас и знаем ли мы об устройстве на нём. Лишние
                 // 15 MMIO-чтений раз в 500 мс дешевле пропущенной флешки.
                 let connected_now = portsc & PORTSC_CCS != 0;
-                let known_now = ctrl.devices.iter().any(|d| d.port == port);
-                let csc = portsc & PORTSC_CSC != 0;
-                if !csc && !rescan && connected_now == known_now {
+                let known = ctrl.devices.iter().any(|d| d.port == port);
+                let failed = ctrl.slots.iter().any(|s| s.port == port && s.failed);
+                let idx = port as usize;
+                let csc = portsc & PORTSC_CSC != 0 || ctrl.connection_changed[idx];
+                ctrl.connection_changed[idx] = false;
+                if !csc && !failed && connected_now == known {
                     continue;
                 }
-                unsafe { ctrl.port_clear_changes(port) };
-                let slot = port as usize % 32;
+                // Acknowledge only what was sampled, not a later disconnect.
+                unsafe { ctrl.port_write(port, portsc & !(PORTSC_PR | PORTSC_WPR)) };
                 if csc {
-                    ctrl.port_fail[slot] = 0;
+                    ctrl.port_fail[idx] = 0;
+                }
+                if known && (!connected_now || csc || failed) {
+                    unsafe { remove_port_devices(ctrl, port) };
+                    println!("[xHCI] hotplug: port {} {}", port, if failed { "disabled after transfer failure" } else { "disconnected" });
+                    removed += 1;
+                    if failed && !csc {
+                        ctrl.port_fail[idx] = 1;
+                    }
                 }
 
-                let connected = connected_now;
-                let known = known_now;
-
-                if connected && !known {
-                    if ctrl.port_fail[slot] > 0 {
+                if connected_now {
+                    if ctrl.command_timed_out || ctrl.port_fail[idx] > 0 {
                         // Уже пробовали и не вышло: не блокируем ввод
                         // повторами каждые полсекунды.
                         continue;
@@ -1608,8 +1657,7 @@ pub fn poll_hotplug() -> (usize, usize) {
                             if ctrl.devices.iter().any(|d| d.port == port) {
                                 added += 1;
                             } else {
-                                ctrl.port_fail[slot] =
-                                    ctrl.port_fail[slot].saturating_add(1);
+                                ctrl.port_fail[idx] = 1;
                                 crate::println!(
                                     "[xHCI] port {}: enumeration failed — not retrying until replug",
                                     port
@@ -1617,14 +1665,10 @@ pub fn poll_hotplug() -> (usize, usize) {
                             }
                         }
                         None => {
-                            ctrl.port_fail[slot] = ctrl.port_fail[slot].saturating_add(1);
+                            ctrl.port_fail[idx] = 1;
                             crate::println!("[xHCI] hotplug: port {} reset failed", port);
                         }
                     }
-                } else if !connected && known {
-                    unsafe { remove_port_devices(ctrl, port) };
-                    crate::println!("[xHCI] hotplug: port {} disconnected", port);
-                    removed += 1;
                 }
             }
         }
@@ -1741,8 +1785,11 @@ pub fn devices() -> Vec<UsbDeviceInfo> {
 pub fn storage_devices() -> Vec<StorageInfo> {
     let mut result = Vec::new();
     for (index, ctrl) in XHCI.lock().iter().enumerate() {
+        if ctrl.command_timed_out { continue; }
         for dev in &ctrl.storage {
+            if !ctrl.slots.iter().any(|s| s.slot == dev.slot && !s.failed) { continue; }
             result.push(StorageInfo {
+                connection: dev.connection,
                 host: crate::drivers::usb::UsbHost::Xhci,
                 controller: index,
                 slot: dev.slot,
@@ -1782,6 +1829,7 @@ pub fn control(
 pub fn bulk(
     controller: usize,
     slot: u8,
+    connection: u64,
     dir_in: bool,
     data: &mut [u8],
 ) -> Result<usize, UsbError> {
@@ -1793,9 +1841,14 @@ pub fn bulk(
     let Some(ctrl) = controllers.get_mut(controller) else {
         return Err(UsbError::NoDevice);
     };
-    let Some(index) = ctrl.storage.iter().position(|d| d.slot == slot) else {
+    let Some(index) = ctrl.storage.iter().position(|d| d.slot == slot && d.connection == connection) else {
         return Err(UsbError::NoDevice);
     };
+    if ctrl.command_timed_out || !ctrl.slots.iter().any(|s| s.slot == slot && !s.failed)
+        || !unsafe { ctrl.port_connection_valid(ctrl.storage[index].port) }
+    {
+        return Err(UsbError::NoDevice);
+    }
 
     let (dci, max_transfer) = {
         let dev = &mut ctrl.storage[index];
@@ -1823,100 +1876,83 @@ unsafe fn bulk_chunk(
     dci: u8,
     data: &mut [u8],
 ) -> Result<usize, UsbError> {
-    let Some(mut dma) = DmaBuffer::allocate(data.len()) else {
+    let size = data.len().checked_mul(2).ok_or(UsbError::NoMemory)?;
+    let Some(mut dma) = OwnedDma::allocate(ctrl.ac64, size) else {
         return Err(UsbError::NoMemory);
     };
+    // A Normal TRB may not cross a 64 KiB boundary.
+    let start = dma.phys();
+    let room = 0x1_0000 - (start as usize & 0xffff);
+    let offset = if room < data.len() { room } else { 0 };
     if !dir_in {
-        dma.as_mut_slice().copy_from_slice(data);
+        dma.0.as_mut_slice()[offset..offset + data.len()].copy_from_slice(data);
     }
-    let phys = dma.physical_address() as u64;
+    let phys = start + offset as u64;
 
     let slot = ctrl.storage[device_index].slot;
     let Some(mut ring) = ctrl.storage[device_index].endpoint(dir_in).ring.take() else {
         return Err(UsbError::NoDevice);
     };
 
-    let mut trb_control = (TRB_NORMAL << 10) | (1 << 5); // ISP = 1
-    if dir_in {
-        trb_control |= 1 << 16;
-    }
+    let trb_control = (TRB_NORMAL << 10) | (1 << 5) | (1 << 2); // IOC | ISP
+    let trb = ring.phys + ring.index as u64 * TRB_SIZE as u64;
     ring.push(phys, data.len() as u32, trb_control);
     ctrl.doorbell(slot, dci as u32);
 
-    let mut event = ctrl.wait_transfer_event(slot, dci, BULK_TIMEOUT_MS);
-
-    // Кольцо возвращаем устройству в любом случае.
-    ctrl.storage[device_index].endpoint(dir_in).ring = Some(ring);
-
-    let mut result = event.map(|(code, residual)| (code, residual));
-    let failed = match result {
-        None => true,
-        Some((code, _)) => code != CC_SUCCESS && code != CC_SHORT_PACKET,
-    };
-
-    if failed {
-        // Один сбой оставляет endpoint в Halted. Пробуем вернуть его и
-        // повторить передачу: иначе накопитель «отваливается» до
-        // переподключения, хотя устройство в порядке.
-        if ctrl.recover_endpoint(device_index, dir_in) {
-            let mut retry_ring = match ctrl.storage[device_index].endpoint(dir_in).ring.take() {
-                Some(value) => value,
-                None => return Err(UsbError::NoDevice),
-            };
-            retry_ring.push(phys, data.len() as u32, trb_control);
-            ctrl.doorbell(slot, dci as u32);
-            event = ctrl.wait_transfer_event(slot, dci, BULK_TIMEOUT_MS);
-            ctrl.storage[device_index].endpoint(dir_in).ring = Some(retry_ring);
-            result = event;
+    let event = ctrl.wait_transfer_event(slot, dci, trb, BULK_TIMEOUT_MS);
+    let result = match event {
+        Some((CC_SUCCESS | CC_SHORT_PACKET, residual)) => {
+            let received = data.len().saturating_sub(residual);
+            if dir_in && received > 0 {
+                data[..received].copy_from_slice(&dma.0.as_slice()[offset..offset + received]);
+            }
+            Ok(received)
         }
-    }
-
-    let Some((code, residual)) = result else {
-        return Err(UsbError::Timeout);
+        other => {
+            println!("[xHCI] slot {} dci {}: bulk {} failed (cc={:?})", slot, dci,
+                if dir_in { "IN" } else { "OUT" }, other.map(|(code, _)| code));
+            // Don't replay a BOT phase. Hold the bounce buffer until the old
+            // TD has been discarded, or until Disable Slot acknowledges it.
+            if !ctrl.recover_endpoint(slot, dci, &ring) {
+                let state = ctrl.slots.iter_mut().find(|s| s.slot == slot).unwrap();
+                state.failed = true;
+                state.pending_dma = Some(dma);
+            }
+            Err(match other {
+                Some((CC_STALL, _)) => UsbError::Stall(CC_STALL),
+                Some((code, _)) => UsbError::Completion(code),
+                None => UsbError::Timeout,
+            })
+        }
     };
-    if code == CC_STALL {
-        return Err(UsbError::Stall);
-    }
-    if code != CC_SUCCESS && code != CC_SHORT_PACKET {
-        // Код завершения в лог: без него «I/O error» не с чем сопоставить.
-        crate::println!(
-            "[xHCI] slot {} dci {}: bulk {} failed, completion code {}",
-            slot,
-            dci,
-            if dir_in { "IN" } else { "OUT" },
-            code
-        );
-        return Err(UsbError::TransferFailed);
-    }
-
-    let received = data.len().saturating_sub(residual.min(data.len()));
-    if dir_in && received > 0 {
-        data[..received].copy_from_slice(&dma.as_slice()[..received]);
-    }
-    Ok(received)
+    ctrl.storage[device_index].endpoint(dir_in).ring = Some(ring);
+    result
 }
 
 /// Bulk-Only Mass Storage Reset + ClearFeature(HALT) на обоих endpoint'ах.
 ///
 /// Вызывается после STALL/timeout: без сброса BOT-сессия остаётся в
 /// рассогласованном состоянии (CSW от предыдущей команды).
-pub fn resolve_stall(controller: usize, slot: u8) -> Result<(), UsbError> {
+pub fn resolve_stall(controller: usize, slot: u8, connection: u64) -> Result<(), UsbError> {
     let mut controllers = XHCI.lock();
     let Some(ctrl) = controllers.get_mut(controller) else {
         return Err(UsbError::NoDevice);
     };
-    let Some(index) = ctrl.storage.iter().position(|d| d.slot == slot) else {
+    let Some(index) = ctrl.storage.iter().position(|d| d.slot == slot && d.connection == connection) else {
         return Err(UsbError::NoDevice);
     };
     let (interface, in_address, out_address) = {
         let dev = &ctrl.storage[index];
+        if !unsafe { ctrl.port_connection_valid(dev.port) } {
+            return Err(UsbError::NoDevice);
+        }
         (dev.interface, dev.in_address, dev.out_address)
     };
 
     unsafe {
-        let _ = slot_control(ctrl, slot, 0x21, 0xFF, 0, interface as u16, None);
-        let _ = slot_control(ctrl, slot, 0x02, 1, 0, in_address as u16, None);
-        let _ = slot_control(ctrl, slot, 0x02, 1, 0, out_address as u16, None);
+        slot_control(ctrl, slot, 0x21, 0xFF, 0, interface as u16, None)?;
+        slot_control(ctrl, slot, 0x02, 1, 0, in_address as u16, None)?;
+        slot_control(ctrl, slot, 0x02, 1, 0, out_address as u16, None)?;
     }
     Ok(())
 }
@@ -2118,6 +2154,7 @@ pub fn init_controller(bar_phys: u64, mmio_virt: u64) -> bool {
         let hcsparams1 = rd32(mmio_virt + 0x04);
         let hcsparams2 = rd32(mmio_virt + 0x08);
         let hccparams1 = rd32(mmio_virt + 0x10);
+        let ac64 = hccparams1 & 1 != 0;
         let ppc = hccparams1 & (1 << 3) != 0;
         let dboff = rd32(mmio_virt + 0x14) as u64;
         let rtsoff = rd32(mmio_virt + 0x18) as u64;
@@ -2175,7 +2212,8 @@ pub fn init_controller(bar_phys: u64, mmio_virt: u64) -> bool {
             let mut deadline = deadline_ms(CONTROLLER_TIMEOUT_MS);
             while rd32(op + USBSTS) & USBSTS_HCH == 0 {
                 if deadline.expired() {
-                    break;
+                    println!("[xHCI] {:#x}: stop timeout", bar_phys);
+                    return false;
                 }
                 core::hint::spin_loop();
             }
@@ -2194,53 +2232,48 @@ pub fn init_controller(bar_phys: u64, mmio_virt: u64) -> bool {
         let mut deadline = deadline_ms(CONTROLLER_TIMEOUT_MS);
         while rd32(op + USBSTS) & USBSTS_CNR != 0 {
             if deadline.expired() {
-                break;
+                println!("[xHCI] {:#x}: controller not ready after reset", bar_phys);
+                return false;
             }
             core::hint::spin_loop();
         }
 
         // 3. DCBAA + scratchpad buffers (нужны для Address Device на реальном
         //    железе, QEMU обычно обходится без них).
-        let Some((dcbaa_phys, dcbaa_virt)) = alloc_dma(4096) else {
+        let Some(dcbaa) = OwnedDma::allocate(ac64, 4096) else {
             println!("[xHCI] {:#x}: no memory for DCBAA", bar_phys);
             return false;
         };
-        wr64(op + DCBAAP, dcbaa_phys);
+        let (dcbaa_phys, dcbaa_virt) = (dcbaa.phys(), dcbaa.virt());
+        let mut controller_dma = alloc::vec![dcbaa];
 
         let scratchpad_count =
-            (((hcsparams2 >> 21) & 0x1F) | (((hcsparams2 >> 27) & 0x1F) << 5)) as usize;
+            (((hcsparams2 >> 27) & 0x1F) | (((hcsparams2 >> 21) & 0x1F) << 5)) as usize;
         if scratchpad_count > 0 {
-            if let Some((array_phys, array_virt)) = alloc_dma(scratchpad_count * 8) {
-                let mut allocated = 0;
-                for index in 0..scratchpad_count {
-                    match alloc_dma(4096) {
-                        Some((phys, _)) => {
-                            wr64(array_virt + (index as u64) * 8, phys);
-                            allocated += 1;
-                        }
-                        None => break,
-                    }
-                }
-                if allocated == scratchpad_count {
-                    wr64(dcbaa_virt, array_phys);
-                    println!("[xHCI] scratchpad: {} page(s)", scratchpad_count);
-                } else {
-                    println!(
-                        "[xHCI] scratchpad: only {}/{} page(s) allocated",
-                        allocated, scratchpad_count
-                    );
-                }
+            let Some(array) = OwnedDma::allocate(ac64, scratchpad_count * 8) else { return false };
+            for index in 0..scratchpad_count {
+                let Some(page) = OwnedDma::allocate(ac64, 4096) else {
+                    println!("[xHCI] scratchpad allocation failed at {}/{}", index, scratchpad_count);
+                    return false;
+                };
+                wr64(array.virt() + index as u64 * 8, page.phys());
+                controller_dma.push(page);
             }
+            wr64(dcbaa_virt, array.phys());
+            controller_dma.push(array);
         }
 
         // 4. Command ring
-        let Some(mut cmd) = Ring::new() else { return false };
+        let Some(mut cmd) = Ring::new(ac64) else { return false };
         cmd.init_link();
-        wr64(op + CRCR, cmd.phys | 1);
 
         // 5. Event ring + ERST
-        let Some(ev) = Ring::new() else { return false };
-        let Some((erst_phys, erst_virt)) = alloc_dma(4096) else { return false };
+        let Some(ev) = Ring::new(ac64) else { return false };
+        let Some(erst) = OwnedDma::allocate(ac64, 4096) else { return false };
+        let (erst_phys, erst_virt) = (erst.phys(), erst.virt());
+        controller_dma.push(erst);
+        wr64(op + DCBAAP, dcbaa_phys);
+        wr64(op + CRCR, cmd.phys | 1);
         wr64(erst_virt, ev.phys);
         wr32(erst_virt + 8, RING_TRBS as u32);
         wr32(erst_virt + 12, 0);
@@ -2266,6 +2299,8 @@ pub fn init_controller(bar_phys: u64, mmio_virt: u64) -> bool {
         }
         if !running {
             println!("[xHCI] {:#x}: controller did not start", bar_phys);
+            // Run was issued. HCH may change after the timeout.
+            core::mem::forget((cmd, ev, controller_dma));
             return false;
         }
 
@@ -2301,11 +2336,14 @@ pub fn init_controller(bar_phys: u64, mmio_virt: u64) -> bool {
         }
 
         let controller = Controller {
+            ac64,
             op,
             rt,
             db,
             max_ports,
             dcbaa_virt,
+            _controller_dma: controller_dma,
+            context_stride: if hccparams1 & (1 << 2) != 0 { 64 } else { 32 },
             cmd,
             ev,
             keys: Vec::new(),
@@ -2313,8 +2351,11 @@ pub fn init_controller(bar_phys: u64, mmio_virt: u64) -> bool {
             slots: Vec::new(),
             devices: Vec::new(),
             scratchpad_pages: scratchpad_count,
-            rescan: false,
-            port_fail: [0; 32],
+            connection_changed: [false; 256],
+            command_timed_out: false,
+            command_dma: Vec::new(),
+            command_rings: Vec::new(),
+            port_fail: [0; 256],
             extended,
             enumerated: false,
         };
@@ -2336,15 +2377,16 @@ unsafe fn enumerate_ports(ctrl: &mut Controller, controller_index: usize) {
     // приёмник должен завершить detection, на реальном железе это десятки-сотни
     // миллисекунд. В QEMU готово мгновенно, поэтому раньше дефект не
     // проявлялся: на ноутбуке все 15 портов читались как «empty».
-    let deadline = crate::timer::uptime_ms().saturating_add(1000);
-    loop {
+    let mut deadline = deadline_ms(1000);
+    // Независимый предел для цикла с задержкой: одна попытка каждые 10 мс.
+    for attempt in 0..=100 {
         let connected = (1..=ctrl.max_ports)
             .filter(|port| rd32(ctrl.port_reg(*port)) & PORTSC_CCS != 0)
             .count();
-        if connected > 0 || crate::timer::uptime_ms() >= deadline {
+        if connected > 0 || attempt == 100 || deadline.expired() {
             if connected == 0 {
                 println!(
-                    "[xHCI] no port reports a device after 1s (max_ports={})",
+                    "[xHCI] no port reports a device after bounded scan (max_ports={})",
                     ctrl.max_ports
                 );
             }
@@ -2373,9 +2415,212 @@ unsafe fn enumerate_ports(ctrl: &mut Controller, controller_index: usize) {
                     speed_name(speed)
                 );
                 enumerate_device(ctrl, controller_index, port, speed);
+                if !ctrl.devices.iter().any(|d| d.port == port) {
+                    ctrl.port_fail[port as usize] = 1;
+                }
             }
-            None => println!("[xHCI] port {}: reset failed", port),
+            None => {
+                ctrl.port_fail[port as usize] = 1;
+                println!("[xHCI] port {}: reset failed", port);
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::dma::DROPS;
+
+    fn controller(mmio: &mut [u32; 512]) -> Controller {
+        let base = mmio.as_mut_ptr() as u64;
+        Controller {
+            ac64: true,
+            op: base, rt: base + 0x100, db: base + 0x200, max_ports: 1,
+            dcbaa_virt: base + 0x300, _controller_dma: Vec::new(), context_stride: 32,
+            cmd: Ring::new(true).unwrap(), ev: Ring::new(true).unwrap(),
+            keys: Vec::new(), storage: Vec::new(), slots: Vec::new(), devices: Vec::new(),
+            scratchpad_pages: 0, extended: ExtendedCaps::default(), enumerated: false,
+            connection_changed: [false; 256], command_timed_out: false,
+            command_dma: Vec::new(), command_rings: Vec::new(), port_fail: [0; 256],
+        }
+    }
+
+    unsafe fn completion(ctrl: &Controller, index: usize, ptr: u64, slot: u8, code: u32) {
+        ctrl.ev.write_trb(index, ptr, code << 24, command_control(TRB_COMMAND_COMPLETION, slot, 0) | 1);
+    }
+
+    #[test]
+    fn dma_policy_checks_translated_physical_pages_not_virtual_pointer() {
+        use crate::memory::dma::PHYSICAL_OVERRIDE;
+        let top = 1usize << 32;
+        PHYSICAL_OVERRIDE.set(Some(top - 4096));
+        let ring = Ring::new(false).unwrap();
+        assert_eq!(ring.phys, (top - 4096) as u64);
+        assert_ne!(ring.phys, ring.virt);
+        // Requested bytes fit, but the complete (page-rounded) allocation doesn't.
+        PHYSICAL_OVERRIDE.set(Some(top - 64));
+        assert!(OwnedDma::allocate(false, 64).is_none());
+        PHYSICAL_OVERRIDE.set(Some(top));
+        assert!(Ring::new(false).is_none());
+        let mut ring = Ring::new(true).unwrap();
+        unsafe {
+            ring.init_link();
+            assert_eq!(rd32(ring.virt + ((RING_TRBS - 1) * TRB_SIZE + 4) as u64), 1);
+        }
+        PHYSICAL_OVERRIDE.set(None);
+        assert!(!dma_range_supported(true, u64::MAX, 2));
+        assert!(!dma_range_supported(true, 0, 0));
+    }
+
+    #[test]
+    fn control_short_counts_residual_but_requires_matching_status() {
+        for status in [false, true] {
+            let mut mmio = [0; 512];
+            let mut ctrl = controller(&mut mmio);
+            let mut ring = Ring::new(true).unwrap();
+            // Setup at last usable slot, data/status after wrap.
+            ring.index = RING_TRBS - 2;
+            unsafe {
+                ring.init_link();
+                let flags = command_control(TRB_TRANSFER_EVENT, 1, 1) | 1;
+                ctrl.ev.write_trb(0, ring.phys + 32, CC_SUCCESS << 24, flags);
+                ctrl.ev.write_trb(1, ring.phys + 16, CC_SUCCESS << 24, flags | (1 << 2));
+                ctrl.ev.write_trb(2, ring.phys, (CC_SHORT_PACKET << 24) | 5, flags);
+                if status { ctrl.ev.write_trb(3, ring.phys + 16, CC_SUCCESS << 24, flags); }
+                assert_eq!(control_transfer_raw(&mut ctrl, 1, &mut ring, 0x80, 6, 0x100, 0,
+                    Some((8, 0x1_0000_0000))), if status { Ok(3) } else { Err(UsbError::Timeout) });
+                assert_eq!(rd32(ring.virt + 4), 1); // high data address not truncated
+            }
+        }
+    }
+
+    #[test]
+    fn budget_keeps_first_unhandled_event_even_on_ring_wrap() {
+        for count in [64, 65, 128, 130] {
+            let mut mmio = [0; 512];
+            let mut ctrl = controller(&mut mmio);
+            ctrl.ev.index = 230;
+            for n in 230..230 + count {
+                let cycle = u32::from(n < RING_TRBS);
+                unsafe { ctrl.ev.write_trb(n % RING_TRBS, (n as u64) << 4, 0, cycle) };
+            }
+            // Entries following the wrapped producer still have the old cycle.
+            unsafe { ctrl.ev.write_trb((230 + count) % RING_TRBS, 0, 0, 1) };
+            for consumed in (64..count + 64).step_by(64) {
+                unsafe { ctrl.drain_events() };
+                assert_eq!(ctrl.ev.index, (230 + consumed.min(count)) % RING_TRBS);
+            }
+            assert!(unsafe { ctrl.next_event() }.is_none());
+        }
+    }
+
+    #[test]
+    fn recovery_words_and_command_wait_dispatch() {
+        let mut mmio = [0; 512];
+        let mut ctrl = controller(&mut mmio);
+        let output = OwnedDma(DmaBuffer::allocate(4096).unwrap());
+        let ring = Ring::new(true).unwrap();
+        ctrl.slots.push(SlotState {
+            slot: 1, port: 1, speed: SPEED_HIGH, ep0: None, context: Some(output),
+            pending_dma: None, failed: false,
+        });
+        ctrl.keys.push(HidKeyboard {
+            slot: 2, dci: 3, ring: Ring::new(true).unwrap(),
+            report: OwnedDma(DmaBuffer::allocate(64).unwrap()),
+            max_packet: 8, pending: true, reports: 0,
+        });
+        unsafe {
+            wr32(ctrl.port_reg(1), PORTSC_CSC | PORTSC_CCS);
+            wr32(ctrl.slots[0].context.as_ref().unwrap().virt() + 3 * 32, 2);
+            ctrl.ev.write_trb(0, 0, CC_SUCCESS << 24, command_control(TRB_TRANSFER_EVENT, 2, 3) | 1);
+            ctrl.ev.write_trb(1, 1 << 24, 0, (TRB_PORT_STATUS_CHANGE << 10) | 1);
+            completion(&ctrl, 2, ctrl.cmd.phys + 32, 1, 5); // stale completion for same slot
+            completion(&ctrl, 3, ctrl.cmd.phys, 1, CC_SUCCESS);
+            completion(&ctrl, 4, ctrl.cmd.phys + 16, 1, CC_SUCCESS);
+            assert!(ctrl.recover_endpoint(1, 3, &ring));
+            assert_eq!(rd32(ctrl.cmd.virt + 8), 0);
+            assert_eq!(rd32(ctrl.cmd.virt + 12), 0x0103_3801);
+            assert_eq!(rd32(ctrl.cmd.virt + 24), 0);
+            assert_eq!(rd32(ctrl.cmd.virt + 28), 0x0103_4001);
+            assert_eq!(rd32(ctrl.cmd.virt + 16), ring.phys as u32 | 1);
+        }
+        assert_eq!(ctrl.keys[0].reports, 1);
+        assert!(ctrl.connection_changed[1]);
+        assert_eq!(ctrl.ev.index, 5);
+    }
+
+    #[test]
+    fn dma_survives_unacknowledged_transfer_and_disable_slot() {
+        for complete in [true, false] {
+            let mut mmio = [0; 512];
+            let mut ctrl = controller(&mut mmio);
+            let output = OwnedDma(DmaBuffer::allocate(4096).unwrap());
+            unsafe { wr32(ctrl.dcbaa_virt + 8, output.phys() as u32) };
+            ctrl.slots.push(SlotState {
+                slot: 1, port: 1, speed: SPEED_HIGH, ep0: Ring::new(true), context: Some(output),
+                pending_dma: None, failed: false,
+            });
+            let before = DROPS.get();
+            let mut dst = [0xaa; 8];
+            unsafe {
+                assert_eq!(slot_control(&mut ctrl, 1, 0x80, 6, 0x100, 0, Some(&mut dst)), Err(UsbError::Timeout));
+                assert_eq!(dst, [0xaa; 8]);
+                assert!(ctrl.slots[0].pending_dma.is_some());
+                assert_eq!(DROPS.get(), before);
+                if complete {
+                    completion(&ctrl, 0, ctrl.cmd.phys, 1, CC_SUCCESS);
+                }
+                ctrl.disable_slot(1);
+                assert_eq!(rd32(ctrl.cmd.virt + 12), 0x0100_2801);
+                if complete {
+                    assert!(ctrl.slots.is_empty());
+                    assert_eq!(rd32(ctrl.dcbaa_virt + 8), 0);
+                    assert_eq!(DROPS.get(), before + 3);
+                } else {
+                    assert!(ctrl.command_timed_out);
+                    assert_eq!(ctrl.slots.len(), 1);
+                    assert_eq!(DROPS.get(), before);
+                    assert!(ctrl.command(0, TRB_ENABLE_SLOT, 0).is_none());
+                    assert_eq!(ctrl.cmd.index, 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn late_bulk_event_cannot_complete_next_transfer_or_release_its_dma() {
+        let mut mmio = [0; 512];
+        let mut ctrl = controller(&mut mmio);
+        let output = OwnedDma(DmaBuffer::allocate(4096).unwrap());
+        let ring = Ring::new(true).unwrap();
+        ctrl.slots.push(SlotState {
+            slot: 1, port: 1, speed: SPEED_HIGH, ep0: None, context: Some(output),
+            pending_dma: None, failed: false,
+        });
+        unsafe {
+            // Running bulk IN; the old completion is for the same slot and DCI.
+            wr32(ctrl.slots[0].context.as_ref().unwrap().virt() + 3 * 32, 1);
+            ctrl.ev.write_trb(0, ring.phys + 16, CC_SUCCESS << 24,
+                command_control(TRB_TRANSFER_EVENT, 1, 3) | 1);
+        }
+        ctrl.storage.push(StorageDevice {
+            connection: 1, slot: 1, port: 1, speed: SPEED_HIGH, max_burst: 0,
+            vendor: 0, product: 0, interface: 0, in_address: 0x81, out_address: 2,
+            in_ep: BulkEndpoint { dci: 3, max_packet: 512, ring: Some(ring) },
+            out_ep: BulkEndpoint { dci: 4, max_packet: 512, ring: None },
+            max_transfer: 512,
+        });
+        let before = DROPS.get();
+        let mut dst = [0xaa; 512];
+        unsafe {
+            assert_eq!(bulk_chunk(&mut ctrl, 0, true, 3, &mut dst), Err(UsbError::Timeout));
+            assert_eq!(rd32(ctrl.cmd.virt + 12), 0x0103_3c01); // Stop Endpoint
+        }
+        assert_eq!(dst, [0xaa; 512]);
+        assert!(ctrl.slots[0].failed);
+        assert!(ctrl.slots[0].pending_dma.is_some());
+        assert_eq!(DROPS.get(), before);
     }
 }
 

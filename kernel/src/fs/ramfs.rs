@@ -54,11 +54,13 @@ struct RamFsInner {
 #[derive(Clone)]
 pub struct RamFs {
     inner: Arc<Mutex<RamFsInner>>,
+    root: bool,
 }
 
 impl RamFs {
     pub fn new() -> Self {
         RamFs {
+            root: false,
             inner: Arc::new(Mutex::new(RamFsInner {
                 entries: Vec::new(),
                 mounted: false,
@@ -66,9 +68,33 @@ impl RamFs {
         }
     }
 
+    pub(super) fn new_root() -> Self {
+        Self { root: true, ..Self::new() }
+    }
+
+    fn reserved(&self, path: &str) -> bool {
+        self.root && matches!(path, "/var/log/boot.log" | "/var/log/shell.log")
+    }
+
+    pub(super) fn stage_log(&self, path: &str) -> Result<Box<dyn PendingWrite>, FsError> {
+        if !self.reserved(path) { return Err(FsError::PermissionDenied); }
+        self.stage_file(path.into(), true)
+    }
+
+    fn stage_file(&self, path: String, replace: bool) -> Result<Box<dyn PendingWrite>, FsError> {
+        let inner = self.inner.lock();
+        if !parent_exists(&inner.entries, &path) { return Err(FsError::NotFound); }
+        if let Some(entry) = inner.entries.iter().find(|e| e.name == path) {
+            if entry.file_type != FileType::File { return Err(FsError::IsADirectory); }
+            if !replace { return Err(FsError::AlreadyExists); }
+        }
+        Ok(Box::new(RamWrite { fs: self.clone(), file: RamFsEntry::new_file(&path), replace }))
+    }
+
     /// Записать данные в существующий файл напрямую (для init).
     pub fn write_data(&self, path: &str, data: &[u8]) -> Result<(), FsError> {
         let path = normalize_path(path);
+        if self.reserved(&path) { return Err(FsError::ReadOnly); }
         let mut inner = self.inner.lock();
 
         for entry in &mut inner.entries {
@@ -159,6 +185,7 @@ impl FileSystem for RamFs {
 
     fn open(&self, path: &str) -> Result<Box<dyn File>, FsError> {
         let path = normalize_path(path);
+        let writable = !self.reserved(&path);
         let inner = self.inner.lock();
 
         if inner
@@ -171,7 +198,7 @@ impl FileSystem for RamFs {
                 inner: self.inner.clone(),
                 path,
                 position: 0,
-                writable: true,
+                writable,
             }));
         }
 
@@ -180,6 +207,7 @@ impl FileSystem for RamFs {
 
     fn create(&mut self, path: &str) -> Result<Box<dyn File>, FsError> {
         let path = normalize_path(path);
+        if self.reserved(&path) { return Err(FsError::ReadOnly); }
         let mut inner = self.inner.lock();
 
         if inner.entries.iter().any(|e| e.name == path) {
@@ -206,18 +234,19 @@ impl FileSystem for RamFs {
 
     fn stage(&self, path: &str, replace: bool) -> Result<Box<dyn PendingWrite>, FsError> {
         let path = normalize_path(path);
-        let inner = self.inner.lock();
-        if !parent_exists(&inner.entries, &path) { return Err(FsError::NotFound); }
-        if let Some(entry) = inner.entries.iter().find(|e| e.name == path) {
-            if entry.file_type != FileType::File { return Err(FsError::IsADirectory); }
-            if !replace { return Err(FsError::AlreadyExists); }
-        }
-        Ok(Box::new(RamWrite { fs: self.clone(), file: RamFsEntry::new_file(&path), replace }))
+        if self.reserved(&path) { return Err(FsError::ReadOnly); }
+        self.stage_file(path, replace)
+    }
+
+    fn check_move_source(&self, path: &str) -> Result<(), FsError> {
+        if self.reserved(&normalize_path(path)) { return Err(FsError::ReadOnly); }
+        Ok(())
     }
 
     fn rename(&mut self, source: &str, dest: &str) -> Result<(), FsError> {
         let source = normalize_path(source);
         let dest = normalize_path(dest);
+        if self.reserved(&source) || self.reserved(&dest) { return Err(FsError::ReadOnly); }
         let mut inner = self.inner.lock();
         let entries = &mut inner.entries;
         let src = entries.iter().position(|e| e.name == source).ok_or(FsError::NotFound)?;
@@ -235,6 +264,8 @@ impl FileSystem for RamFs {
     }
 
     fn touch(&mut self, path: &str) -> Result<(), FsError> {
+        let path = normalize_path(path);
+        if self.reserved(&path) { return Err(FsError::ReadOnly); }
         let mut inner = self.inner.lock();
         let entry = inner.entries.iter_mut().find(|e| e.name == path).ok_or(FsError::NotFound)?;
         if entry.file_type != FileType::File { return Err(FsError::IsADirectory); }
@@ -244,6 +275,7 @@ impl FileSystem for RamFs {
 
     fn remove(&mut self, path: &str) -> Result<(), FsError> {
         let path = normalize_path(path);
+        if self.reserved(&path) { return Err(FsError::ReadOnly); }
         if path == "/" {
             return Err(FsError::PermissionDenied);
         }
@@ -262,6 +294,7 @@ impl FileSystem for RamFs {
 
     fn mkdir(&mut self, path: &str) -> Result<(), FsError> {
         let path = normalize_path(path);
+        if self.reserved(&path) { return Err(FsError::ReadOnly); }
         if path == "/" {
             return Err(FsError::AlreadyExists);
         }
@@ -280,6 +313,7 @@ impl FileSystem for RamFs {
 
     fn rmdir(&mut self, path: &str) -> Result<(), FsError> {
         let path = normalize_path(path);
+        if self.root && matches!(path.as_str(), "/var" | "/var/log") { return Err(FsError::PermissionDenied); }
         if path == "/" {
             return Err(FsError::PermissionDenied);
         }

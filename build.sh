@@ -452,6 +452,8 @@ build-script-test|script|build-script-test|
 host-test|host|host-test|
 file-operations-test|host|file-operations-test|
 edit-test|host|edit-test|
+timeout-test|run|timeout-test|
+ahci-read-test|run|ahci-read-test|
 foreign-disk-test|run|foreign-disk-test|
 clean||clean|
 debug|run|run|

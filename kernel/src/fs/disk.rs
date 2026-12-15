@@ -49,6 +49,9 @@ impl DiskIo for SharedDisk {
     fn volume_id(&self) -> Option<(usize, u64)> { Some((self.id(), 0)) }
     fn sector_size(&self) -> usize { self.sector_size }
     fn is_read_only(&self) -> bool { self.read_only }
+    fn is_unavailable_usb(&self) -> bool {
+        self.device.with(|disk| Ok(disk.is_unavailable_usb())).unwrap_or(false)
+    }
 
     fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), FsError> {
         self.device.with(|disk| disk.read(sector, buf))
@@ -57,6 +60,10 @@ impl DiskIo for SharedDisk {
     fn write(&mut self, sector: u64, buf: &[u8]) -> Result<(), FsError> {
         if self.read_only { return Err(FsError::ReadOnly); }
         self.device.with(|disk| disk.write(sector, buf))
+    }
+
+    fn flush(&mut self) -> Result<(), FsError> {
+        self.device.with(|disk| disk.flush())
     }
 
     fn read_lba(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), FsError> {
@@ -76,6 +83,8 @@ impl CountingDisk {
 }
 
 impl DiskIo for CountingDisk {
+    fn flush(&mut self) -> Result<(), FsError> { self.inner.flush() }
+    fn is_unavailable_usb(&self) -> bool { self.inner.is_unavailable_usb() }
     fn volume_id(&self) -> Option<(usize, u64)> {
         self.inner.volume_id()
     }
@@ -119,6 +128,10 @@ pub const SECTOR_SIZE: usize = 512;
 
 /// Трейт для дискового ввода-вывода
 pub trait DiskIo: Send + Sync {
+    /// Make previous successful writes durable before publishing dependent metadata.
+    fn flush(&mut self) -> Result<(), FsError> { Err(FsError::NotSupported) }
+    /// Non-I/O check: a disconnected or quarantined USB registration cannot be used again.
+    fn is_unavailable_usb(&self) -> bool { false }
     /// Только на время жизни окна. Один Arc устройства + начало в секторах по 512 Б.
     fn volume_id(&self) -> Option<(usize, u64)> { None }
 

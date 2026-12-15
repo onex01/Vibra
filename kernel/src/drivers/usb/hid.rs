@@ -26,6 +26,7 @@ pub fn handle_boot_report(report: &[u8]) {
 
     let modifiers = report[0];
     let shift = modifiers & 0x22 != 0; // Left/Right Shift
+    let ctrl = modifiers & 0x11 != 0;
 
     let mut current = [0u8; 6];
     current.copy_from_slice(&report[2..8]);
@@ -35,14 +36,17 @@ pub fn handle_boot_report(report: &[u8]) {
         if usage == 0 || previous.contains(&usage) {
             continue;
         }
-        if let Some(key) = translate(usage, shift) {
+        if let Some(key) = translate(usage, shift, ctrl) {
             crate::keyboard::inject_key(key);
         }
     }
     *previous = current;
 }
 
-fn translate(usage: u8, shift: bool) -> Option<KKey> {
+fn translate(usage: u8, shift: bool, ctrl: bool) -> Option<KKey> {
+    if ctrl && matches!(usage, 0x06 | 0x1d) {
+        return Some(KKey::Char(if usage == 0x06 { '\x03' } else { '\x1a' }));
+    }
     let ch = match usage {
         0x04..=0x1D => (b'a' + (usage - 0x04)) as char,
         0x1E..=0x26 => (b'1' + (usage - 0x1E)) as char,
@@ -57,12 +61,13 @@ fn translate(usage: u8, shift: bool) -> Option<KKey> {
         0x2F => '[',
         0x30 => ']',
         0x31 => '\\',
-        0x32 => ';',
-        0x33 => '\'',
-        0x34 => '`',
-        0x35 => ',',
-        0x36 => '.',
-        0x37 => '/',
+        0x32 => '#', // Non-US #/~ key.
+        0x33 => ';',
+        0x34 => '\'',
+        0x35 => '`',
+        0x36 => ',',
+        0x37 => '.',
+        0x38 => '/',
         0x4F => return Some(KKey::Right),
         0x50 => return Some(KKey::Left),
         0x51 => return Some(KKey::Down),

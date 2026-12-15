@@ -4,7 +4,7 @@
 //   [reserved][FAT#1..FAT#n][data clusters...]
 // Корневой каталог — обычная цепочка кластеров (`root_cluster`).
 //
-// Все низкоуровневые операции (сектор, запись элемента FAT во ВСЕ копии,
+// Все низкоуровневые операции (сектор, запись элемента активной/зеркальной FAT,
 // аллокация/освобождение кластеров, запись по смещению с продлением цепочки)
 // реализованы свободными функциями над `Fat32Geo`: один и тот же код
 // используют и VFS-обёртка `Fat32Fs`, и `Fat32File`, и приёмник boot-лога.
@@ -19,12 +19,14 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use super::slot::IoSlot;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 
 const SECTOR_SIZE: usize = 512;
 const FAT_EOC: u32 = 0x0FFF_FFFF;
 const FAT_FREE: u32 = 0x0000_0000;
 const FAT_MASK: u32 = 0x0FFF_FFFF;
+pub(crate) const LOG_VOLUME_LABEL: [u8; 11] = *b"VIBRALOG   ";
 
 /// FAT32 Boot Sector (BPB).
 ///
@@ -112,8 +114,7 @@ impl FatDirEntry {
         self.first_cluster_high = (cluster >> 16) as u16;
         self.first_cluster_low = (cluster & 0xFFFF) as u16;
     }
-    fn get_name(&self) -> String {
-        let mut name = String::new();
+    fn append_name(&self, name: &mut String) {
         for &c in &self.name[0..8] {
             if c != b' ' {
                 name.push(c as char);
@@ -128,7 +129,6 @@ impl FatDirEntry {
                 name.push(c as char);
             }
         }
-        name
     }
 }
 
@@ -136,7 +136,7 @@ impl FatDirEntry {
 #[derive(Clone, Copy)]
 pub struct Fat32Geo {
     pub fat_start_sector: u64,
-    pub fat_count: u8,
+    pub fat_write_count: u8,
     pub fat_size: u32,
     pub data_start_sector: u64,
     pub sectors_per_cluster: u8,
@@ -165,52 +165,104 @@ fn write_sector(disk: &IoSlot<Box<dyn DiskIo>>, sector: u64, buf: &[u8]) -> Resu
     disk.with(|d| d.write(sector, buf))
 }
 
+fn barrier(disk: &IoSlot<Box<dyn DiskIo>>) -> Result<(), FsError> {
+    disk.with(|d| d.flush())
+}
+
 // ==========================================
 // FAT: чтение/запись элементов
 // ==========================================
 
 fn fat_get(disk: &IoSlot<Box<dyn DiskIo>>, geo: &Fat32Geo, cluster: u32) -> Result<u32, FsError> {
-    let offset = cluster as u64 * 4;
-    let sector = geo.fat_start_sector + offset / SECTOR_SIZE as u64;
-    let entry = (offset % SECTOR_SIZE as u64) as usize;
-
-    let mut buf = [0u8; SECTOR_SIZE];
-    read_sector(disk, sector, &mut buf)?;
-    Ok(u32::from_le_bytes([
-        buf[entry],
-        buf[entry + 1],
-        buf[entry + 2],
-        buf[entry + 3],
-    ]) & FAT_MASK)
+    FatReader::new(disk, geo).get(cluster)
 }
 
-/// Записывает элемент FAT во **все** копии таблицы.
-///
-/// Если писать только в первую копию, Windows/chkdsk видят «грязный» том,
-/// а вторая копия остаётся с мусором.
+struct FatReader<'a> {
+    disk: &'a IoSlot<Box<dyn DiskIo>>,
+    geo: &'a Fat32Geo,
+    cached: Option<u64>,
+    buf: [u8; SECTOR_SIZE],
+    check_mirrors: bool,
+}
+
+impl<'a> FatReader<'a> {
+    fn new(disk: &'a IoSlot<Box<dyn DiskIo>>, geo: &'a Fat32Geo) -> Self {
+        Self { disk, geo, cached: None, buf: [0; SECTOR_SIZE], check_mirrors: false }
+    }
+
+    fn get(&mut self, cluster: u32) -> Result<u32, FsError> {
+        self.geo.cluster_to_sector(cluster).ok_or(FsError::IoError)?;
+        let offset = u64::from(cluster) * 4;
+        let sector = self.geo.fat_start_sector + offset / SECTOR_SIZE as u64;
+        let entry = (offset % SECTOR_SIZE as u64) as usize;
+        if self.cached != Some(sector) {
+            self.cached = None;
+            read_sector(self.disk, sector, &mut self.buf)?;
+            if self.check_mirrors {
+                for copy in 1..u64::from(self.geo.fat_write_count) {
+                    let mut mirror = [0; SECTOR_SIZE];
+                    read_sector(self.disk, sector + copy * u64::from(self.geo.fat_size), &mut mirror)?;
+                    // Reserved top bits may differ, but no link may disagree.
+                    if self.buf.chunks_exact(4).zip(mirror.chunks_exact(4)).any(|(a, b)| {
+                        a[..3] != b[..3] || (a[3] ^ b[3]) & 0x0f != 0
+                    }) {
+                        return Err(FsError::IoError);
+                    }
+                }
+            }
+            self.cached = Some(sector);
+        }
+        Ok(u32::from_le_bytes(self.buf[entry..entry + 4].try_into().unwrap()) & FAT_MASK)
+    }
+}
+
+/// Updates the active FAT or every copy on a mirrored volume.
 fn fat_set(
     disk: &IoSlot<Box<dyn DiskIo>>,
     geo: &Fat32Geo,
+    uncertain: &AtomicBool,
     cluster: u32,
     value: u32,
 ) -> Result<(), FsError> {
+    fat_set_before_write(disk, geo, uncertain, cluster, value, || Ok(()))
+}
+
+fn fat_set_before_write(
+    disk: &IoSlot<Box<dyn DiskIo>>,
+    geo: &Fat32Geo,
+    uncertain: &AtomicBool,
+    cluster: u32,
+    value: u32,
+    before_write: impl FnOnce() -> Result<(), FsError>,
+) -> Result<(), FsError> {
+    if uncertain.load(Ordering::Acquire) { return Err(FsError::IoError); }
     let offset = cluster as u64 * 4;
     let sector_in_fat = offset / SECTOR_SIZE as u64;
     let entry = (offset % SECTOR_SIZE as u64) as usize;
 
-    let mut buf = [0u8; SECTOR_SIZE];
-    read_sector(disk, geo.fat_start_sector + sector_in_fat, &mut buf)?;
-    let old = u32::from_le_bytes([buf[entry], buf[entry + 1], buf[entry + 2], buf[entry + 3]]);
-    // Старшие 4 бита зарезервированы и должны сохраняться.
-    let updated = (old & !FAT_MASK) | (value & FAT_MASK);
-    buf[entry..entry + 4].copy_from_slice(&updated.to_le_bytes());
-
-    for copy in 0..geo.fat_count.max(1) as u64 {
-        write_sector(
-            disk,
-            geo.fat_start_sector + copy * geo.fat_size as u64 + sector_in_fat,
-            &buf,
-        )?;
+    // Read/verify all copies before changing any of them. A failed write can
+    // leave only some copies updated; retire this writer in that case.
+    let mut buffers = [[0; SECTOR_SIZE]; 4];
+    let mut expected = None;
+    for (copy, buf) in buffers[..geo.fat_write_count as usize].iter_mut().enumerate() {
+        let sector = geo.fat_start_sector + copy as u64 * u64::from(geo.fat_size) + sector_in_fat;
+        read_sector(disk, sector, buf)?;
+        let old = u32::from_le_bytes(buf[entry..entry + 4].try_into().unwrap());
+        if expected.replace(old & FAT_MASK).is_some_and(|v| v != old & FAT_MASK) {
+            uncertain.store(true, Ordering::Release);
+            return Err(FsError::IoError);
+        }
+        // Preserve neighboring entries and the reserved bits of this copy.
+        let updated = (old & !FAT_MASK) | (value & FAT_MASK);
+        buf[entry..entry + 4].copy_from_slice(&updated.to_le_bytes());
+    }
+    before_write()?;
+    for (copy, buf) in buffers[..geo.fat_write_count as usize].iter().enumerate() {
+        let sector = geo.fat_start_sector + copy as u64 * u64::from(geo.fat_size) + sector_in_fat;
+        if let Err(error) = write_sector(disk, sector, buf) {
+            uncertain.store(true, Ordering::Release);
+            return Err(error);
+        }
     }
     Ok(())
 }
@@ -219,65 +271,75 @@ fn is_end_of_chain(value: u32) -> bool {
     value >= 0x0FFF_FFF8
 }
 
-/// Цепочка кластеров файла (без служебных).
-pub fn chain(
-    disk: &IoSlot<Box<dyn DiskIo>>,
-    geo: &Fat32Geo,
-    start: u32,
-) -> Result<Vec<u32>, FsError> {
-    let mut result = Vec::new();
-    if start < 2 {
-        return Ok(result);
-    }
-
-    let mut cluster = start;
-    let limit = geo.total_clusters as usize;
-    while result.len() < limit {
-        geo.cluster_to_sector(cluster).ok_or(FsError::IoError)?;
-        result.try_reserve(1).map_err(|_| FsError::DiskFull)?;
-        result.push(cluster);
-        let next = fat_get(disk, geo, cluster)?;
-        if is_end_of_chain(next) {
-            return Ok(result);
+impl FatReader<'_> {
+    fn walk(&mut self, start: u32, cancel: bool, mut visit: impl FnMut(u32) -> Result<(), FsError>) -> Result<u32, FsError> {
+        if start == 0 {
+            return Ok(0);
         }
-        cluster = next;
+
+        let mut cluster = start;
+        // Brent's cycle detection uses the same forward reads as traversal.
+        let mut checkpoint = start;
+        let mut span = 1;
+        let mut since_checkpoint = 0;
+        for i in 0..self.geo.total_clusters {
+            if cancel && i % 128 == 0 && crate::poll_cancel() { return Err(FsError::Cancelled); }
+            let next = self.get(cluster)?;
+            visit(cluster)?;
+            if is_end_of_chain(next) {
+                return Ok(i + 1);
+            }
+            since_checkpoint += 1;
+            if next == checkpoint { return Err(FsError::IoError); }
+            if since_checkpoint == span {
+                checkpoint = next;
+                span *= 2;
+                since_checkpoint = 0;
+            }
+            cluster = next;
+        }
+        Err(FsError::IoError)
     }
-    Err(FsError::IoError)
 }
 
 /// Освобождает всю цепочку начиная с `start`.
-fn free_chain(disk: &IoSlot<Box<dyn DiskIo>>, geo: &Fat32Geo, start: u32) -> Result<(), FsError> {
-    // Не выделяем Vec размером со всю цепочку при удалении больших файлов.
-    if start == 0 { return Ok(()); }
+fn free_chain(disk: &IoSlot<Box<dyn DiskIo>>, geo: &Fat32Geo, uncertain: &AtomicBool, start: u32) -> Result<(), FsError> {
+    if start != 0 && uncertain.load(Ordering::Acquire) { return Err(FsError::IoError); }
+    // Complete validation before the first FAT update.
+    let mut fat = FatReader::new(disk, geo);
+    fat.check_mirrors = true;
+    let len = fat.walk(start, false, |_| Ok(()))?;
     let mut cluster = start;
-    for _ in 0..geo.total_clusters {
-        geo.cluster_to_sector(cluster).ok_or(FsError::IoError)?;
+    for _ in 0..len {
         let next = fat_get(disk, geo, cluster)?;
-        if !is_end_of_chain(next) && geo.cluster_to_sector(next).is_none() {
-            return Err(FsError::IoError);
-        }
-        fat_set(disk, geo, cluster, FAT_FREE)?;
+        fat_set(disk, geo, uncertain, cluster, FAT_FREE)?;
         let _ = update_fsinfo(disk, geo, cluster, true);
-        if is_end_of_chain(next) { return Ok(()); }
         cluster = next;
     }
-    Err(FsError::IoError)
+    Ok(())
 }
 
 /// Выделяет свободный кластер и (опционально) привязывает его к `prev`.
 fn alloc_cluster(
     disk: &IoSlot<Box<dyn DiskIo>>,
     geo: &Fat32Geo,
+    uncertain: &AtomicBool,
     prev: Option<u32>,
 ) -> Result<u32, FsError> {
     let end = geo.total_clusters + 2;
     // При последовательной записи продолжаем с соседа предыдущего кластера.
     let first = prev.map_or(2, |p| p.saturating_add(1).min(end));
+    let mut fat = FatReader::new(disk, geo);
     for cluster in (first..end).chain(2..first) {
-        if fat_get(disk, geo, cluster)? == FAT_FREE {
-            fat_set(disk, geo, cluster, FAT_EOC)?;
+        if fat.get(cluster)? == FAT_FREE {
+            fat_set(disk, geo, uncertain, cluster, FAT_EOC)?;
             if let Some(previous) = prev {
-                fat_set(disk, geo, previous, cluster)?;
+                // A durable link must never point to an entry still marked free.
+                if let Err(error) = barrier(disk) {
+                    uncertain.store(true, Ordering::Release);
+                    return Err(error);
+                }
+                fat_set(disk, geo, uncertain, previous, cluster)?;
             }
             let _ = update_fsinfo(disk, geo, cluster, false);
             return Ok(cluster);
@@ -356,9 +418,10 @@ fn write_cluster_range(
 ///
 /// Цепочка продлевается аллокацией кластеров; `*start` обновляется, если файл
 /// был пустым. Возвращает новый размер файла (offset + data.len()).
-pub fn write_range(
+fn write_range(
     disk: &IoSlot<Box<dyn DiskIo>>,
     geo: &Fat32Geo,
+    uncertain: &AtomicBool,
     start: &mut u32,
     offset: u64,
     data: &[u8],
@@ -368,8 +431,8 @@ pub fn write_range(
     }
     let cluster_size = geo.cluster_size as u64;
 
-    let mut cluster = if *start < 2 {
-        let first = alloc_cluster(disk, geo, None)?;
+    let mut cluster = if *start == 0 {
+        let first = alloc_cluster(disk, geo, uncertain, None)?;
         *start = first;
         first
     } else {
@@ -380,8 +443,8 @@ pub fn write_range(
     let mut index = 0u64;
     while index < offset / cluster_size {
         let next = fat_get(disk, geo, cluster)?;
-        cluster = if next < 2 || is_end_of_chain(next) {
-            alloc_cluster(disk, geo, Some(cluster))?
+        cluster = if is_end_of_chain(next) {
+            alloc_cluster(disk, geo, uncertain, Some(cluster))?
         } else {
             next
         };
@@ -399,8 +462,8 @@ pub fn write_range(
 
         if done < data.len() {
             let next = fat_get(disk, geo, cluster)?;
-            cluster = if next < 2 || is_end_of_chain(next) {
-                alloc_cluster(disk, geo, Some(cluster))?
+            cluster = if is_end_of_chain(next) {
+                alloc_cluster(disk, geo, uncertain, Some(cluster))?
             } else {
                 next
             };
@@ -427,21 +490,32 @@ fn entry_bytes(entry: &FatDirEntry) -> [u8; 32] {
     unsafe { core::ptr::read(entry as *const FatDirEntry as *const [u8; 32]) }
 }
 
-/// Читает каталог (всю цепочку) и возвращает записи с именами.
-///
-/// Поддержаны LFN (Long File Name): цепочка записей с атрибутом 0x0F идёт
-/// перед 8.3-записью в обратном порядке.
-fn read_dir(
+/// Visit records in disk order. Keep only one sector and one bounded LFN.
+fn visit_dir(
     disk: &IoSlot<Box<dyn DiskIo>>,
     geo: &Fat32Geo,
     dir_cluster: u32,
-) -> Result<Vec<(DirSlot, String)>, FsError> {
-    let mut result = Vec::new();
-    let mut lfn: Vec<[u16; 13]> = Vec::new();
-
-    for cluster in chain(disk, geo, dir_cluster)? {
+    cancel: bool,
+    decode_names: bool,
+    mut visit: impl FnMut(DirSlot, &str) -> Result<(), FsError>,
+) -> Result<(), FsError> {
+    const MAX_LFN_ENTRIES: usize = 20; // ceil(255 UTF-16 units / 13)
+    if dir_cluster == 0 { return Err(FsError::IoError); }
+    let mut fat = FatReader::new(disk, geo);
+    let mut cluster = dir_cluster;
+    // Validate the entire chain before reading records, even if EOF is early.
+    // Ownership traversal has already validated it (including mirrors).
+    let len = fat.walk(dir_cluster, cancel, |_| Ok(()))?;
+    let mut lfn = [[0u16; 13]; MAX_LFN_ENTRIES];
+    let mut lfn_len = 0;
+    let mut name = String::new();
+    if decode_names {
+        name.try_reserve_exact(MAX_LFN_ENTRIES * 13 * 3).map_err(|_| FsError::ResourceLimit)?;
+    }
+    for _ in 0..len {
         let base = geo.cluster_to_sector(cluster).ok_or(FsError::InvalidPath)?;
         for index in 0..geo.sectors_per_cluster as u64 {
+            if cancel && crate::poll_cancel() { return Err(FsError::Cancelled); }
             let sector = base + index;
             let mut buf = [0u8; SECTOR_SIZE];
             read_sector(disk, sector, &mut buf)?;
@@ -451,62 +525,106 @@ fn read_dir(
                     unsafe { core::ptr::read(buf[offset..].as_ptr() as *const FatDirEntry) };
 
                 if entry.is_end() {
-                    return Ok(result);
+                    return Ok(());
                 }
                 if entry.is_free() {
-                    lfn.clear();
+                    lfn_len = 0;
                     continue;
                 }
                 if entry.is_long_name() {
-                    let mut part = [0u16; 13];
-                    let mut i = 0;
-                    // Поля имени LFN — UTF-16LE: 5 символов (1..11),
-                    // 6 символов (14..26), 2 символа (28..32).
-                    for (from, to) in [(1usize, 11usize), (14, 26), (28, 32)] {
-                        for position in (from..to).step_by(2) {
-                            if i < 13 {
-                                part[i] = u16::from_le_bytes([
-                                    buf[offset + position],
-                                    buf[offset + position + 1],
-                                ]);
-                                i += 1;
-                            }
+                    if lfn_len == MAX_LFN_ENTRIES { return Err(FsError::IoError); }
+                    if decode_names {
+                        for (i, position) in [(1usize, 11usize), (14, 26), (28, 32)]
+                            .into_iter().flat_map(|(from, to)| (from..to).step_by(2)).enumerate()
+                        {
+                            lfn[lfn_len][i] = u16::from_le_bytes([
+                                buf[offset + position], buf[offset + position + 1],
+                            ]);
                         }
                     }
-                    lfn.push(part);
+                    lfn_len += 1;
                     continue;
                 }
 
-                let has_lfn = !lfn.is_empty();
-                let name = if lfn.is_empty() {
-                    entry.get_name()
-                } else {
-                    let mut text = String::new();
-                    for part in lfn.iter().rev() {
-                        for &c in part.iter() {
-                            // 0x0000 — терминатор, 0xFFFF — padding.
-                            if c == 0 || c == 0xFFFF {
-                                continue;
-                            }
-                            text.push(char::from_u32(c as u32).unwrap_or('?'));
-                        }
+                let has_lfn = lfn_len != 0;
+                if decode_names {
+                    name.clear();
+                    for &c in lfn[..lfn_len].iter().rev().flatten() {
+                        if c != 0 && c != 0xffff { name.push(char::from_u32(c as u32).unwrap_or('?')); }
                     }
-                    if text.is_empty() {
-                        entry.get_name()
-                    } else {
-                        text
-                    }
-                };
-                lfn.clear();
+                    if name.is_empty() { entry.append_name(&mut name); }
+                }
+                lfn_len = 0;
 
                 // 0x08 = volume label: в листинг не попадает.
                 if entry.attributes & FatDirEntry::ATTR_VOLUME_ID == 0 {
-                    result.push((DirSlot { entry, sector, offset, has_lfn }, name));
+                    visit(DirSlot { entry, sector, offset, has_lfn }, &name)?;
                 }
             }
         }
+        cluster = fat.get(cluster)?;
     }
-    Ok(result)
+    Ok(())
+}
+
+fn is_dot_entry(slot: &DirSlot) -> bool {
+    slot.entry.is_directory() && !slot.has_lfn
+        && matches!(&slot.entry.name, b".          " | b"..         ")
+}
+
+impl FatReader<'_> {
+    fn entry_chain(&mut self, slot: &DirSlot, cancel: bool, visit: impl FnMut(u32) -> Result<(), FsError>) -> Result<(), FsError> {
+        let clusters = self.walk(slot.entry.get_cluster(), cancel, visit)?;
+        if (slot.entry.is_directory() && clusters == 0)
+            || u64::from(slot.entry.file_size) > u64::from(clusters) * u64::from(self.geo.cluster_size) {
+            return Err(FsError::IoError);
+        }
+        Ok(())
+    }
+}
+
+/// Establish exclusive ownership before allocating, editing or freeing clusters.
+/// A chain ending in a free entry would otherwise allow the allocator to reuse
+/// storage still referenced by a directory entry. Include directories and
+/// allocated file tails beyond EOF. Ignore only actual FAT dot records.
+fn validate_ownership(disk: &IoSlot<Box<dyn DiskIo>>, geo: &Fat32Geo, cancel: bool) -> Result<(), FsError> {
+    // Keep a bounded budget on a kernel with a 64 MiB heap. Refuse writes
+    // when ownership cannot be established within it. RO needs no bitmap.
+    const MAX_BITMAP_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_PENDING_DIRS: usize = 65_536;
+    let len = (geo.total_clusters as usize).div_ceil(8);
+    if len > MAX_BITMAP_BYTES { return Err(FsError::ResourceLimit); }
+    let mut seen = Vec::new();
+    seen.try_reserve_exact(len).map_err(|_| FsError::ResourceLimit)?;
+    seen.resize(len, 0u8);
+    let mut mark = |cluster: u32| {
+        let index = (cluster - 2) as usize;
+        let bit = 1 << (index % 8);
+        let byte = &mut seen[index / 8];
+        if *byte & bit != 0 { return Err(FsError::IoError); }
+        *byte |= bit;
+        Ok(())
+    };
+
+    let mut fat = FatReader::new(disk, geo);
+    fat.check_mirrors = true;
+    fat.walk(geo.root_cluster, cancel, &mut mark)?;
+    let mut dirs = Vec::new();
+    dirs.try_reserve(1).map_err(|_| FsError::ResourceLimit)?;
+    dirs.push(geo.root_cluster);
+    while let Some(start) = dirs.pop() {
+        visit_dir(disk, geo, start, cancel, false, |slot, _| {
+            if is_dot_entry(&slot) { return Ok(()); }
+            fat.entry_chain(&slot, cancel, &mut mark)?;
+            if slot.entry.is_directory() {
+                if dirs.len() == MAX_PENDING_DIRS { return Err(FsError::ResourceLimit); }
+                dirs.try_reserve(1).map_err(|_| FsError::ResourceLimit)?;
+                dirs.push(slot.entry.get_cluster());
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 fn find_in_dir(
@@ -515,13 +633,20 @@ fn find_in_dir(
     dir_cluster: u32,
     name: &str,
 ) -> Result<Option<DirSlot>, FsError> {
-    let short = to_83(name);
-    for (slot, entry_name) in read_dir(disk, geo, dir_cluster)? {
-        if entry_name.eq_ignore_ascii_case(name) || Some(slot.entry.name) == short {
-            return Ok(Some(slot));
-        }
+    // VFS passes normalized paths. Internal FAT dot records are never
+    // addressable as regular slots by direct filesystem callers either.
+    if matches!(name, "." | "..") || name.contains('\0') {
+        return Err(FsError::InvalidPath);
     }
-    Ok(None)
+    let short = to_83(name);
+    let mut found = None;
+    visit_dir(disk, geo, dir_cluster, false, true, |slot, entry_name| {
+        if entry_name.eq_ignore_ascii_case(name) || Some(slot.entry.name) == short {
+            if found.replace(slot).is_some() { return Err(FsError::IoError); }
+        }
+        Ok(())
+    })?;
+    Ok(found)
 }
 
 /// Ищет путь и возвращает запись с адресом. `/` возвращает корень.
@@ -644,53 +769,163 @@ fn set_entry(
     slot: &DirSlot,
     cluster: u32,
     size: u32,
-) -> Result<(), FsError> {
+) -> Result<FatDirEntry, FsError> {
+    let (updated, buf) = prepare_entry(disk, slot, cluster, size)?;
+    write_sector(disk, slot.sector, &buf)?;
+    Ok(updated)
+}
+
+fn prepare_entry(
+    disk: &IoSlot<Box<dyn DiskIo>>,
+    slot: &DirSlot,
+    cluster: u32,
+    size: u32,
+) -> Result<(FatDirEntry, [u8; SECTOR_SIZE]), FsError> {
     let mut buf = [0u8; SECTOR_SIZE];
     read_sector(disk, slot.sector, &mut buf)?;
     let entry = &mut buf[slot.offset..slot.offset + 32];
-    if entry[..11] != slot.entry.name || entry[11] & 0x19 != 0 {
+    if entry[..11] != slot.entry.name || entry[11] & 0x18 != 0 {
         return Err(FsError::Busy);
     }
+    if entry[11] & 1 != 0 { return Err(FsError::ReadOnly); }
     entry[20..22].copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());
     entry[26..28].copy_from_slice(&(cluster as u16).to_le_bytes());
     entry[28..32].copy_from_slice(&size.to_le_bytes());
     let (date, time) = dos_now();
     entry[24..26].copy_from_slice(&date.to_le_bytes());
     entry[22..24].copy_from_slice(&time.to_le_bytes());
-    write_sector(disk, slot.sector, &buf)
+    let updated = unsafe { core::ptr::read_unaligned(entry.as_ptr().cast::<FatDirEntry>()) };
+    Ok((updated, buf))
 }
 
-/// Находит свободный слот в каталоге; при необходимости добавляет кластер.
-fn find_free_slot(
-    disk: &IoSlot<Box<dyn DiskIo>>,
-    geo: &Fat32Geo,
-    dir_cluster: u32,
-) -> Result<(u64, usize), FsError> {
-    let clusters = chain(disk, geo, dir_cluster)?;
-    let mut last = dir_cluster;
+fn check_writable_slot(disk: &IoSlot<Box<dyn DiskIo>>, slot: &DirSlot) -> Result<(), FsError> {
+    if slot.entry.attributes & 1 != 0 { return Err(FsError::ReadOnly); }
+    let mut buf = [0; SECTOR_SIZE];
+    read_sector(disk, slot.sector, &mut buf)?;
+    let current = &buf[slot.offset..slot.offset + 32];
+    if current[..11] == slot.entry.name && current[11] & 1 != 0 {
+        return Err(FsError::ReadOnly);
+    }
+    if current != entry_bytes(&slot.entry) { return Err(FsError::Busy); }
+    Ok(())
+}
 
-    for cluster in clusters {
+struct PreparedDirSlot {
+    sector: u64,
+    offset: usize,
+    buf: [u8; SECTOR_SIZE],
+    // An extension is kept unlinked until the new entry is durable.
+    growth: Option<(u32, u32)>, // (previous tail, new cluster)
+}
+
+impl PreparedDirSlot {
+    fn existing(sector: u64, offset: usize, buf: [u8; SECTOR_SIZE]) -> Self {
+        Self { sector, offset, buf, growth: None }
+    }
+
+    fn publish(self, fs: &Fat32Fs, staged: u32, cancel: bool) -> Result<(), CommitError> {
+        let writing = "publishing destination; outcome uncertain";
+        let mut started = false;
+        let result: Result<(), CommitError> = (|| {
+            if self.growth.is_some() {
+                // Nothing can reach this sector until the FAT link is written.
+                write_sector(&fs.disk, self.sector, &self.buf)
+                    .map_err(|e| CommitError::new(e, "initializing directory extension"))?;
+            }
+            barrier(&fs.disk).map_err(|e| CommitError::new(e, "flushing staged destination data"))?;
+            let mut begin = || {
+                if cancel && crate::poll_cancel() { return Err(FsError::Cancelled); }
+                started = true;
+                Ok(())
+            };
+            if let Some((tail, new)) = self.growth {
+                // FAT reads (including all mirrors) may fail before any write.
+                let result = fat_set_before_write(&fs.disk, &fs.geo, &fs.uncertain, tail, new, begin);
+                result.map_err(|e| CommitError::new(e, if started { writing } else { "before publishing destination" }))?;
+            } else {
+                begin().map_err(|e| CommitError::new(e, "before publishing destination"))?;
+                write_sector(&fs.disk, self.sector, &self.buf)
+                    .map_err(|e| CommitError::new(e, writing))?;
+            }
+            barrier(&fs.disk).map_err(|e| CommitError::new(e, writing))
+        })();
+        result.map_err(|mut error| {
+            // Once publication is submitted, neither staged cluster can be
+            // freed based on an error: a live directory may now reach them.
+            if !started {
+                let growth = self.growth.map_or(Ok(()), |(_, new)| fs.discard(new));
+                error.cleanup = growth.and(fs.discard(staged)).err();
+            }
+            error
+        })
+    }
+}
+
+/// Находит свободный слот или готовит ещё не привязанный кластер каталога.
+fn find_free_slot(
+    fs: &Fat32Fs,
+    dir_cluster: u32,
+) -> Result<PreparedDirSlot, FsError> {
+    let (disk, geo, uncertain) = (&fs.disk, &fs.geo, &fs.uncertain);
+    if dir_cluster == 0 { return Err(FsError::IoError); }
+    let mut fat = FatReader::new(disk, geo);
+    let len = fat.walk(dir_cluster, false, |_| Ok(()))?;
+    let mut cluster = dir_cluster;
+    let mut last = cluster;
+
+    for _ in 0..len {
         last = cluster;
         let base = geo.cluster_to_sector(cluster).ok_or(FsError::InvalidPath)?;
         for index in 0..geo.sectors_per_cluster as u64 {
             let mut buf = [0u8; SECTOR_SIZE];
             read_sector(disk, base + index, &mut buf)?;
             for offset in (0..SECTOR_SIZE).step_by(32) {
-                if buf[offset] == 0x00 || buf[offset] == 0xE5 {
-                    return Ok((base + index, offset));
+                if buf[offset] == 0xE5 { return Ok(PreparedDirSlot::existing(base + index, offset, buf)); }
+                if buf[offset] == 0x00 {
+                    // Preserve EOF when consuming the terminator. Same-sector
+                    // updates are published together. Otherwise write the new
+                    // terminator while still hidden behind the old one, and let
+                    // the caller's pre-publication barrier make it durable.
+                    if offset + 32 < SECTOR_SIZE {
+                        buf[offset + 32] = 0;
+                    } else {
+                        let next_sector = if index + 1 < u64::from(geo.sectors_per_cluster) {
+                            Some(base + index + 1)
+                        } else {
+                            let next = fat.get(cluster)?;
+                            if is_end_of_chain(next) { None } else {
+                                Some(geo.cluster_to_sector(next).ok_or(FsError::IoError)?)
+                            }
+                        };
+                        if let Some(sector) = next_sector {
+                            let mut next_buf = [0; SECTOR_SIZE];
+                            read_sector(disk, sector, &mut next_buf)?;
+                            if next_buf[0] != 0 {
+                                next_buf[0] = 0;
+                                write_sector(disk, sector, &next_buf)?;
+                            }
+                        }
+                    }
+                    return Ok(PreparedDirSlot::existing(base + index, offset, buf));
                 }
             }
         }
+        cluster = fat.get(cluster)?;
     }
 
-    // Каталог заполнен — добавляем кластер и обнуляем его.
-    let new = alloc_cluster(disk, geo, Some(last))?;
+    // Подготовка вне цепочки: старое содержимое свободного кластера
+    // не должно стать записями каталога, даже если обнуление оборвётся.
+    let new = alloc_cluster(disk, geo, uncertain, None)?;
     let base = geo.cluster_to_sector(new).ok_or(FsError::InvalidPath)?;
     let zeros = [0u8; SECTOR_SIZE];
-    for index in 0..geo.sectors_per_cluster as u64 {
-        write_sector(disk, base + index, &zeros)?;
+    // The first sector will be initialized together with the staged record.
+    for index in 1..geo.sectors_per_cluster as u64 {
+        if let Err(error) = write_sector(disk, base + index, &zeros) {
+            fs.discard(new)?;
+            return Err(error);
+        }
     }
-    Ok((base, 0))
+    Ok(PreparedDirSlot { sector: base, offset: 0, buf: zeros, growth: Some((last, new)) })
 }
 
 /// FAT32-том: геометрия + диск. Один экземпляр на монтирование.
@@ -702,6 +937,7 @@ pub struct Fat32Fs {
     geo: Fat32Geo,
     mounted: bool,
     read_only: bool,
+    uncertain: Arc<AtomicBool>,
 }
 
 impl Fat32Fs {
@@ -710,8 +946,21 @@ impl Fat32Fs {
         Self::with_mode(disk, true)
     }
 
-    /// Чтение и запись. Включается явно (boot-log, тестовые образы).
+    /// Чтение и запись. VIBRALOG reserved for the persistent log writer;
+    /// even another open of the same device (a different Arc) must be RO.
     pub fn new_rw(disk: Box<dyn DiskIo>) -> Result<Self, FsError> {
+        let fs = Self::new_writable(disk)?;
+        if fs.label() == LOG_VOLUME_LABEL { return Err(FsError::ReadOnly); }
+        Ok(fs)
+    }
+
+    pub(crate) fn new_log_writer(disk: Box<dyn DiskIo>) -> Result<Self, FsError> {
+        let fs = Self::new_writable(disk)?;
+        if fs.label() != LOG_VOLUME_LABEL { return Err(FsError::InvalidPath); }
+        Ok(fs)
+    }
+
+    fn new_writable(disk: Box<dyn DiskIo>) -> Result<Self, FsError> {
         if disk.is_read_only() { return Err(FsError::ReadOnly); }
         Self::with_mode(disk, false)
     }
@@ -763,6 +1012,13 @@ impl Fat32Fs {
         let fat_size = (boot.fat_size_32 as u64)
             .checked_mul(sector_shift)
             .ok_or(FsError::InvalidPath)?;
+        let active = (boot.ext_flags & 0x0f) as u8;
+        let (active_fat_start, fat_write_count) = if boot.ext_flags & 0x80 != 0 {
+            if active >= boot.fat_count { return Err(FsError::InvalidPath); }
+            (fat_start + u64::from(active) * fat_size, 1)
+        } else {
+            (fat_start, boot.fat_count)
+        };
         let data_start = fat_start + (boot.fat_count as u64 * fat_size)
             + ((boot.root_entry_count as u64 * 32 + 511) / 512);
         let cluster_size = (512u64 * spc_512) as u32;
@@ -791,8 +1047,8 @@ impl Fat32Fs {
             id, device_ro,
             disk: shared,
             geo: Fat32Geo {
-                fat_start_sector: fat_start,
-                fat_count: boot.fat_count,
+                fat_start_sector: active_fat_start,
+                fat_write_count,
                 fat_size: fat_size as u32,
                 data_start_sector: data_start,
                 sectors_per_cluster: spc_512 as u8,
@@ -804,6 +1060,7 @@ impl Fat32Fs {
             },
             mounted: false,
             read_only: read_only || device_ro,
+            uncertain: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -842,27 +1099,70 @@ impl Fat32Fs {
         }
     }
 
-    /// Цепочка кластеров файла.
-    pub fn clusters(&self, start: u32) -> Result<Vec<u32>, FsError> {
-        chain(&self.disk, &self.geo, start)
+    pub(crate) fn validate_log_chain(&self, slot: &DirSlot) -> Result<(), FsError> {
+        FatReader::new(&self.disk, &self.geo).entry_chain(slot, false, |_| Ok(()))
     }
 
-    /// Запись в файл по смещению. Размер в каталоге обновляет вызывающий
-    /// через `publish_size` — так данные попадают на диск раньше метаданных,
-    /// и при обрыве питания файл не «врёт» о содержимом.
-    pub fn write_at(&mut self, start: &mut u32, offset: u64, data: &[u8]) -> Result<u64, FsError> {
-        if self.read_only {
+    pub(crate) fn writable_log_slot(&self, slot: &DirSlot) -> Result<(), FsError> {
+        if self.read_only || self.label() != LOG_VOLUME_LABEL {
             return Err(FsError::ReadOnly);
         }
-        write_range(&self.disk, &self.geo, start, offset, data)
+        check_writable_slot(&self.disk, slot)
     }
 
-    /// Публикует размер файла в записи каталога.
-    pub fn publish_size(&mut self, slot: &DirSlot, start: u32, size: u32) -> Result<(), FsError> {
-        if self.read_only {
-            return Err(FsError::ReadOnly);
+    pub(crate) fn check_log_name(&self, slot: &DirSlot, name: &str) -> Result<(), FsError> {
+        if slot.has_lfn || Some(slot.entry.name) != to_83(name) {
+            return Err(FsError::InvalidPath);
         }
-        set_entry(&self.disk, slot, start, size)
+        self.writable_log_slot(slot)
+    }
+
+    fn check_mutation(&self, cancel: bool) -> Result<(), FsError> {
+        if self.read_only { return Err(FsError::ReadOnly); }
+        if self.uncertain.load(Ordering::Acquire) { return Err(FsError::IoError); }
+        validate_ownership(&self.disk, &self.geo, cancel)
+    }
+
+    #[cfg(not(test))]
+    pub(crate) fn validate_log_volume(&self) -> Result<(), FsError> {
+        self.check_mutation(false)
+    }
+
+    /// Only the persistent sink owns a writer for this volume. Recheck the
+    /// directory entry before touching clusters, then report the expected
+    /// record if publication starts, even if the final barrier fails.
+    pub(crate) fn write_log_at(
+        &mut self, slot: &DirSlot, offset: u64, data: &[u8], publication: &mut Option<DirSlot>,
+    ) -> Result<(), FsError> {
+        self.writable_log_slot(slot)?;
+        let end = offset.checked_add(data.len() as u64)
+            .and_then(|end| u32::try_from(end).ok()).ok_or(FsError::DiskFull)?;
+        if offset != u64::from(slot.entry.file_size) { return Err(FsError::InvalidPath); }
+        self.check_mutation(false)?;
+        let original = slot.entry.get_cluster();
+        let mut start = original;
+        let prepared = (|| {
+            write_range(&self.disk, &self.geo, &self.uncertain, &mut start, offset, data)?;
+            let record = prepare_entry(&self.disk, slot, start, end)?;
+            barrier(&self.disk)?;
+            Ok(record)
+        })();
+        let (entry, buf) = match prepared {
+            Ok(record) => record,
+            Err(error) => {
+                if original == 0 && start != 0 { self.discard(start)?; }
+                return Err(error);
+            }
+        };
+        // Do not free any chain after a failed publication: the device may
+        // already have persisted the directory sector despite returning an error.
+        *publication = Some(DirSlot { entry, ..*slot });
+        write_sector(&self.disk, slot.sector, &buf)?;
+        barrier(&self.disk)
+    }
+
+    pub(crate) fn same_log_record(a: &DirSlot, b: &DirSlot) -> bool {
+        (a.sector, a.offset, entry_bytes(&a.entry)) == (b.sector, b.offset, entry_bytes(&b.entry))
     }
 
     /// Усекает файл до нуля (освобождая цепочку).
@@ -877,12 +1177,20 @@ impl Fat32Fs {
             return Err(FsError::IsADirectory);
         }
         if slot.entry.attributes & 1 != 0 { return Err(FsError::ReadOnly); }
+        self.check_mutation(false)?;
         set_entry(&self.disk, &slot, 0, 0)?;
+        barrier(&self.disk)?;
         self.reclaim(slot.entry.get_cluster())
     }
 
     fn reclaim(&self, start: u32) -> Result<(), FsError> {
-        free_chain(&self.disk, &self.geo, start).map_err(|_| FsError::CleanupFailed)
+        free_chain(&self.disk, &self.geo, &self.uncertain, start).map_err(|_| FsError::CleanupFailed)
+    }
+
+    fn discard(&self, start: u32) -> Result<(), FsError> {
+        if start == 0 { return Ok(()); }
+        free_chain(&self.disk, &self.geo, &self.uncertain, start).and_then(|_| barrier(&self.disk))
+            .map_err(|_| FsError::StagedCleanupFailed)
     }
 }
 
@@ -896,19 +1204,23 @@ struct FatWrite {
 }
 
 impl FatWrite {
-    fn prepare(&self) -> Result<(u64, [u8; SECTOR_SIZE]), FsError> {
+    fn prepare(&self) -> Result<PreparedDirSlot, FsError> {
         let fs = &self.fs;
         let (date, time) = dos_now();
-        let (sector, offset, mut entry) = match (self.old, fs.lookup(&self.path)?) {
+        let (mut prepared, mut entry) = match (self.old, fs.lookup(&self.path)?) {
             (Some(old), Some((_, _, current))) if old.sector == current.sector
                 && old.offset == current.offset && entry_bytes(&old.entry) == entry_bytes(&current.entry) => {
-                (old.sector, old.offset, old.entry)
+                let mut buf = [0; SECTOR_SIZE];
+                read_sector(&fs.disk, old.sector, &mut buf)?;
+                if buf[old.offset..old.offset + 32] != entry_bytes(&old.entry) {
+                    return Err(FsError::Busy);
+                }
+                (PreparedDirSlot::existing(old.sector, old.offset, buf), old.entry)
             }
             (None, None) => {
                 let (dir, name) = parent_cluster(&fs.disk, &fs.geo, &self.path)?;
                 let name = to_83(&name).ok_or(FsError::NotSupported)?;
-                let (sector, offset) = find_free_slot(&fs.disk, &fs.geo, dir)?;
-                (sector, offset, FatDirEntry {
+                (find_free_slot(fs, dir)?, FatDirEntry {
                     name, attributes: 0x20, reserved: 0, creation_time_tenths: 0,
                     creation_time: time, creation_date: date, last_access_date: date,
                     first_cluster_high: 0, first_cluster_low: 0, write_time: time,
@@ -918,43 +1230,55 @@ impl FatWrite {
             (None, Some(_)) => return Err(FsError::AlreadyExists),
             _ => return Err(FsError::Busy),
         };
-        let mut buf = [0; SECTOR_SIZE];
-        read_sector(&fs.disk, sector, &mut buf)?;
-        let record = &mut buf[offset..offset + 32];
-        if let Some(old) = self.old {
-            if record != entry_bytes(&old.entry) { return Err(FsError::Busy); }
-        } else if !matches!(record[0], 0 | 0xe5) { return Err(FsError::Busy); }
+        let record = &mut prepared.buf[prepared.offset..prepared.offset + 32];
         entry.set_cluster(self.start);
         entry.file_size = self.size;
         entry.write_date = date;
         entry.write_time = time;
         record.copy_from_slice(&entry_bytes(&entry));
-        Ok((sector, buf))
+        Ok(prepared)
+    }
+
+    fn finish(self: Box<Self>, cancel: bool) -> Result<(), CommitError> {
+        let prepared = (|| {
+            self.fs.check_mutation(cancel)
+                .map_err(|e| CommitError::new(e, "checking FAT ownership before publication"))?;
+            self.prepare().map_err(|e| CommitError::new(e, "preparing directory record"))
+        })();
+        let prepared = match prepared {
+            Ok(pair) => pair,
+            Err(mut e) => {
+                e.cleanup = self.abort().err();
+                return Err(e);
+            }
+        };
+        prepared.publish(&self.fs, self.start, cancel)?;
+        if let Some(old) = self.old {
+            self.fs.reclaim(old.entry.get_cluster())
+                .map_err(|e| CommitError::new(e, "destination published; reclaiming old clusters"))?;
+        }
+        Ok(())
     }
 }
 
 impl PendingWrite for FatWrite {
     fn write(&mut self, data: &[u8]) -> Result<usize, FsError> {
         if data.len() > (u32::MAX - self.size) as usize { return Err(FsError::DiskFull); }
-        self.fs.write_at(&mut self.start, self.size as u64, data)?;
+        write_range(&self.fs.disk, &self.fs.geo, &self.fs.uncertain, &mut self.start, self.size as u64, data)?;
         self.size += data.len() as u32;
         Ok(data.len())
     }
 
     fn abort(self: Box<Self>) -> Result<(), FsError> {
-        free_chain(&self.fs.disk, &self.fs.geo, self.start)
+        self.fs.discard(self.start)
     }
 
     fn commit(self: Box<Self>) -> Result<(), FsError> {
-        let (sector, buf) = match self.prepare() {
-            Ok(pair) => pair,
-            Err(e) => { self.abort()?; return Err(e); }
-        };
-        // При ошибке устройства неизвестно, дошёл ли сектор до носителя.
-        // В этом случае не освобождаем ни одну из двух цепочек вслепую.
-        write_sector(&self.fs.disk, sector, &buf)?;
-        if let Some(old) = self.old { self.fs.reclaim(old.entry.get_cluster())?; }
-        Ok(())
+        self.finish(false).map_err(|e| e.cleanup.unwrap_or(e.error))
+    }
+
+    fn commit_transfer(self: Box<Self>) -> Result<(), CommitError> {
+        self.finish(true)
     }
 }
 
@@ -964,6 +1288,7 @@ pub struct Fat32File {
     geo: Fat32Geo,
     slot: DirSlot,
     start_cluster: u32,
+    uncertain: Arc<AtomicBool>,
     size: u64,
     position: u64,
     cursor: (u64, u32),
@@ -1004,15 +1329,22 @@ impl File for Fat32File {
         if self.position > self.size || buf.len() as u64 > u32::MAX as u64 - self.position {
             return Err(FsError::InvalidPath);
         }
+        check_writable_slot(&self.disk, &self.slot)?;
+        if self.uncertain.load(Ordering::Acquire) { return Err(FsError::IoError); }
+        validate_ownership(&self.disk, &self.geo, false)?;
         let new_end = write_range(
             &self.disk,
             &self.geo,
+            &self.uncertain,
             &mut self.start_cluster,
             self.position,
             buf,
         )?;
         let size = self.size.max(new_end);
-        set_entry(&self.disk, &self.slot, self.start_cluster, size as u32)?;
+        barrier(&self.disk)?;
+        let entry = set_entry(&self.disk, &self.slot, self.start_cluster, size as u32)?;
+        barrier(&self.disk)?;
+        self.slot.entry = entry;
         self.cursor = (0, self.start_cluster);
         self.size = size;
         self.position = new_end;
@@ -1049,8 +1381,17 @@ impl FileSystem for Fat32Fs {
     }
 
     fn unmount(&mut self) -> Result<(), FsError> {
+        self.sync("/")?;
         self.mounted = false;
         Ok(())
+    }
+
+    fn is_unavailable_usb(&self) -> bool {
+        self.disk.with(|disk| Ok(disk.is_unavailable_usb())).unwrap_or(false)
+    }
+
+    fn sync(&mut self, _path: &str) -> Result<(), FsError> {
+        if self.read_only { Ok(()) } else { barrier(&self.disk) }
     }
 
     fn open(&self, path: &str) -> Result<Box<dyn File>, FsError> {
@@ -1066,12 +1407,14 @@ impl FileSystem for Fat32Fs {
 
         let start_cluster = slot.entry.get_cluster();
         let size = slot.entry.file_size as usize;
+        FatReader::new(&self.disk, &self.geo).entry_chain(&slot, false, |_| Ok(()))?;
 
         Ok(Box::new(Fat32File {
             disk: self.disk.clone(),
             geo: self.geo,
             slot,
             start_cluster,
+            uncertain: self.uncertain.clone(),
             size: size as u64,
             position: 0,
             cursor: (0, start_cluster),
@@ -1091,15 +1434,57 @@ impl FileSystem for Fat32Fs {
 
     fn same_file(&self, source: &str, dest: &str) -> Result<bool, FsError> {
         if source.eq_ignore_ascii_case(dest) { return Ok(true); }
-        let Some(a) = self.lookup(source)? else { return Err(FsError::NotFound); };
-        Ok(self.lookup(dest)?.is_some_and(|b| (a.2.sector, a.2.offset) == (b.2.sector, b.2.offset)))
+        let Some(a) = find_path(&self.disk, &self.geo, source)? else { return Ok(false); };
+        let Some(b) = find_path(&self.disk, &self.geo, dest)? else { return Ok(false); };
+        Ok((a.sector, a.offset) == (b.sector, b.offset)
+            || (a.entry.is_directory() && b.entry.is_directory()
+                && a.entry.get_cluster() == b.entry.get_cluster()))
+    }
+
+    fn check_merge_names(&self, dir: &str, entries: &[DirEntry]) -> Result<(), FsError> {
+        let Some(dir) = find_path(&self.disk, &self.geo, dir)? else { return Ok(()); };
+        if !dir.entry.is_directory() { return Err(FsError::NotADirectory); }
+        // Precompute incoming aliases, then read the destination directory
+        // once instead of rescanning it for each incoming name.
+        let mut incoming = Vec::new();
+        if entries.len() > 4096 { return Err(FsError::ResourceLimit); }
+        incoming.try_reserve_exact(entries.len()).map_err(|_| FsError::ResourceLimit)?;
+        for entry in entries.iter().filter(|entry| !matches!(entry.name.as_str(), "." | "..")) {
+            incoming.push((entry.name.as_str(), to_83(&entry.name), false));
+        }
+        visit_dir(&self.disk, &self.geo, dir.entry.get_cluster(), true, true, |slot, name| {
+            // Two incoming names may address the same existing slot via its
+            // long spelling and its short alias, even after case folding.
+            let mut claimed = false;
+            for (incoming_name, short, seen) in &mut incoming {
+                if name.eq_ignore_ascii_case(incoming_name) || Some(slot.entry.name) == *short {
+                    if claimed || *seen { return Err(FsError::AlreadyExists); }
+                    *seen = true;
+                    claimed = true;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn check_move_source(&self, path: &str) -> Result<(), FsError> {
+        if self.read_only { return Err(FsError::ReadOnly); }
+        let slot = find_path(&self.disk, &self.geo, path)?.ok_or(FsError::NotFound)?;
+        if slot.entry.attributes & 1 != 0 { return Err(FsError::ReadOnly); }
+        if slot.has_lfn { return Err(FsError::NotSupported); }
+        Ok(())
+    }
+
+    fn check_move_volume(&self) -> Result<(), FsError> {
+        self.check_mutation(true)
     }
 
     fn touch(&mut self, path: &str) -> Result<(), FsError> {
         if self.read_only { return Err(FsError::ReadOnly); }
         let (start, size, slot) = self.lookup(path)?.ok_or(FsError::NotFound)?;
         if slot.entry.attributes & 1 != 0 { return Err(FsError::ReadOnly); }
-        set_entry(&self.disk, &slot, start, size)
+        self.check_mutation(false)?;
+        set_entry(&self.disk, &slot, start, size).map(|_| ())
     }
 
     fn stage(&self, path: &str, replace: bool) -> Result<Box<dyn PendingWrite>, FsError> {
@@ -1112,6 +1497,7 @@ impl FileSystem for Fat32Fs {
             let (_, name) = parent_cluster(&self.disk, &self.geo, path)?;
             to_83(&name).ok_or(FsError::NotSupported)?;
         }
+        self.check_mutation(self.label() != LOG_VOLUME_LABEL)?;
         Ok(Box::new(FatWrite {
             fs: self.clone(), path: String::from(path), old: old.map(|v| v.2), start: 0, size: 0,
         }))
@@ -1121,16 +1507,20 @@ impl FileSystem for Fat32Fs {
         if self.read_only { return Err(FsError::ReadOnly); }
         let (_, _, slot) = self.lookup(source)?.ok_or(FsError::NotFound)?;
         if slot.entry.attributes & 1 != 0 { return Err(FsError::ReadOnly); }
-        if self.lookup(dest)?.is_some() { return Err(FsError::AlreadyExists); }
+        // Staged replacement must publish fresh data before removing the source.
+        if self.lookup(dest)?.is_some() { return Err(FsError::NotSupported); }
         let (from, _) = parent_cluster(&self.disk, &self.geo, source)?;
         let (to, name) = parent_cluster(&self.disk, &self.geo, dest)?;
         // Только переименование в одном каталоге без изменения LFN-цепочки.
         if from != to || slot.has_lfn { return Err(FsError::NotSupported); }
         let name = to_83(&name).ok_or(FsError::NotSupported)?;
+        self.check_mutation(true)?;
         let mut buf = [0; SECTOR_SIZE];
         read_sector(&self.disk, slot.sector, &mut buf)?;
+        if crate::poll_cancel() { return Err(FsError::Cancelled); }
         buf[slot.offset..slot.offset + 11].copy_from_slice(&name);
-        write_sector(&self.disk, slot.sector, &buf)
+        write_sector(&self.disk, slot.sector, &buf)?;
+        barrier(&self.disk)
     }
 
     fn remove(&mut self, path: &str) -> Result<(), FsError> {
@@ -1146,11 +1536,14 @@ impl FileSystem for Fat32Fs {
 
         if slot.has_lfn { return Err(FsError::NotSupported); }
         if slot.entry.attributes & 1 != 0 { return Err(FsError::ReadOnly); }
+        self.check_mutation(true)?;
         // 0xE5 = удалённая запись (имя сохраняется для восстановления).
         let mut buf = [0u8; SECTOR_SIZE];
         read_sector(&self.disk, slot.sector, &mut buf)?;
+        if crate::poll_cancel() { return Err(FsError::Cancelled); }
         buf[slot.offset] = 0xE5;
         write_sector(&self.disk, slot.sector, &buf)?;
+        barrier(&self.disk)?;
         self.reclaim(slot.entry.get_cluster())
     }
 
@@ -1170,16 +1563,12 @@ impl FileSystem for Fat32Fs {
 
         // Каталог обязан занимать хотя бы один кластер: в нём живут записи
         // `.` и `..`, без них том считается повреждённым (chkdsk/fsck).
-        let new_cluster = alloc_cluster(&self.disk, &self.geo, None)?;
+        self.check_mutation(true)?;
+        let new_cluster = alloc_cluster(&self.disk, &self.geo, &self.uncertain, None)?;
         let base = self
             .geo
             .cluster_to_sector(new_cluster)
             .ok_or(FsError::InvalidPath)?;
-
-        let zeros = [0u8; SECTOR_SIZE];
-        for index in 0..self.geo.sectors_per_cluster as u64 {
-            write_sector(&self.disk, base + index, &zeros)?;
-        }
 
         let (date, time) = dos_now();
         let make_entry = |raw_name: [u8; 11], cluster: u32| FatDirEntry {
@@ -1211,15 +1600,24 @@ impl FileSystem for Fat32Fs {
         let mut buf = [0u8; SECTOR_SIZE];
         buf[0..32].copy_from_slice(&entry_bytes(&dot));
         buf[32..64].copy_from_slice(&entry_bytes(&dotdot));
-        write_sector(&self.disk, base, &buf)?;
-
-        // Запись о каталоге в родительском каталоге.
-        let (sector, offset) = find_free_slot(&self.disk, &self.geo, dir_cluster)?;
+        let prepared = (|| {
+            write_sector(&self.disk, base, &buf)?;
+            let zeros = [0u8; SECTOR_SIZE];
+            for index in 1..self.geo.sectors_per_cluster as u64 {
+                write_sector(&self.disk, base + index, &zeros)?;
+            }
+            find_free_slot(self, dir_cluster)
+        })();
+        let mut prepared = match prepared {
+            Ok(value) => value,
+            Err(error) => {
+                self.discard(new_cluster)?;
+                return Err(error);
+            }
+        };
         let entry = make_entry(name83, new_cluster);
-        let mut parent_buf = [0u8; SECTOR_SIZE];
-        read_sector(&self.disk, sector, &mut parent_buf)?;
-        parent_buf[offset..offset + 32].copy_from_slice(&entry_bytes(&entry));
-        write_sector(&self.disk, sector, &parent_buf)
+        prepared.buf[prepared.offset..prepared.offset + 32].copy_from_slice(&entry_bytes(&entry));
+        prepared.publish(self, new_cluster, true).map_err(|e| e.cleanup.unwrap_or(e.error))
     }
 
     fn rmdir(&mut self, path: &str) -> Result<(), FsError> {
@@ -1244,20 +1642,20 @@ impl FileSystem for Fat32Fs {
         // Каталог удаляется только пустым. Записи `.` и `..` пустотой не
         // считаются — иначе `rmdir` сносил бы непустые каталоги, оставляя
         // их содержимое в виде потерянных кластеров.
-        for (entry, name) in read_dir(&self.disk, &self.geo, cluster)? {
-            if name == "." || name == ".." || name.is_empty() {
-                continue;
-            }
-            let _ = entry;
-            return Err(FsError::NotEmpty);
-        }
+        visit_dir(&self.disk, &self.geo, cluster, false, false, |entry, _| {
+            if is_dot_entry(&entry) { Ok(()) } else { Err(FsError::NotEmpty) }
+        })?;
 
         if slot.has_lfn { return Err(FsError::NotSupported); }
+        if slot.entry.attributes & 1 != 0 { return Err(FsError::ReadOnly); }
+        self.check_mutation(true)?;
         // 0xE5 = удалённая запись (имя сохраняется для восстановления).
         let mut buf = [0u8; SECTOR_SIZE];
         read_sector(&self.disk, slot.sector, &mut buf)?;
+        if crate::poll_cancel() { return Err(FsError::Cancelled); }
         buf[slot.offset] = 0xE5;
         write_sector(&self.disk, slot.sector, &buf)?;
+        barrier(&self.disk)?;
         self.reclaim(slot.entry.get_cluster())
     }
 
@@ -1275,10 +1673,20 @@ impl FileSystem for Fat32Fs {
         };
 
         let mut result = Vec::new();
-        for (entry, name) in read_dir(&self.disk, &self.geo, cluster)? {
+        // readdir returns a Vec by contract. Bound that allocation, including
+        // vector growth slack and name storage, even for corrupt FAT images.
+        const MAX_LIST_BYTES: usize = 256 * 1024;
+        let mut bytes = 0;
+        visit_dir(&self.disk, &self.geo, cluster, false, true, |entry, name| {
             if name == "." || name == ".." || name.is_empty() {
-                continue;
+                return Ok(());
             }
+            bytes += 2 * core::mem::size_of::<DirEntry>() + name.len();
+            if bytes > MAX_LIST_BYTES { return Err(FsError::ResourceLimit); }
+            result.try_reserve(1).map_err(|_| FsError::ResourceLimit)?;
+            let mut owned = String::new();
+            owned.try_reserve_exact(name.len()).map_err(|_| FsError::ResourceLimit)?;
+            owned.push_str(name);
             let file_type = if entry.entry.is_directory() {
                 FileType::Directory
             } else {
@@ -1286,14 +1694,15 @@ impl FileSystem for Fat32Fs {
             };
             let perms = if entry.entry.is_directory() { 0o755 } else { 0o644 };
             result.push(DirEntry {
-                name,
+                name: owned,
                 file_type,
                 size: entry.entry.file_size as usize,
                 permissions: Permissions::new(perms),
                 uid: 0,
                 gid: 0,
             });
-        }
+            Ok(())
+        })?;
         Ok(result)
     }
 

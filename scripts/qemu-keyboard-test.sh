@@ -11,6 +11,7 @@ log_dir="$repo_root/build"
 image="$log_dir/hdd.img"
 timeout_seconds="${KEYBOARD_TEST_TIMEOUT:-90}"
 ready_timeout="${BOOT_READY_TIMEOUT:-60}"
+qemu="${QEMU:-qemu-system-x86_64}"
 
 if [[ ! -f "$image" ]]; then
     echo "missing $image; run 'make build' first" >&2
@@ -27,6 +28,8 @@ qemu_key() {
         ' ') echo "spc" ;;
         $'\n') echo "ret" ;;
         '-') echo "minus" ;;
+        '{') echo "shift-bracket_left" ;;
+        '}') echo "shift-bracket_right" ;;
         '.') echo "dot" ;;
         '/') echo "slash" ;;
         # Заглавные буквы — через shift. Раньше QEMU-тесты обходили их
@@ -43,8 +46,8 @@ send_text() {
     local ch
     for ((i = 0; i < ${#text}; i++)); do
         ch="${text:i:1}"
-        echo "sendkey $(qemu_key "$ch")"
-        sleep 0.04
+        echo "sendkey $(qemu_key "$ch") 35"
+        sleep 0.07
     done
 }
 
@@ -80,10 +83,23 @@ run_case() {
         fi
         send_text "diag keyboard"
         send_text $'\n'
+        sleep 0.5
+        if [[ "$name" == usb ]]; then
+            for shortcut in c z; do
+                send_text 'run -e while 1 { }'
+                send_text $'\n'
+                sleep 0.5
+                send_text "echo deferred-$shortcut"
+                echo "sendkey ctrl-$shortcut 80"
+                sleep 0.5
+                send_text $'\n'
+                sleep 0.5
+            done
+        fi
         sleep 3
         echo "quit"
     } | timeout --signal=TERM --kill-after=5s "${timeout_seconds}s" \
-        qemu-system-x86_64 \
+        "$qemu" \
         -m 256M \
         -serial "file:$serial_log" \
         -monitor stdio \
@@ -111,6 +127,14 @@ run_case() {
         echo "  FAIL: HID-отчёты не дошли до драйвера"
         failed=1
     fi
+    if [[ "$name" == usb ]]; then
+        if [[ $(grep -Fc '[Script] Cancelled by user' "$serial_log") -ne 2 ]] ||
+            ! tr -d '\r' < "$serial_log" | grep -ax 'deferred-c' >/dev/null ||
+            ! tr -d '\r' < "$serial_log" | grep -ax 'deferred-z' >/dev/null; then
+            echo '  FAIL: USB Ctrl+C/Z or typeahead during a command'
+            failed=1
+        fi
+    fi
 
     if [[ $failed -eq 0 ]]; then
         echo "  PASS ($serial_log)"
@@ -127,7 +151,7 @@ if [[ "$selection" == "all" || "$selection" == "ps2" ]]; then
     run_case ps2 || status=1
 fi
 if [[ "$selection" == "all" || "$selection" == "usb" ]]; then
-    run_case usb -device nec-usb-xhci,id=xhci -device usb-kbd,bus=xhci.0 || status=1
+    run_case usb -machine i8042=off -device nec-usb-xhci,id=xhci -device usb-kbd,bus=xhci.0 || status=1
 fi
 
 exit $status

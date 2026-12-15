@@ -10,13 +10,12 @@ use super::CmdResult;
 use crate::framebuffer::{Console, COLOR_RED, COLOR_YELLOW};
 use crate::println;
 
-pub fn run(_args: &[&str], console: &mut Console) -> CmdResult {
+pub fn run(args: &[&str], console: &mut Console) -> CmdResult {
     console.print_colored("Shutting down...\n", COLOR_YELLOW);
-
-    // Сохраняем лог до выключения питания: после S5 прочитать его будет
-    // нечем, а последние строки — самые важные для диагностики.
-    crate::boot_log::flush_to_file("/var/log/boot.log");
-    crate::boot_log::checkpoint_now();
+    if !super::sync::flush_storage("quit", console) && !args.contains(&"-f") {
+        console.print_colored("Shutdown cancelled. Retry or use quit -f.\n", COLOR_RED);
+        return CmdResult::Ok;
+    }
 
     match crate::acpi::power::power_off() {
         Err(reason) => {

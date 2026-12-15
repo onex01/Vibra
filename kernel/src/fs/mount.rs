@@ -80,13 +80,15 @@ impl MountTable {
         self.mount(path, fs, true)
     }
     
-    /// Размонтирование
-    pub fn unmount(&mut self, path: &str) -> Result<(), FsError> {
-        let path = super::resolve_path("/", path);
-        if path == "/" {
-            return Err(FsError::PermissionDenied);
-        }
-        if let Some(pos) = self.mounts.iter().position(|mp| mp.path == path) {
+    /// Exact lookup for unmount. Prefix resolution could select the parent.
+    pub(super) fn exact_handle(&self, path: &str) -> Result<(FsHandle, bool), FsError> {
+        self.mounts.iter().find(|mp| mp.path == path)
+            .map(|mp| (mp.fs.clone(), mp.readonly)).ok_or(FsError::NotFound)
+    }
+
+    /// Remove only the exact filesystem checked by the caller.
+    pub(super) fn remove_unmounted(&mut self, path: &str, handle: &FsHandle) -> Result<(), FsError> {
+        if let Some(pos) = self.mounts.iter().position(|mp| mp.path == path && Arc::ptr_eq(&mp.fs, handle)) {
             self.mounts.remove(pos);
             Ok(())
         } else {

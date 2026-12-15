@@ -216,6 +216,7 @@ docs/      актуальные ограничения, архитектура �
 - [ext2/3/4](docs/ext4.md)
 - [vktst](docs/vktst.md)
 - [Сборка и релиз](docs/release.md)
+- [Благодарности и сторонние компоненты](docs/acknowledgements.md)
 - [USB и загрузка](docs/usb_and_boot.md)
 - [Тестовые машины](docs/hardware/matrix.md)
 - [Дорожная карта](docs/roadmap.md)

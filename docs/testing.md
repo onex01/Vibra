@@ -27,21 +27,28 @@ make host-test
 | `make check` | два варианта dev с бюджетом предупреждений, release без COM1, таблица команд и хостовые тесты | rustup/nightly, python3 |
 | `make host-test` | хостовые регрессии без загрузки QEMU и без образов | cargo, rustc |
 | `make edit-test` | редактор: лимиты, UTF-8, отмена, ошибки чтения и сохранения на FAT32 | cargo, rustc |
-| `make file-operations-test` | VFS, RamFS, синтетический FAT32 в памяти, отмена, ошибки записи, повторный `mv` | cargo, rustc |
+| `make file-operations-test` | VFS, RamFS и FAT32 в памяти. Glob, границы каталогов и монтирований, отмена до и после публикации, сбои чтения, записи и удаления | cargo, rustc |
+| `make usb-move-cancel-test` | Ctrl+C/Z через USB HID во время FAT preflight на общем xHCI, без изменений исходного образа и без публикации назначения | qemu, python3, mtools, dosfstools |
 | `make foreign-disk-test` | три загрузки: чужие EFI и KERNEL.ELF, один VIBRALOG по умолчанию, два при явном разрешении; побайтовое сравнение после `sync` | qemu, python3, mtools, dosfstools |
 | `make smoke` | UEFI boot, маркеры boot-пути, prompt, heartbeat | qemu, mtools |
+| `make timeout-test` | Deadline, PRD, IDENTIFY, стоп двигателя, застрявший CI и late DMA на хосте. QEMU без HPET и invariant TSC с пустым xHCI, SATA, PIT и heartbeat | cargo, qemu, mtools, python3 |
+| `make ahci-read-test` | SATA 512 Б через ICH9, ёмкость, FAT32 `ro`, контрольная строка, SHA-256 исходного образа и трасса ATA без записи | qemu, python3, mtools, dosfstools |
 | `make clock-test` | `date`, `uptime`, `diag timer`, `/proc/uptime`, `ls /` | qemu, mtools |
 | `make ramfs-test` | корневой RamFS: `ls`, запись, `hostname`, `/var/log/boot.log`, heap stress | qemu, mtools |
 | `make ro-mount-test` | FAT32 read-only по умолчанию, запись только с `rw` | qemu, mtools, dosfstools |
 | `make bad-fs-test` | битые FAT32/ext2/NTFS/MBR не роняют ядро | qemu, python3 |
 | `make nvme-test` | NVMe Identify/queues, 32K-кластеры, файл 200K, `diag heap-check` | qemu, mtools |
+| `make nvme-format-test` | NVMe отклоняет отдельные/встроенные метаданные и LBA 8 КиБ до создания I/O-очередей, регистрации диска и NVMe I/O | qemu, python3 |
 | `make build-script-test` | `./build.sh`: таблица команд, меню, соответствие командам CI, существование make-целей | bash, make |
 | `make noserial-test` | загрузка без COM1 (`-serial none`) до shell по debugcon-маркерам | qemu |
 | `make serial-input-test` | ввод через COM1 (`-serial stdio`), а не через monitor | qemu |
 | `make usb3-test` | xHCI SuperSpeed: USB3-диск, монтирование, hotplug (device_del/device_add) | qemu |
-| `make usb-storage-test` | USB-накопитель на xHCI через VFS: `mount fat32`, `ls`, `cat`, запись `cp` | qemu, mtools |
+| `make usb-storage-test` | USB-накопитель на xHCI через VFS. `mount fat32`, `ls`, `cat`, перезапись, `cp -r` с glob и `mv` с проверкой содержимого образа | qemu, mtools, dosfstools |
+| `make usb-recovery-test` | Синтетические xHCI MMIO/DMA: DCI, очереди 64/65/128/130, HID/CSC, Disable Slot, AC64 и граница 4 ГиБ, EP0 short + status; EHCI PCI handoff; BOT capacity и `06/28/00` без повтора WRITE(10) | host Cargo |
+| `make usb-cycle-test` | xHCI: повторное использование слота, стабильность имён, отказ I/O старого окна; обычный `umount` сохраняет недоступный USB RW, `umount -f` снимает его с предупреждением | qemu, Python, dosfstools, mtools |
 | `make ehci-test` | EHCI (USB 2.0): USB2-диск, монтирование, чтение, hotplug | qemu, mtools |
-| `make boot-log-test` | запись `/VIBRA.LOG` на раздел `VIBRALOG` и инкрементальный flush | qemu, mtools |
+| `make boot-log-test` | инкрементальный flush обоих журналов без повторов при USB hotplug; отказ записи после переподключения самого приёмника; сохранение префиксов при перезагрузке; отказ `rw` для VFS, контрольный файл и `fsck.fat -n` | qemu, mtools, dosfstools |
+| `make boot-log-readonly-test` | два одноразовых образа: FAT-атрибут ReadOnly отдельно на `VIBRA.LOG` и `SHELL.LOG`; проверяются содержимое, атрибуты, сторонний файл и `fsck.fat -n`. При ReadOnly у `VIBRA.LOG` сравнивается весь образ | qemu, mtools, dosfstools |
 | `make iso-test` | ISO9660 с CD-ROM (ATAPI), Joliet/Rock Ridge, подкаталог | qemu, genisoimage |
 | `make big-fs-test` | NTFS 2 ТБ, GPT-раздел за 2 ТБ, MBR на 4Kn, exFAT по метке, FAT16-диагностика | qemu, ntfs-3g, mtools, python3 |
 | `make shell-test` | Tab, история, `help`, `diag timer`, отсутствие битого prompt | qemu, mtools |
@@ -51,8 +58,21 @@ make host-test
 | `make iso-debug-test` | debug ISO на USB: разделы и запись лога | qemu, mtools, util-linux, xorriso |
 | `make keyboard-test` | PS/2 и USB HID через monitor `sendkey` | qemu, python3 |
 | `make uhci-test` | USB-клавиатура на UHCI (как на чипсетах Intel/AMD) | qemu |
+
+Тесты `boot-log*-test` завершают гостя командой `quit` (ACPI S5), а не
+обрывают QEMU во время записи. Они проверяют штатный flush, а не
+потерю питания: после принудительной остановки между обновлениями FAT и
+каталога может остаться неподключённый кластер.
 | `make iso-smoke` | загрузка гибридного ISO в UEFI и BIOS | qemu, xorriso, OVMF, SeaBIOS |
 | `BOOT_ITERATIONS=10 python3 scripts/qemu-boot-matrix.py` | повторяемость загрузки | qemu, python3 |
+
+Хостовые тесты подключают тот же `ahci_protocol.rs`, который использует
+драйвер, и моделируют поздний DMA по адресу bounce-буфера. Это проверка
+логики владения и порядка остановки. Отказ физического HBA требует
+отдельной проверки. `ahci-read-test` использует синтетический образ с
+одноразовым overlay и проверяет успешный путь. На QEMU 10.0.13
+`ide-hd,logical_block_size=4096` не поддерживается. Для SATA 4Kn нужен
+отдельный стенд. Результаты NVMe 4Kn и окна 4Kn эту проверку не закрывают.
 
 Полный прогон перед релизом:
 
@@ -61,6 +81,8 @@ make host-test
 ./build.sh setup
 make check
 ./build.sh smoke
+make timeout-test
+make ahci-read-test
 ./build.sh clock-test
 ./build.sh ramfs-test
 ./build.sh ro-mount-test

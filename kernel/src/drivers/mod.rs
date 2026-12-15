@@ -1,9 +1,12 @@
 pub mod pci;
+mod pci_bar;
 pub mod ahci;
+mod ahci_protocol;
 pub mod ide;
 pub mod usb;
 pub mod virtio_gpu;
 pub mod nvme;
+mod nvme_protocol;
 pub mod e1000;
 pub mod rtl8139;
 

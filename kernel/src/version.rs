@@ -8,7 +8,7 @@ pub const KERNEL_VERSION: &str = "0.2.0-rc.25.8";
 pub const KERNEL_CODENAME: &str = "Foundation RC25.8";
 
 /// Автор проекта
-pub const AUTHOR: &str = "OneX01";
+pub const AUTHOR: &str = "onex01";
 
 /// Год создания
 pub const YEAR: &str = "2026";

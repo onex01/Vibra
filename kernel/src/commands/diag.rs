@@ -45,6 +45,7 @@ pub fn run(args: &[&str], console: &mut Console) -> CmdResult {
             if args.get(1) == Some(&"retry") {
                 let attempted = crate::drivers::usb::ehci::retry_failed();
                 let cleared = crate::drivers::usb::xhci::retry_failed();
+                crate::drivers::usb::poll_hotplug_and_refresh(true);
                 console.print(&alloc::format!(
                     "[USB] retry: {} port(s) attempted, {} xHCI counter(s) cleared\n",
                     attempted,
@@ -778,7 +779,7 @@ fn diag_disk(console: &mut Console) {
     let infos = crate::drivers::ahci::get_disk_info();
     for info in &infos {
         console.print(&alloc::format!(
-            "  AHCI: {} {} sectors, {} B/sector, serial={}\n",
+            "  AHCI: {} {} sectors of 512 B, logical {} B, serial={}\n",
             info.model, info.total_sectors, info.sector_size, info.serial
         ));
     }

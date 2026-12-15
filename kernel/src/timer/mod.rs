@@ -8,12 +8,11 @@
 //   3. PIT IRQ0 (100 Гц) — самый последний вариант: тикает только при
 //      доставке прерываний.
 //
-// IRQ-тики (`interrupts::idt::TICKS`) нужны ТОЛЬКО планировщику. Время
-// (uptime, wall clock, тайм-ауты драйверов) считается по `now_ns()` и не
-// зависит от того, доставляется ли IRQ0 на конкретной машине. Именно
-// поэтому на реальном ноутбуке, где PIC IRQ0 молчит, `date`/`uptime` раньше
-// показывали нули, а shell мог навсегда остаться в `hlt`.
+// PIT IRQ допустим только после включения прерываний. До этого при
+// отсутствии аппаратных часов драйверы ограничивают число опросов.
 
+mod deadline;
+pub use deadline::Deadline;
 pub mod hpet;
 pub mod rtc;
 
@@ -22,6 +21,23 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::interrupts::idt::TIMER_HZ;
 
 const NS_PER_SEC: u64 = 1_000_000_000;
+
+impl Deadline {
+    pub fn expired(&mut self) -> bool {
+        self.expired_at(now_ns())
+    }
+}
+
+pub fn deadline_ms(ms: u64) -> Deadline {
+    // Резерв не заменяет интервал в миллисекундах. При продвижении
+    // счётчика он восстанавливается, при остановке — исчерпывается.
+    let cap = match source() {
+        ClockSource::None => 200_000,
+        ClockSource::PitIrq => 2_000_000,
+        _ => 500_000,
+    };
+    Deadline::new(now_ns(), ms.saturating_mul(1_000_000), cap)
+}
 
 /// Аккумулированное время в idle. См. `idle_wait`.
 static IDLE_NS: AtomicU64 = AtomicU64::new(0);
@@ -139,15 +155,16 @@ fn calibrate_tsc_hpet() -> Option<u64> {
     let window = hz / 50; // 20 мс
     let h0 = hpet::read_counter();
     let t0 = rdtsc();
-    while hpet::read_counter().wrapping_sub(h0) < window {
+    let mut limit = Deadline::new(h0, window, 100_000);
+    while !limit.expired_at(hpet::read_counter()) {
         core::hint::spin_loop();
     }
     let t1 = rdtsc();
     let h1 = hpet::read_counter();
 
-    let dh = h1.wrapping_sub(h0);
+    let dh = h1.checked_sub(h0)?;
     let dt = t1.wrapping_sub(t0);
-    if dh == 0 || dt == 0 {
+    if dh < window || dh == 0 || dt == 0 {
         return None;
     }
     let tsc_hz = ((dt as u128 * hz as u128) / dh as u128) as u64;
@@ -206,10 +223,42 @@ fn calibrate_tsc_pit() -> Option<u64> {
     }
 }
 
+/// Boot-only minimum delay for AHCI COMRESET. If the early clock cannot
+/// measure it, use PIT channel 2 before speaker setup and IRQ enable.
+pub(crate) fn delay_early_ms(ms: u64) -> bool {
+    let duration = ms.saturating_mul(1_000_000);
+    let start = now_ns();
+    let mut deadline = deadline_ms(ms);
+    while !deadline.expired() {
+        core::hint::spin_loop();
+    }
+    if now_ns().saturating_sub(start) >= duration {
+        return true;
+    }
+    let Ok(count) = u16::try_from(PIT_FREQ.saturating_mul(ms).div_ceil(1000)) else {
+        return false;
+    };
+    if count == 0 {
+        return ms == 0;
+    }
+    unsafe {
+        let saved = inb(0x61);
+        outb(0x61, saved & !3);
+        outb(0x43, 0xb0); // channel 2, mode 0, lobyte/hibyte
+        outb(0x42, count as u8);
+        outb(0x42, (count >> 8) as u8);
+        let armed = inb(0x61) & 0x20 == 0;
+        outb(0x61, (saved & !2) | 1);
+        let complete = armed && (0..100_000).any(|_| inb(0x61) & 0x20 != 0);
+        outb(0x61, saved);
+        complete
+    }
+}
+
 // ======================== Инициализация ========================
 
-/// Инициализация часов. Вызывается один раз на шаге `[BOOT] Step 8`.
-pub fn init() {
+/// После ACPI, до запуска контроллеров. Здесь недоступны IRQ-тики.
+pub fn init_early() {
     crate::println!("[TIMER] Probing clocks...");
 
     let acpi_hpet = crate::acpi::get().as_ref().and_then(|a| a.hpet_base);
@@ -245,15 +294,14 @@ pub fn init() {
             crate::println!("[TIMER] Clock source: HPET ({} Hz)", hz);
         }
         (None, false) => {
-            set_source(ClockSource::PitIrq, TIMER_HZ, 0);
-            crate::println!(
-                "[TIMER] Clock source: PIT IRQ ticks ({} Hz) — no hardware counter",
-                TIMER_HZ
-            );
+            crate::println!("[TIMER] No early clock; deferring PIT until IRQ enable");
         }
     }
 
-    // Время BIOS → база wall clock.
+}
+
+/// Время BIOS → база wall clock. Не перезапускаем монотонный счётчик.
+pub fn init() {
     match rtc::read() {
         Some(t) => {
             let unix = t.to_unix();
@@ -275,7 +323,7 @@ pub fn init() {
 
 /// Текущее монотонное время в наносекундах с момента старта часов.
 ///
-/// Не зависит от доставки прерываний: TSC/HPET читаются напрямую.
+/// TSC и HPET читаются напрямую. PIT требует доставки прерываний.
 pub fn now_ns() -> u64 {
     match source() {
         ClockSource::Tsc => raw_to_ns(rdtsc()),
@@ -325,37 +373,15 @@ pub fn sleep_ms(ms: u64) {
     if ms == 0 {
         return;
     }
-    let target = ms.saturating_mul(1_000_000);
-    match source() {
-        ClockSource::None => {
-            // Часы ещё не инициализированы (ранний boot): грубая задержка.
-            for _ in 0..ms.saturating_mul(100_000) {
-                core::hint::spin_loop();
-            }
+    if source() == ClockSource::None {
+        for _ in 0..ms.saturating_mul(100_000).min(200_000) {
+            core::hint::spin_loop();
         }
-        _ => {
-            let start = now_ns();
-            let mut last = start;
-            let mut stalled = 0u32;
-            loop {
-                let now = now_ns();
-                if now.wrapping_sub(start) >= target {
-                    break;
-                }
-                // Источник (PIT IRQ) может не тикать при выключенных
-                // прерываниях — не зависаем навсегда.
-                if now == last {
-                    stalled += 1;
-                    if stalled > 50_000_000 {
-                        break;
-                    }
-                } else {
-                    stalled = 0;
-                    last = now;
-                }
-                core::hint::spin_loop();
-            }
-        }
+        return;
+    }
+    let mut deadline = deadline_ms(ms);
+    while !deadline.expired() {
+        core::hint::spin_loop();
     }
 }
 
@@ -381,7 +407,8 @@ pub fn measure_irq_hz(window_ms: u64) -> u64 {
 /// опрашивать ввод busy-loop вместо `hlt`.
 pub fn post_init() {
     if source() == ClockSource::None {
-        return;
+        set_source(ClockSource::PitIrq, TIMER_HZ, 0);
+        crate::println!("[TIMER] Clock source: PIT IRQ ticks ({} Hz)", TIMER_HZ);
     }
 
     let t0 = crate::interrupts::idt::ticks();

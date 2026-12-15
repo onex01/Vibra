@@ -51,11 +51,12 @@ impl DiskEntry {
 /// Менеджер дисков для монтирования
 pub struct DiskManager {
     disks: Vec<DiskEntry>,
+    usb_connections: Vec<(u64, usize)>,
 }
 
 impl DiskManager {
     pub fn new() -> Self {
-        Self { disks: Vec::new() }
+        Self { disks: Vec::new(), usb_connections: Vec::new() }
     }
 
     /// Зарегистрировать устройство с известными параметрами.
@@ -102,10 +103,45 @@ impl DiskManager {
     ///
     /// Точки монтирования, которые уже держат `Arc` на устройство, не
     /// трогаются: размонтировать их должен пользователь (`umount`).
-    pub fn remove_by_driver(&mut self, driver: &str) -> usize {
+    pub(super) fn remove_disconnected_usb(&mut self, mut connected: impl FnMut(u64) -> bool) -> usize {
         let before = self.disks.len();
-        self.disks.retain(|e| e.driver != driver);
+        self.usb_connections.retain(|&(connection, disk)| {
+            if connected(connection) {
+                return true;
+            }
+            self.disks.retain(|entry| entry.disk.id() != disk);
+            false
+        });
         before - self.disks.len()
+    }
+
+    pub(super) fn track_usb(&mut self, connection: u64, disk: &SharedDisk) {
+        self.usb_connections.push((connection, disk.id()));
+    }
+
+    pub(super) fn remove_device(&mut self, disk: &SharedDisk) {
+        self.disks.retain(|entry| !entry.disk.same_device(disk));
+    }
+
+    pub(super) fn has_usb(&self, connection: u64) -> bool {
+        self.usb_connections.iter().any(|&(id, _)| id == connection)
+    }
+
+    pub(super) fn append_usb(&mut self, pending: &mut Self) {
+        self.usb_connections.append(&mut pending.usb_connections);
+        self.disks.append(&mut pending.disks);
+    }
+
+    pub(super) fn free_sd_name(&self) -> Option<String> {
+        (0..26 * 27).map(|index| {
+            let letter = (b'a' + (index % 26) as u8) as char;
+            if index < 26 {
+                alloc::format!("sd{letter}")
+            } else {
+                let prefix = (b'a' + (index / 26 - 1) as u8) as char;
+                alloc::format!("sd{prefix}{letter}")
+            }
+        }).find(|name| self.find_by_name(name).is_none())
     }
 
 
@@ -122,6 +158,26 @@ impl DiskManager {
     /// Количество дисков
     pub fn count(&self) -> usize {
         self.disks.len()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn sd_names_continue_after_z_without_aliases() {
+    let mut mgr = DiskManager::new();
+    let disk = SharedDisk::new(Box::new(crate::memdisk::MemDisk::fat32()));
+    for i in 0..28 {
+        let name = mgr.free_sd_name().unwrap();
+        match i {
+            25 => assert_eq!(name, "sdz"),
+            26 => assert_eq!(name, "sdaa"),
+            27 => assert_eq!(name, "sdab"),
+            _ => {}
+        }
+        assert!(mgr.find_by_name(&name).is_none());
+        mgr.add_entry(DiskEntry { name, kind: "disk", sectors: 128, offset: 0,
+            fs_type: "fat32", driver: "test", model: String::new(), serial: String::new(),
+            sector_size: 512, label: String::new(), disk: disk.clone() });
     }
 }
 

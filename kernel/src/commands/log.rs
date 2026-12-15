@@ -123,8 +123,9 @@ fn flush(console: &mut Console) -> CmdResult {
     let boot_before = crate::boot_log::usb::written();
     let shell_before = crate::boot_log::usb::shell_written();
 
-    crate::boot_log::flush_all_files();
-    crate::boot_log::checkpoint_now();
+    if let Err(error) = crate::boot_log::checkpoint_now() {
+        console.print_colored(&format!("[LOG] {error}\n"), COLOR_YELLOW);
+    }
 
     let boot_after = crate::boot_log::usb::written();
     let shell_after = crate::boot_log::usb::shell_written();

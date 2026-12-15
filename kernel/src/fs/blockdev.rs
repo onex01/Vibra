@@ -16,17 +16,7 @@ use alloc::boxed::Box;
 ///
 /// Возвращает количество добавленных записей (диски + разделы).
 pub fn probe(mgr: &mut DiskManager) -> usize {
-    let (added, disks) = probe_ahci(mgr);
-    let (ide_added, ide_disks) = probe_ide(mgr, disks);
-    let nvme_first = disks + ide_disks;
-    let (nvme_added, nvme_disks) = probe_nvme(mgr, nvme_first);
-    let atapi_first = nvme_first + nvme_disks;
-    let (atapi_added, atapi_count) = probe_atapi(mgr, atapi_first);
-    added
-        + ide_added
-        + nvme_added
-        + atapi_added
-        + probe_usb(mgr, atapi_first + atapi_count)
+    probe_ahci(mgr) + probe_ide(mgr) + probe_nvme(mgr) + probe_atapi(mgr) + probe_usb(mgr)
 }
 
 /// IDE/PATA-диски (BIOS держит SATA в legacy-режиме).
@@ -35,10 +25,9 @@ pub fn probe(mgr: &mut DiskManager) -> usize {
 /// читать. Раньше он был подключён лишь как приёмник boot-лога: `probe()`
 /// его не вызывал, поэтому на машине с IDE-режимом `disks`/`mount` диск не
 /// видели вообще.
-fn probe_ide(mgr: &mut DiskManager, first_index: usize) -> (usize, usize) {
+fn probe_ide(mgr: &mut DiskManager) -> usize {
     let infos = crate::drivers::ide::disks();
     let mut added = 0usize;
-    let mut disks = 0usize;
 
     for (offset, info) in infos.iter().enumerate() {
         let Some(disk) = crate::drivers::ide::open(offset) else {
@@ -48,8 +37,7 @@ fn probe_ide(mgr: &mut DiskManager, first_index: usize) -> (usize, usize) {
             continue;
         }
 
-        let letter = (b'a' + ((first_index + offset) % 26) as u8) as char;
-        let disk_name = alloc::format!("sd{}", letter);
+        let Some(disk_name) = mgr.free_sd_name() else { break };
         crate::println!(
             "[BLK] {}: {} секторов ({} МиБ) [IDE {}]",
             disk_name,
@@ -71,17 +59,15 @@ fn probe_ide(mgr: &mut DiskManager, first_index: usize) -> (usize, usize) {
                 sector_size: 512,
             },
         );
-        disks += 1;
     }
 
-    (added, disks)
+    added
 }
 
 /// ATAPI CD/DVD: `sr0`, `sr1`, ... (логические блоки 2048 байт).
-fn probe_atapi(mgr: &mut DiskManager, _first_index: usize) -> (usize, usize) {
+fn probe_atapi(mgr: &mut DiskManager) -> usize {
     let ports = crate::drivers::ahci::atapi_ports();
     let mut added = 0usize;
-    let mut count = 0usize;
 
     for (index, port) in ports.iter().enumerate() {
         let Some(disk) = crate::drivers::ahci::AtapiDisk::new(*port) else {
@@ -114,29 +100,22 @@ fn probe_atapi(mgr: &mut DiskManager, _first_index: usize) -> (usize, usize) {
                 sector_size: ss,
             },
         );
-        count += 1;
     }
 
-    (added, count)
+    added
 }
 
-/// SATA-диски: `(число записей, число дисков)`.
-fn probe_ahci(mgr: &mut DiskManager) -> (usize, usize) {
+fn probe_ahci(mgr: &mut DiskManager) -> usize {
     let ports = crate::drivers::ahci::active_ports();
     let mut added = 0usize;
-    let mut disks = 0usize;
 
-    for (idx, port) in ports.iter().enumerate() {
-        let disk_name = alloc::format!("sd{}", (b'a' + (idx % 26) as u8) as char);
-
-        let info = crate::drivers::ahci::identify_device(*port);
-        let sectors = info.as_ref().map(|i| i.total_sectors).unwrap_or(0);
-        let model = info.as_ref().map(|i| i.model.clone()).unwrap_or_default();
-
-        if sectors == 0 {
-            crate::println!("[BLK] {}: нет ответа на IDENTIFY, пропускаем", disk_name);
+    for port in &ports {
+        let Some(info) = crate::drivers::ahci::cached_disk_info(*port) else {
             continue;
-        }
+        };
+        let Some(disk_name) = mgr.free_sd_name() else { break };
+        let sectors = info.total_sectors;
+        let model = info.model.as_str();
 
         crate::println!(
             "[BLK] {}: {} секторов ({} МиБ){}",
@@ -150,10 +129,7 @@ fn probe_ahci(mgr: &mut DiskManager) -> (usize, usize) {
             }
         );
 
-        let shared = SharedDisk::new(Box::new(crate::drivers::ahci::AhciDisk::with_sector_size(
-                *port,
-                info.as_ref().map(|i| i.sector_size).unwrap_or(512),
-            )));
+        let shared = SharedDisk::new(Box::new(crate::drivers::ahci::AhciDisk::from_info(&info)));
 
         added += register(
             mgr,
@@ -162,38 +138,40 @@ fn probe_ahci(mgr: &mut DiskManager) -> (usize, usize) {
             sectors,
             DiskMeta {
                 driver: "ahci",
-                model: model.as_str(),
-                serial: info.as_ref().map(|i| i.serial.as_str()).unwrap_or(""),
-                sector_size: info.as_ref().map(|i| i.sector_size as usize).unwrap_or(512),
+                model,
+                serial: &info.serial,
+                sector_size: info.sector_size as usize,
             },
         );
-        disks += 1;
     }
 
-    (added, disks)
+    added
 }
 
 /// NVMe-накопитель: один namespace, 512-байтные сектора для FS.
-fn probe_nvme(mgr: &mut DiskManager, first_index: usize) -> (usize, usize) {
+fn probe_nvme(mgr: &mut DiskManager) -> usize {
     let Some((blocks, block_size)) = crate::drivers::nvme::disk_info() else {
-        return (0, 0);
+        return 0;
     };
     let Some(disk) = crate::drivers::nvme::create_disk() else {
-        return (0, 0);
+        return 0;
     };
     if blocks == 0 || block_size == 0 {
-        return (0, 0);
+        return 0;
     }
 
     // FS/partition layer считает сектора 512-байтными; адаптер в NvmeDisk
     // переводит их в логические блоки устройства (в т.ч. 4Kn).
-    let sectors = blocks.saturating_mul(block_size as u64) / 512;
+    let Some(bytes) = blocks.checked_mul(block_size as u64) else {
+        crate::println!("[BLK] NVMe capacity cannot be represented in bytes");
+        return 0;
+    };
+    let sectors = bytes / 512;
     if sectors == 0 {
-        return (0, 0);
+        return 0;
     }
 
-    let letter = (b'a' + (first_index % 26) as u8) as char;
-    let disk_name = alloc::format!("sd{}", letter);
+    let Some(disk_name) = mgr.free_sd_name() else { return 0 };
     crate::println!(
         "[BLK] {}: {} секторов ({} МиБ) [NVMe, {} B/block]",
         disk_name,
@@ -205,78 +183,84 @@ fn probe_nvme(mgr: &mut DiskManager, first_index: usize) -> (usize, usize) {
     let (model, serial) = crate::drivers::nvme::metadata()
         .unwrap_or_else(|| (alloc::string::String::new(), alloc::string::String::new()));
     let shared = SharedDisk::new(disk);
-    (
-        register(
+    register(
             mgr,
             &disk_name,
             shared,
             sectors,
             DiskMeta {
-                driver: "nvme",
-                model: model.as_str(),
-                serial: serial.as_str(),
-                sector_size: block_size as usize,
-            },
-        ),
-        1,
+            driver: "nvme",
+            model: model.as_str(),
+            serial: serial.as_str(),
+            sector_size: block_size as usize,
+        },
     )
 }
 
 /// USB-накопители (mass storage). Нумерация продолжает SATA.
-fn probe_usb(mgr: &mut DiskManager, first_index: usize) -> usize {
+fn probe_usb(mgr: &mut DiskManager) -> usize {
     let infos = crate::drivers::usb::storage::disks();
     let mut added = 0usize;
 
-    for (offset, info) in infos.iter().enumerate() {
-        let letter = (b'a' + ((first_index + offset) % 26) as u8) as char;
-        let disk_name = alloc::format!("sd{}", letter);
-
-        let Some(disk) = crate::drivers::usb::storage::open(offset) else {
-            continue;
-        };
-        if info.sectors == 0 {
+    for info in &infos {
+        if mgr.has_usb(info.connection) || info.sectors == 0 {
             continue;
         }
+        let Some(disk_name) = mgr.free_sd_name() else { break };
 
-        crate::println!(
-            "[BLK] {}: {} секторов ({} МиБ) [USB {}]",
-            disk_name,
-            info.sectors,
-            info.size_mb(),
-            info.model()
-        );
-
-        let model = alloc::format!("{} {}", info.vendor, info.product);
-        let shared = SharedDisk::new(disk);
-        added += register(
-            mgr,
-            &disk_name,
-            shared,
-            info.sectors,
-            DiskMeta {
-                driver: "usb",
-                model: model.as_str(),
-                serial: "",
-                sector_size: 512,
-            },
-        );
+        added += register_usb(mgr, &disk_name, info);
     }
 
     added
 }
 
+fn register_usb(mgr: &mut DiskManager, name: &str, info: &crate::drivers::usb::storage::DiskInfo) -> usize {
+    crate::println!("[BLK] {}: {} секторов ({} МиБ) [USB {}]", name, info.sectors, info.size_mb(), info.model());
+    let shared = SharedDisk::new(info.open());
+    let added = register(mgr, name, shared.clone(), info.sectors, DiskMeta {
+        driver: "usb",
+        model: &info.model(),
+        serial: "",
+        sector_size: 512,
+    });
+    if added != 0 && info.is_live() {
+        mgr.track_usb(info.connection, &shared);
+        added
+    } else {
+        mgr.remove_device(&shared);
+        0
+    }
+}
+
 /// Пересобрать записи USB-накопителей после hotplug.
 ///
-/// Удаляет прежние записи `usb` и регистрирует заново то, что драйвер видит
-/// сейчас. Возвращает `(удалено, добавлено)`.
-pub fn refresh_usb(mgr: &mut DiskManager) -> (usize, usize) {
+/// Удаляет записи отключённых устройств и регистрирует новые.
+/// Имена и окна остальных дисков сохраняются. Возвращает `(удалено, добавлено)`.
+pub fn refresh_usb() -> Option<(usize, usize)> {
+    let manager = super::get_disk_manager();
+    // Hotplug runs on the BSP. Keep the registry unlocked for SCSI and
+    // partition I/O, and defer if a caller already holds it.
+    drop(manager.try_lock()?);
     // Сначала синхронизируем список накопителей драйвера: иначе открытие
     // пойдёт по слоту, которого уже нет, и ФС определится как unknown.
     crate::drivers::usb::storage::refresh();
-    let removed = mgr.remove_by_driver("usb");
-    let first = mgr.count();
-    let added = probe_usb(mgr, first);
-    (removed, added)
+    let devices = crate::drivers::usb::storage::disks();
+    let removed = manager.lock().remove_disconnected_usb(|id| devices.iter().any(|d| d.connection == id));
+    let mut added = 0;
+    for info in &devices {
+        let name = {
+            let mgr = manager.lock();
+            if mgr.has_usb(info.connection) || info.sectors == 0 {
+                continue;
+            }
+            mgr.free_sd_name()
+        };
+        let Some(name) = name else { break };
+        let mut pending = DiskManager::new();
+        added += register_usb(&mut pending, &name, info);
+        manager.lock().append_usb(&mut pending);
+    }
+    Some((removed, added))
 }
 
 /// Регистрирует диск и его разделы. Возвращает число добавленных записей.
@@ -328,9 +312,21 @@ fn register(
 ) -> usize {
     let mut added = 0usize;
 
+    if sectors == 0 || sectors > u64::MAX / 512 {
+        crate::println!("[BLK] {disk_name}: invalid disk capacity");
+        return 0;
+    }
+    let mut view = super::partition::PartitionDisk::new(shared.clone(), 0, sectors);
+    let parts = match read_partitions(&mut view, sectors) {
+        Ok(parts) => parts,
+        Err(error) => {
+            crate::println!("[BLK] {disk_name}: cannot register invalid/unreadable partitions ({error:?})");
+            return 0;
+        }
+    };
+
     // Тип ФС самого диска (актуально для «superfloppy» без таблицы).
     let (disk_fs, disk_label) = {
-        let mut view = shared.clone();
         let fs = detect_fs_type(&mut view);
         let label = fs_label(&mut view, fs);
         (fs, label)
@@ -350,11 +346,6 @@ fn register(
         disk: shared.clone(),
     });
     added += 1;
-
-    let parts = {
-        let mut view = shared.clone();
-        read_partitions(&mut view)
-    };
 
     for p in parts {
         let name = part_name(disk_name, p.index);

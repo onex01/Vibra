@@ -15,8 +15,13 @@
 //   ACQ  (0x30) — Admin Completion Queue Base Address
 
 use crate::println;
-use spin::Mutex;
+use spin::Once;
 use core::sync::atomic::{AtomicU64, Ordering};
+use super::nvme_protocol::{namespace_geometry, prp_transfer_fits, PRP_PAGE};
+use crate::fs::vfs::FsError;
+use crate::fs::disk::DiskIo;
+use crate::fs::slot::IoSlot;
+use crate::memory::{dma::DmaBuffer, paging};
 
 // NVMe регистры (смещения от BAR0)
 const NVME_REG_CAP: u64 = 0x00;
@@ -74,6 +79,7 @@ const NVME_ADMIN_CREATE_IO_CQ: u8 = 0x05;
 // NVMe I/O命令 opcodes
 const NVME_IO_READ: u8 = 0x02;
 const NVME_IO_WRITE: u8 = 0x01;
+const NVME_IO_FLUSH: u8 = 0x00;
 
 // MMIO базовый адрес
 static NVME_BASE: AtomicU64 = AtomicU64::new(0);
@@ -131,10 +137,11 @@ fn dma_phys(virt: u64) -> Option<u64> {
 }
 
 /// NVMe контроллер
+#[cfg_attr(test, derive(Default))]
 pub struct NvmeController {
+    retired: bool,
     mmio_base: u64,
     doorbell_stride: u64,
-    page_size: usize,
     // Admin queues
     admin_sq: *mut NvmeSubQueueEntry,
     admin_cq: *mut NvmeCompQueueEntry,
@@ -169,6 +176,7 @@ unsafe impl Sync for NvmeController {}
 impl NvmeController {
     /// Отправить команду в Admin Queue и дождаться ответа
     unsafe fn admin_submit(&mut self, cmd: &NvmeSubQueueEntry) -> Option<NvmeCompQueueEntry> {
+        if self.retired { return None; }
         let slot = self.admin_sq_tail as usize;
         core::ptr::copy_nonoverlapping(
             cmd as *const _ as *const u8,
@@ -181,25 +189,28 @@ impl NvmeController {
 
         // Дверной звонок — записываем new tail в Admin SQ y_doorbell
         let tail_offset = 0x1000; // Admin SQ y_tail doorbell
+        core::sync::atomic::fence(Ordering::SeqCst);
         core::ptr::write_volatile((base + tail_offset) as *mut u32, self.admin_sq_tail as u32);
 
         // Ждём completion: по времени (см. `wait_deadline_ms`).
         let deadline = wait_deadline_ms(2000);
         loop {
-            let comp = &*self.admin_cq.add(self.admin_cq_head as usize);
-            if (comp.status >> 0) & 1 == self.admin_phase as u16 {
+            let comp = self.admin_cq.add(self.admin_cq_head as usize);
+            if core::ptr::addr_of!((*comp).status).read_volatile() & 1 == self.admin_phase as u16 {
                 // Фаза совпала — команда завершена
-                let result = core::ptr::read(comp as *const _ as *const NvmeCompQueueEntry);
+                core::sync::atomic::fence(Ordering::SeqCst);
+                let result = comp.read_volatile();
                 self.admin_cq_head = (self.admin_cq_head + 1) % 64;
                 if self.admin_cq_head == 0 {
                     self.admin_phase = !self.admin_phase;
                 }
 
                 // Дверной звонок — записываем new head в Admin CQ y_doorbell
-                let head_offset = 0x1000 + 4;
+                let head_offset = 0x1000 + self.doorbell_stride;
                 core::ptr::write_volatile((base + head_offset) as *mut u32, self.admin_cq_head as u32);
 
-                return Some(result);
+                if result.cid == cmd.cid && result.sq_id == 0 { return Some(result); }
+                break;
             }
             if wait_expired(deadline) {
                 break;
@@ -207,11 +218,13 @@ impl NvmeController {
         }
 
         println!("[NVMe] Admin command timed out (opcode={:#x})", cmd.opcode);
+        self.retired = true;
         None
     }
 
     /// Отправить I/O команду
     unsafe fn io_submit(&mut self, cmd: &NvmeSubQueueEntry) -> Option<NvmeCompQueueEntry> {
+        if self.retired { return None; }
         let slot = self.io_sq_tail as usize;
         core::ptr::copy_nonoverlapping(
             cmd as *const _ as *const u8,
@@ -223,25 +236,28 @@ impl NvmeController {
         let base = self.mmio_base;
 
         // Дверной звонок — I/O SQ y_tail
-        let tail_offset = 0x1000 + 8;
+        let tail_offset = 0x1000 + 2 * self.doorbell_stride;
+        core::sync::atomic::fence(Ordering::SeqCst);
         core::ptr::write_volatile((base + tail_offset) as *mut u32, self.io_sq_tail as u32);
 
         // Ждём completion: по времени (см. `wait_deadline_ms`).
         let deadline = wait_deadline_ms(2000);
         loop {
-            let comp = &*self.io_cq.add(self.io_cq_head as usize);
-            if (comp.status >> 0) & 1 == self.io_phase as u16 {
-                let result = core::ptr::read(comp as *const _ as *const NvmeCompQueueEntry);
+            let comp = self.io_cq.add(self.io_cq_head as usize);
+            if core::ptr::addr_of!((*comp).status).read_volatile() & 1 == self.io_phase as u16 {
+                core::sync::atomic::fence(Ordering::SeqCst);
+                let result = comp.read_volatile();
                 self.io_cq_head = (self.io_cq_head + 1) % 64;
                 if self.io_cq_head == 0 {
                     self.io_phase = !self.io_phase;
                 }
 
                 // Дверной звонок — I/O CQ y_head
-                let head_offset = 0x1000 + 12;
+                let head_offset = 0x1000 + 3 * self.doorbell_stride;
                 core::ptr::write_volatile((base + head_offset) as *mut u32, self.io_cq_head as u32);
 
-                return Some(result);
+                if result.cid == cmd.cid && result.sq_id == 1 { return Some(result); }
+                break;
             }
             if wait_expired(deadline) {
                 break;
@@ -249,6 +265,7 @@ impl NvmeController {
         }
 
         println!("[NVMe] I/O command timed out (opcode={:#x})", cmd.opcode);
+        self.retired = true;
         None
     }
 
@@ -425,13 +442,13 @@ impl NvmeController {
     }
 
     /// Идентифицировать namespace
-    unsafe fn identify_namespace(&mut self) {
+    unsafe fn identify_namespace(&mut self) -> bool {
         let buf_layout = core::alloc::Layout::from_size_align(4096, 4096).unwrap();
         let buf = alloc::alloc::alloc_zeroed(buf_layout);
-        if buf.is_null() { return; }
+        if buf.is_null() { return false; }
         let Some(buf_phys) = dma_phys(buf as u64) else {
             alloc::alloc::dealloc(buf, buf_layout);
-            return;
+            return false;
         };
 
         let mut cmd = NvmeSubQueueEntry {
@@ -448,58 +465,60 @@ impl NvmeController {
         // DW10: CSTYPE=0 (Namespace Identify), CNS=0
         cmd._reserved2[0] = 0x00000000;
 
-        match self.admin_submit(&cmd) {
+        let geometry = match self.admin_submit(&cmd) {
             Some(comp) => {
-                let sc = (comp.status >> 1) & 0x7F;
+                let sc = (comp.status >> 1) & 0x7FF;
                 if sc == 0 {
-                    let data = core::slice::from_raw_parts(buf as *const u8, 4096);
-
-                    // NSZE (Total Size) — байты 0..7
-                    self.total_blocks = core::ptr::read(data.as_ptr() as *const u64);
-                    // NLBA (Number of Logical Blocks) — тоже байты 0..7
-
-                    // LBA Format (bytes 126-127): FLBAS
-                    let flbas = data[26] as usize;
-                    let lba_fmt_index = flbas & 0x0F;
-
-                    // LBA Format support descriptors начиная с байта 128
-                    // Каждый descriptor: 4 байта (MS, LBADS, RP, etc.)
-                    let fmt_offset = 128 + lba_fmt_index * 4;
-                    if fmt_offset + 3 < data.len() {
-                        // LBA Format: MS[15:0], LBADS[23:16], RP[25:24].
-                        let lbads = data[fmt_offset + 2]; // LBA Data Size
-                        self.block_size = if lbads >= 9 && lbads <= 16 {
-                            1u32 << lbads
-                        } else {
-                            512
-                        };
-                    } else {
-                        self.block_size = 512; // По умолчанию
-                    }
-
-                    println!("[NVMe] Namespace 1: {} blocks, {} bytes/block",
-                        self.total_blocks, self.block_size);
+                    namespace_geometry(&*buf.cast::<[u8; PRP_PAGE]>())
                 } else {
                     println!("[NVMe] Namespace Identify failed: SC={:#x}", sc);
-                    self.block_size = 512;
-                    self.total_blocks = 0;
+                    None
                 }
             }
-            None => {
-                self.block_size = 512;
-                self.total_blocks = 0;
-            }
-        }
+            None => None,
+        };
 
-        alloc::alloc::dealloc(buf, buf_layout);
+        // On timeout, the controller may still access this buffer. Leave it
+        // reserved for the rest of the boot and never submit on these queues again.
+        if !self.retired { alloc::alloc::dealloc(buf, buf_layout); }
+        let Some((blocks, block_size)) = geometry else {
+            println!("[NVMe] Namespace 1 unavailable or unsupported format (need 512 or 4096 bytes, no metadata)");
+            return false;
+        };
+        (self.total_blocks, self.block_size) = (blocks, block_size);
+        println!("[NVMe] Namespace 1: {} blocks, {} bytes/block", blocks, block_size);
+        true
     }
 }
 
+/// The HHDM is not guaranteed to cover MMIO placed high by firmware.
+fn mmio_mapped(bar: u64, base: u64, last: u64) -> bool {
+    (0..=last).step_by(PRP_PAGE).chain(core::iter::once(last)).all(|offset| {
+        bar.checked_add(offset).is_some_and(|phys| {
+            base.checked_add(offset).and_then(paging::virt_to_phys) == Some(phys)
+        })
+    })
+}
+
 /// Глобальный NVMe контроллер
-static NVME_CONTROLLER: Mutex<Option<NvmeController>> = Mutex::new(None);
+static NVME: Once<NvmeDevice> = Once::new();
+
+struct NvmeDevice {
+    controller: IoSlot<NvmeController>,
+    blocks: u64,
+    block_size: u32,
+    model: alloc::string::String,
+    serial: alloc::string::String,
+}
+
+fn with_controller<R>(op: impl FnOnce(&mut NvmeController) -> Result<R, FsError>) -> Result<R, FsError> {
+    NVME.get().ok_or(FsError::IoError)?.controller.with(op)
+}
 
 /// Инициализация NVMe драйвера
 pub fn init() {
+    // Initialization is BSP-only. Never reset a published controller.
+    if is_available() { return; }
     println!("[NVMe] Searching for NVMe controller...");
 
     // Ищем NVMe через PCI (class 0x01, subclass 0x08)
@@ -516,21 +535,18 @@ pub fn init() {
     println!("[NVMe]   Vendor: {:04X} Device: {:04X}",
         nvme_device.vendor_id, nvme_device.device_id);
 
-    // Включаем Bus Master и Memory Space
-    unsafe {
-        super::pci::enable_bus_master(nvme_device.bus, nvme_device.dev, nvme_device.func);
-    }
-
-    // BAR0 — MMIO регистры NVMe
-    let bar0 = nvme_device.bar0 & 0xFFFFFFF0;
+    // PCI has already combined the two halves and applied any BAR relocation.
+    let bar0 = nvme_device.bar0_phys();
     if bar0 == 0 {
-        println!("[NVMe] ERROR: BAR0 is zero; controller is not configured");
+        println!("[NVMe] ERROR: no usable memory BAR0");
         return;
     }
-
-    // MMIO через HHDM
-    let hhdm = crate::memory::paging::HHDM_OFFSET.load(Ordering::Relaxed);
-    let mmio_base = hhdm + bar0 as u64;
+    let Some(mmio_base) = paging::hhdm_offset().checked_add(bar0) else { return; };
+    if !mmio_mapped(bar0, mmio_base, NVME_REG_ACQ + 7) {
+        println!("[NVMe] BAR0 {:#x} is not mapped", bar0);
+        return;
+    }
+    unsafe { super::pci::enable_bus_master(nvme_device.bus, nvme_device.dev, nvme_device.func); }
     NVME_BASE.store(mmio_base, Ordering::SeqCst);
 
     println!("[NVMe] BAR0: phys={:#x} virt={:#x}", bar0, mmio_base);
@@ -541,9 +557,14 @@ pub fn init() {
         let doorbell_stride = 4u64 << ((cap >> 32) & 0xF); // CAP.DSTRD
         println!("[NVMe] CAP: doorbell stride = {}", doorbell_stride);
 
-        let mpsmin = ((cap >> 48) & 0xF) as u32; // CAP.MPSMIN
-        let page_size = 1u32 << (12 + mpsmin);
-        println!("[NVMe] CAP: page size = {} bytes", page_size);
+        if cap & (0xf << 48) != 0 || cap & (1 << 37) == 0 || cap & 0xffff < 63 {
+            println!("[NVMe] Unsupported CAP: need NVM commands, 4 KiB pages and 64 queue entries");
+            return;
+        }
+        if !mmio_mapped(bar0, mmio_base, 0x1000 + 3 * doorbell_stride + 3) {
+            println!("[NVMe] Doorbell registers are not mapped");
+            return;
+        }
 
         // Сброс контроллера — обнуляем CC
         nvme_write32(NVME_REG_CC, 0);
@@ -553,7 +574,7 @@ pub fn init() {
         while nvme_read32(NVME_REG_CSTS) & CSTS_RDY != 0 {
             if wait_expired(deadline) {
                 println!("[NVMe] Warning: controller reset timed out (CSTS.RDY=1)");
-                break;
+                return;
             }
         }
 
@@ -621,9 +642,9 @@ pub fn init() {
         println!("[NVMe] Controller ready (CSTS.RDY=1)");
 
         let mut controller = NvmeController {
+            retired: false,
             mmio_base,
             doorbell_stride,
-            page_size: page_size as usize,
             admin_sq,
             admin_cq,
             admin_sq_phys,
@@ -638,7 +659,7 @@ pub fn init() {
             io_sq_tail: 0,
             io_cq_head: 0,
             io_phase: true,
-            block_size: 512,
+            block_size: 0,
             total_blocks: 0,
             ns_id: 1,
             id_buf: core::ptr::null_mut(),
@@ -649,6 +670,9 @@ pub fn init() {
 
         // Identify Controller
         controller.identify_controller();
+        // Identify uses one fixed-size Admin buffer. Reject unsupported formats
+        // before creating I/O queues, registering the disk or issuing data I/O.
+        if controller.retired || !controller.identify_namespace() { return; }
 
         // Создаём I/O очереди
         if !controller.create_io_queues() {
@@ -656,12 +680,15 @@ pub fn init() {
             return;
         }
 
-        // Identify Namespace
-        controller.identify_namespace();
-
         println!("[NVMe] Driver initialized successfully");
 
-        *NVME_CONTROLLER.lock() = Some(controller);
+        NVME.call_once(|| NvmeDevice {
+            blocks: controller.total_blocks,
+            block_size: controller.block_size,
+            model: core::mem::take(&mut controller.model),
+            serial: core::mem::take(&mut controller.serial),
+            controller: IoSlot::new(controller),
+        });
     }
 }
 
@@ -681,6 +708,11 @@ impl NvmeController {
         blocks: u32,
         dma_phys: u64,
     ) -> Result<(), crate::fs::vfs::FsError> {
+        if opcode != NVME_IO_FLUSH && (!prp_transfer_fits(self.block_size, blocks, dma_phys)
+            || lba.checked_add(u64::from(blocks)).is_none_or(|end| end > self.total_blocks))
+        {
+            return Err(FsError::IoError);
+        }
         let mut cmd = NvmeSubQueueEntry {
             opcode,
             flags: 0,
@@ -695,11 +727,11 @@ impl NvmeController {
 
         cmd._reserved2[0] = lba as u32;
         cmd._reserved2[1] = (lba >> 32) as u32;
-        cmd._reserved2[2] = blocks - 1;
+        if opcode != NVME_IO_FLUSH { cmd._reserved2[2] = blocks - 1; }
 
         match self.io_submit(&cmd) {
             Some(comp) => {
-                let sc = (comp.status >> 1) & 0x7F;
+                let sc = (comp.status >> 1) & 0x7FF;
                 if sc == 0 {
                     Ok(())
                 } else {
@@ -716,46 +748,28 @@ impl NvmeController {
     /// (`block_size == 4096`) один такой сектор — это 1/8 блока, поэтому
     /// публичный `DiskIo::read` ниже делает bounce-buffer.
     unsafe fn read_dev(&mut self, lba: u64, blocks: u32, buf: &mut [u8]) -> Result<(), crate::fs::vfs::FsError> {
+        if self.retired { return Err(crate::fs::vfs::FsError::IoError); }
         if blocks == 0 {
             return Ok(());
         }
 
         let bs = self.block_size as usize;
-        let buf_size = blocks as usize * bs;
-        if bs == 0 || buf.len() < buf_size {
-            return Err(crate::fs::vfs::FsError::IoError);
-        }
-
-        // PRP1-only: не больше одной страницы на команду.
-        const MAX_XFER: usize = 4096;
+        let buf_size = self.check_blocks(lba, blocks, buf.len())?;
+        let mut dma = DmaBuffer::allocate(PRP_PAGE).ok_or(FsError::IoError)?;
         let mut done = 0usize;
         let mut current_lba = lba;
 
         while done < buf_size {
-            let chunk = (buf_size - done).min(MAX_XFER);
-            let chunk = (chunk / bs) * bs;
-            if chunk == 0 {
-                return Err(crate::fs::vfs::FsError::IoError);
-            }
+            let chunk = (buf_size - done).min(PRP_PAGE);
             let chunk_blocks = (chunk / bs) as u32;
-
-            let dma_layout = core::alloc::Layout::from_size_align(chunk, 4096)
-                .map_err(|_| crate::fs::vfs::FsError::IoError)?;
-            let dma_buf = alloc::alloc::alloc_zeroed(dma_layout);
-            if dma_buf.is_null() {
-                return Err(crate::fs::vfs::FsError::IoError);
+            let result = self.submit_io(NVME_IO_READ, 10, current_lba, chunk_blocks, dma.physical_address() as u64);
+            if self.retired {
+                // Timeout may leave the command in flight.
+                core::mem::forget(dma);
+                return result;
             }
-            let Some(phys) = dma_phys(dma_buf as u64) else {
-                alloc::alloc::dealloc(dma_buf, dma_layout);
-                return Err(crate::fs::vfs::FsError::IoError);
-            };
-
-            let result = self.submit_io(NVME_IO_READ, 10, current_lba, chunk_blocks, phys);
-            if result.is_ok() {
-                core::ptr::copy_nonoverlapping(dma_buf, buf[done..].as_mut_ptr(), chunk);
-            }
-            alloc::alloc::dealloc(dma_buf, dma_layout);
             result?;
+            buf[done..done + chunk].copy_from_slice(&dma.as_mut_slice()[..chunk]);
 
             done += chunk;
             current_lba += chunk_blocks as u64;
@@ -765,42 +779,27 @@ impl NvmeController {
 
     /// Записывает `blocks` логических блоков устройства начиная с `lba`.
     unsafe fn write_dev(&mut self, lba: u64, blocks: u32, buf: &[u8]) -> Result<(), crate::fs::vfs::FsError> {
+        if self.retired { return Err(crate::fs::vfs::FsError::IoError); }
         if blocks == 0 {
             return Ok(());
         }
 
         let bs = self.block_size as usize;
-        let buf_size = blocks as usize * bs;
-        if bs == 0 || buf.len() < buf_size {
-            return Err(crate::fs::vfs::FsError::IoError);
-        }
-
-        const MAX_XFER: usize = 4096;
+        let buf_size = self.check_blocks(lba, blocks, buf.len())?;
+        let mut dma = DmaBuffer::allocate(PRP_PAGE).ok_or(FsError::IoError)?;
         let mut done = 0usize;
         let mut current_lba = lba;
 
         while done < buf_size {
-            let chunk = (buf_size - done).min(MAX_XFER);
-            let chunk = (chunk / bs) * bs;
-            if chunk == 0 {
-                return Err(crate::fs::vfs::FsError::IoError);
-            }
+            let chunk = (buf_size - done).min(PRP_PAGE);
             let chunk_blocks = (chunk / bs) as u32;
 
-            let dma_layout = core::alloc::Layout::from_size_align(chunk, 4096)
-                .map_err(|_| crate::fs::vfs::FsError::IoError)?;
-            let dma_buf = alloc::alloc::alloc_zeroed(dma_layout);
-            if dma_buf.is_null() {
-                return Err(crate::fs::vfs::FsError::IoError);
+            dma.as_mut_slice()[..chunk].copy_from_slice(&buf[done..done + chunk]);
+            let result = self.submit_io(NVME_IO_WRITE, 11, current_lba, chunk_blocks, dma.physical_address() as u64);
+            if self.retired {
+                core::mem::forget(dma);
+                return result;
             }
-            core::ptr::copy_nonoverlapping(buf[done..].as_ptr(), dma_buf, chunk);
-            let Some(phys) = dma_phys(dma_buf as u64) else {
-                alloc::alloc::dealloc(dma_buf, dma_layout);
-                return Err(crate::fs::vfs::FsError::IoError);
-            };
-
-            let result = self.submit_io(NVME_IO_WRITE, 11, current_lba, chunk_blocks, phys);
-            alloc::alloc::dealloc(dma_buf, dma_layout);
             result?;
 
             done += chunk;
@@ -809,97 +808,114 @@ impl NvmeController {
         Ok(())
     }
 
+    fn check_blocks(&self, lba: u64, blocks: u32, len: usize) -> Result<usize, FsError> {
+        if !prp_transfer_fits(self.block_size, 1, 0)
+            || lba.checked_add(u64::from(blocks)).is_none_or(|end| end > self.total_blocks)
+        {
+            return Err(FsError::IoError);
+        }
+        (blocks as usize).checked_mul(self.block_size as usize).filter(|&bytes| bytes <= len)
+            .ok_or(FsError::IoError)
+    }
+
+    fn check_bytes(&self, offset: u64, len: usize) -> Result<usize, FsError> {
+        if self.retired || !prp_transfer_fits(self.block_size, 1, 0) {
+            return Err(FsError::IoError);
+        }
+        let capacity = self.total_blocks.checked_mul(u64::from(self.block_size)).ok_or(FsError::IoError)?;
+        if offset.checked_add(len as u64).is_none_or(|end| end > capacity) {
+            return Err(FsError::IoError);
+        }
+        Ok(self.block_size as usize)
+    }
+
     /// Чтение с произвольным байтовым смещением (адаптер 512 → block_size).
-    fn read_bytes(&mut self, byte_offset: u64, buf: &mut [u8]) -> Result<(), crate::fs::vfs::FsError> {
-        let bs = self.block_size as u64;
-        if bs == 0 {
-            return Err(crate::fs::vfs::FsError::IoError);
+    fn read_bytes(&mut self, mut offset: u64, mut buf: &mut [u8]) -> Result<(), FsError> {
+        let bs = self.check_bytes(offset, buf.len())?;
+        let mut tmp = [0u8; PRP_PAGE];
+        while !buf.is_empty() {
+            let lba = offset / bs as u64;
+            let within = (offset % bs as u64) as usize;
+            let n = if within == 0 && buf.len() >= bs {
+                let blocks = u32::try_from(buf.len() / bs).map_err(|_| FsError::IoError)?;
+                unsafe { self.read_dev(lba, blocks, buf)?; }
+                blocks as usize * bs
+            } else {
+                unsafe { self.read_dev(lba, 1, &mut tmp)?; }
+                let n = (bs - within).min(buf.len());
+                buf[..n].copy_from_slice(&tmp[within..within + n]);
+                n
+            };
+            offset += n as u64;
+            buf = &mut buf[n..];
         }
-        let lba = byte_offset / bs;
-        let in_block = (byte_offset % bs) as usize;
-
-        if in_block == 0 && buf.len() % bs as usize == 0 {
-            let blocks = (buf.len() / bs as usize) as u32;
-            return unsafe { self.read_dev(lba, blocks, buf) };
-        }
-
-        let need = (in_block + buf.len() + bs as usize - 1) / bs as usize;
-        let mut tmp = alloc::vec![0u8; need * bs as usize];
-        unsafe { self.read_dev(lba, need as u32, &mut tmp)? };
-        buf.copy_from_slice(&tmp[in_block..in_block + buf.len()]);
         Ok(())
     }
 
     /// Запись с произвольным байтовым смещением: при неполном блоке делает
     /// read-modify-write, чтобы не затереть соседние 512-байтные сектора.
-    fn write_bytes(&mut self, byte_offset: u64, buf: &[u8]) -> Result<(), crate::fs::vfs::FsError> {
-        let bs = self.block_size as u64;
-        if bs == 0 {
-            return Err(crate::fs::vfs::FsError::IoError);
+    fn write_bytes(&mut self, mut offset: u64, mut buf: &[u8]) -> Result<(), FsError> {
+        let bs = self.check_bytes(offset, buf.len())?;
+        let mut tmp = [0u8; PRP_PAGE];
+        while !buf.is_empty() {
+            let lba = offset / bs as u64;
+            let within = (offset % bs as u64) as usize;
+            let n = if within == 0 && buf.len() >= bs {
+                let blocks = u32::try_from(buf.len() / bs).map_err(|_| FsError::IoError)?;
+                unsafe { self.write_dev(lba, blocks, buf)?; }
+                blocks as usize * bs
+            } else {
+                unsafe { self.read_dev(lba, 1, &mut tmp)?; }
+                let n = (bs - within).min(buf.len());
+                tmp[within..within + n].copy_from_slice(&buf[..n]);
+                unsafe { self.write_dev(lba, 1, &tmp)?; }
+                n
+            };
+            offset += n as u64;
+            buf = &buf[n..];
         }
-        let lba = byte_offset / bs;
-        let in_block = (byte_offset % bs) as usize;
-
-        if in_block == 0 && buf.len() % bs as usize == 0 {
-            let blocks = (buf.len() / bs as usize) as u32;
-            return unsafe { self.write_dev(lba, blocks, buf) };
-        }
-
-        let need = (in_block + buf.len() + bs as usize - 1) / bs as usize;
-        let mut tmp = alloc::vec![0u8; need * bs as usize];
-        unsafe { self.read_dev(lba, need as u32, &mut tmp)? };
-        tmp[in_block..in_block + buf.len()].copy_from_slice(buf);
-        unsafe { self.write_dev(lba, need as u32, &tmp) }
+        Ok(())
     }
 }
 
 /// Обёртка над глобальным NVMe-контроллером для VFS/block layer.
 ///
-/// Сам контроллер живёт в `NVME_CONTROLLER`; `NvmeDisk` только сериализует
-/// доступ через его `Mutex` и реализует `DiskIo`.
+/// IoSlot отдаёт контроллер на весь запрос (включая read-modify-write),
+/// не удерживая спинлок. Повторный вход получает Busy, геометрия неизменна.
 pub struct NvmeDisk;
 
 impl crate::fs::disk::DiskIo for NvmeDisk {
+    fn flush(&mut self) -> Result<(), crate::fs::vfs::FsError> {
+        with_controller(DiskIo::flush)
+    }
     fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), crate::fs::vfs::FsError> {
-        let mut guard = NVME_CONTROLLER.lock();
-        let ctrl = guard.as_mut().ok_or(crate::fs::vfs::FsError::IoError)?;
-        ctrl.read_bytes(sector.saturating_mul(512), buf)
+        with_controller(|ctrl| ctrl.read(sector, buf))
     }
 
     fn write(&mut self, sector: u64, buf: &[u8]) -> Result<(), crate::fs::vfs::FsError> {
-        let mut guard = NVME_CONTROLLER.lock();
-        let ctrl = guard.as_mut().ok_or(crate::fs::vfs::FsError::IoError)?;
-        ctrl.write_bytes(sector.saturating_mul(512), buf)
+        with_controller(|ctrl| ctrl.write(sector, buf))
     }
 
     fn sector_size(&self) -> usize {
-        NVME_CONTROLLER
-            .lock()
-            .as_ref()
-            .map(|ctrl| ctrl.block_size as usize)
-            .unwrap_or(512)
+        NVME.get().map_or(512, |device| device.block_size as usize)
     }
 
     fn read_lba(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), crate::fs::vfs::FsError> {
-        let mut guard = NVME_CONTROLLER.lock();
-        let ctrl = guard.as_mut().ok_or(crate::fs::vfs::FsError::IoError)?;
-        let ss = ctrl.block_size as usize;
-        let mut tmp = alloc::vec![0u8; ss];
-        unsafe { ctrl.read_dev(lba, 1, &mut tmp)? };
-        let count = buf.len().min(ss);
-        buf[..count].copy_from_slice(&tmp[..count]);
-        Ok(())
+        with_controller(|ctrl| ctrl.read_lba(lba, buf))
     }
 }
 
 /// Реализация DiskIo для NVMe (оставлена для прямого доступа к контроллеру).
 impl crate::fs::disk::DiskIo for NvmeController {
+    fn flush(&mut self) -> Result<(), crate::fs::vfs::FsError> {
+        unsafe { self.submit_io(NVME_IO_FLUSH, 12, 0, 0, 0) }
+    }
     fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), crate::fs::vfs::FsError> {
-        self.read_bytes(sector.saturating_mul(512), buf)
+        self.read_bytes(sector.checked_mul(512).ok_or(FsError::IoError)?, buf)
     }
 
     fn write(&mut self, sector: u64, buf: &[u8]) -> Result<(), crate::fs::vfs::FsError> {
-        self.write_bytes(sector.saturating_mul(512), buf)
+        self.write_bytes(sector.checked_mul(512).ok_or(FsError::IoError)?, buf)
     }
 
     fn sector_size(&self) -> usize {
@@ -908,7 +924,7 @@ impl crate::fs::disk::DiskIo for NvmeController {
 
     fn read_lba(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), crate::fs::vfs::FsError> {
         let ss = self.block_size as usize;
-        let mut tmp = alloc::vec![0u8; ss];
+        let mut tmp = [0u8; PRP_PAGE];
         unsafe { self.read_dev(lba, 1, &mut tmp)? };
         let count = buf.len().min(ss);
         buf[..count].copy_from_slice(&tmp[..count]);
@@ -918,7 +934,7 @@ impl crate::fs::disk::DiskIo for NvmeController {
 
 /// Создать NVMe DiskIo объект для подключения к файловой системе.
 pub fn create_disk() -> Option<crate::alloc::boxed::Box<dyn crate::fs::disk::DiskIo>> {
-    if NVME_CONTROLLER.lock().is_some() {
+    if is_available() {
         Some(crate::alloc::boxed::Box::new(NvmeDisk))
     } else {
         None
@@ -927,17 +943,43 @@ pub fn create_disk() -> Option<crate::alloc::boxed::Box<dyn crate::fs::disk::Dis
 
 /// Проверить, доступен ли NVMe контроллер
 pub fn is_available() -> bool {
-    NVME_CONTROLLER.lock().is_some()
+    NVME.get().is_some()
 }
 
 /// Модель и серийный номер контроллера (для `disks`).
 pub fn metadata() -> Option<(alloc::string::String, alloc::string::String)> {
-    let ctrl = NVME_CONTROLLER.lock();
-    ctrl.as_ref().map(|c| (c.model.clone(), c.serial.clone()))
+    NVME.get().map(|d| (d.model.clone(), d.serial.clone()))
 }
 
 /// Получить информацию о диске
 pub fn disk_info() -> Option<(u64, u32)> {
-    let ctrl = NVME_CONTROLLER.lock();
-    ctrl.as_ref().map(|c| (c.total_blocks, c.block_size))
+    NVME.get().map(|d| (d.blocks, d.block_size))
+}
+
+#[cfg(test)]
+#[test]
+fn reentrant_io_returns_busy_without_hiding_the_namespace() {
+    let controller = NvmeController { block_size: 4096, total_blocks: 32, ..Default::default() };
+    NVME.call_once(|| NvmeDevice {
+        blocks: 32, block_size: 4096,
+        model: "test model".into(), serial: "test serial".into(),
+        controller: IoSlot::new(controller),
+    });
+    let result: Result<(), FsError> = with_controller(|_| {
+        let mut disk = create_disk().unwrap();
+        assert_eq!(disk_info(), Some((32, 4096)));
+        assert_eq!(metadata(), Some(("test model".into(), "test serial".into())));
+        assert_eq!(disk.sector_size(), 4096);
+        assert_eq!(disk.read(0, &mut [0; 512]), Err(FsError::Busy));
+        assert_eq!(disk.read_lba(0, &mut [0; 4096]), Err(FsError::Busy));
+        assert_eq!(disk.write(0, &[0; 512]), Err(FsError::Busy));
+        assert_eq!(disk.flush(), Err(FsError::Busy));
+        Err(FsError::IoError)
+    });
+    assert_eq!(result, Err(FsError::IoError));
+    // No MMIO needed to validate empty requests; ownership was returned
+    // even though the outer operation failed.
+    let mut disk = create_disk().unwrap();
+    assert_eq!(disk.read(0, &mut []), Ok(()));
+    assert_eq!(disk.write(0, &[]), Ok(()));
 }

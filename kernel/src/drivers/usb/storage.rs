@@ -5,8 +5,8 @@
 //   READ(10), WRITE(10), SYNCHRONIZE CACHE(10).
 //
 // Один SCSI-приказ = CBW (31 байт, bulk OUT) → data stage → CSW (13 байт,
-// bulk IN). После STALL/timeout выполняется Bulk-Only Reset + ClearFeature(HALT)
-// и команда повторяется один раз: иначе BOT-сессия остаётся рассогласованной.
+// bulk IN). Сбой BOT требует Reset + ClearFeature(HALT); ненулевой
+// SCSI-статус в корректном CSW обрабатывается отдельно.
 //
 // Драйвер не знает о VFS: `UsbDisk` реализует `DiskIo`, а регистрацией в
 // `DiskManager` занимается `fs::blockdev`.
@@ -18,7 +18,9 @@ use crate::fs::vfs::FsError;
 use crate::println;
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
 
 const CBW_SIGNATURE: u32 = 0x4342_5355; // "USBC" little-endian
@@ -31,6 +33,7 @@ const MAX_SECTORS_PER_CMD: usize = 64;
 /// Паспорт найденного накопителя.
 #[derive(Clone)]
 pub struct DiskInfo {
+    pub connection: u64,
     pub host: UsbHost,
     pub controller: usize,
     pub slot: u8,
@@ -40,6 +43,7 @@ pub struct DiskInfo {
     pub sectors: u64,
     /// Секторов за одну SCSI-команду (ограничено `wMaxPacketSize` контроллера).
     pub sectors_per_cmd: usize,
+    media_valid: Arc<AtomicBool>,
 }
 
 impl DiskInfo {
@@ -56,14 +60,32 @@ impl DiskInfo {
             alloc::format!("{} {}", vendor, product)
         }
     }
+
+    pub fn open(&self) -> Box<dyn DiskIo> {
+        Box::new(UsbDisk {
+            connection: self.connection,
+            host: self.host,
+            controller: self.controller,
+            slot: self.slot,
+            sectors_per_cmd: self.sectors_per_cmd,
+            sectors: self.sectors,
+            media_valid: self.media_valid.clone(),
+            tag: 0,
+        })
+    }
 }
 
 /// USB-накопитель, доступный через `DiskIo`.
 pub struct UsbDisk {
+    connection: u64,
     host: UsbHost,
     controller: usize,
     slot: u8,
     sectors_per_cmd: usize,
+    // Zero only during the initial SCSI probe. A published disk is never
+    // revalidated in place: its consumers may cache partition/FS geometry.
+    sectors: u64,
+    media_valid: Arc<AtomicBool>,
     tag: u32,
 }
 
@@ -71,18 +93,17 @@ impl UsbDisk {
     /// Открывает накопитель и проверяет его SCSI-командами.
     pub fn new(info: &StorageInfo) -> Result<(Self, DiskInfo), FsError> {
         let mut disk = UsbDisk {
+            connection: info.connection,
             host: info.host,
             controller: info.controller,
             slot: info.slot,
             sectors_per_cmd: (info.max_transfer / SECTOR_SIZE).clamp(1, MAX_SECTORS_PER_CMD),
+            sectors: 0,
+            media_valid: Arc::new(AtomicBool::new(true)),
             tag: 0,
         };
 
-        if disk.test_unit_ready().is_err() {
-            // Первый TEST UNIT READY после включения часто возвращает
-            // «unit attention»; второй запрос обычно проходит.
-            disk.test_unit_ready()?;
-        }
+        disk.test_unit_ready()?; // execute handles UNIT ATTENTION
 
         let mut inquiry = [0u8; 36];
         disk.execute(&[0x12, 0, 0, 0, 36, 0], Some(&mut inquiry), true)?;
@@ -103,8 +124,14 @@ impl UsbDisk {
             return Err(FsError::NotSupported);
         }
 
-        let sectors = last_lba as u64 + 1;
+        if last_lba == u32::MAX {
+            // Sentinel: the true capacity requires READ CAPACITY(16).
+            return Err(FsError::NotSupported);
+        }
+        let sectors = u64::from(last_lba) + 1;
+        disk.sectors = sectors;
         let info = DiskInfo {
+            connection: info.connection,
             host: info.host,
             controller: info.controller,
             slot: info.slot,
@@ -113,6 +140,7 @@ impl UsbDisk {
             revision,
             sectors,
             sectors_per_cmd: disk.sectors_per_cmd,
+            media_valid: disk.media_valid.clone(),
         };
         Ok((disk, info))
     }
@@ -123,96 +151,139 @@ impl UsbDisk {
 
     /// Выполняет SCSI-команду с повторами и recovery.
     ///
-    /// Повтор нужен не из-за сбоев шины, а из-за штатного поведения SCSI:
-    /// сразу после включения питания или сброса устройство отвечает
-    /// CHECK CONDITION с sense key UNIT ATTENTION (0x6). Это не ошибка —
-    /// команду надо просто повторить. Без этого первый же READ(10) после
-    /// загрузки возвращал ошибку, ФС определялась как `unknown`, а разделы
-    /// не читались; после переподключения флешка уже была «прогрета», и всё
-    /// работало. Ровно этот симптом и наблюдался на ноутбуке.
+    /// UNIT ATTENTION is expected during discovery, before geometry is
+    /// published. It is not safe to consume it and replay I/O on a live disk.
     fn execute(
         &mut self,
         cdb: &[u8],
-        buf: Option<&mut [u8]>,
+        mut buf: Option<&mut [u8]>,
         dir_in: bool,
     ) -> Result<(), FsError> {
-        // UNIT ATTENTION и NOT READY — повторяемые: устройство просыпается.
         const MAX_ATTEMPTS: u32 = 5;
+        let probing = self.sectors == 0;
+        let mutating = matches!(cdb[0], 0x2a | 0x35);
         let mut attempt = 0u32;
         let mut reset_done = false;
 
         loop {
-            // Данные нужны на каждой попытке: срез восстанавливаем из указателя.
-            let result = match buf {
-                Some(ref buffer) => {
-                    let ptr = buffer.as_ptr() as *mut u8;
-                    let len = buffer.len();
-                    let slice = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
-                    self.bot(cdb, Some(slice), dir_in)
-                }
-                None => self.bot(cdb, None, dir_in),
-            };
-
-            let Err(error) = result else {
-                return Ok(());
-            };
+            if !self.media_valid.load(Ordering::Acquire) {
+                return Err(FsError::IoError);
+            }
+            let result = self.bot(cdb, buf.as_deref_mut(), dir_in);
             attempt += 1;
-
-            // Причина важнее кода ошибки. CSW со статусом «failed» — это ещё
-            // не сбой шины: устройство могло просто ответить UNIT ATTENTION
-            // после включения. Такое лечится повтором, а не сбросом канала.
-            let key = self.request_sense().unwrap_or(0);
-            let retryable = matches!(key, 0x02 | 0x06);
-
-            if !retryable && !reset_done {
-                // Настоящий сбой BOT-сессии: восстанавливаем канал и пробуем
-                // ещё раз, прежде чем сдаваться.
-                reset_done = true;
-                let _ = super::resolve_stall(self.host, self.controller, self.slot);
-                continue;
-            }
-
-            if attempt >= MAX_ATTEMPTS || (!retryable && reset_done) {
-                if key != 0 {
+            match result {
+                Ok(_) => return Ok(()),
+                Err(BotError::CheckCondition) => {
+                    let sense = self.request_sense();
                     println!(
-                        "[USB-STORAGE] ctrl{} slot{}: command {:#04x} failed, sense key {:#04x}",
-                        self.controller, self.slot, cdb[0], key
+                        "[USB-STORAGE] {:?} ctrl{} slot{}: SCSI {:#04x} CHECK CONDITION, sense (key, ASC, ASCQ)={:02x?}",
+                        self.host, self.controller, self.slot, cdb[0], sense.as_ref().ok()
                     );
+                    if !probing && matches!(sense, Ok((0x06, _, _) | (0x02, 0x3a, _)) | Err(_)) {
+                        // Includes 06/28/00 (medium may have changed). If
+                        // sense is unavailable, the old geometry is not safe
+                        // either. Every open on this connection shares this
+                        // flag, including the independent boot log handle.
+                        self.quarantine();
+                        return Err(FsError::IoError);
+                    }
+                    if mutating && matches!(sense, Ok((0x07, 0x27, _))) {
+                        return Err(FsError::ReadOnly);
+                    }
+                    if mutating || attempt >= MAX_ATTEMPTS || !matches!(sense, Ok((0x02 | 0x06, _, _))) {
+                        return Err(FsError::IoError);
+                    }
+                    crate::timer::sleep_ms(50 * attempt as u64);
                 }
-                return Err(error);
+                Err(error) => {
+                    self.log_bot_error(cdb[0], error);
+                    if !probing && matches!(error, BotError::Transport(UsbError::NoDevice)) {
+                        self.quarantine();
+                    }
+                    if matches!(error, BotError::AfterCbw(UsbError::NoMemory | UsbError::Unsupported)) {
+                        self.quarantine();
+                        return Err(FsError::IoError);
+                    }
+                    // A device can STALL a failed command's data stage. Our
+                    // reset path cannot recover its CSW/sense, so a retry
+                    // could silently consume a medium change or replay a write.
+                    let ambiguous = !probing && !matches!(error,
+                        BotError::Transport(UsbError::NoDevice | UsbError::NoMemory | UsbError::Unsupported));
+                    if ambiguous { self.quarantine(); }
+                    if reset_done || attempt >= MAX_ATTEMPTS || matches!(error,
+                        BotError::Transport(UsbError::NoDevice | UsbError::NoMemory | UsbError::Unsupported))
+                    {
+                        return Err(FsError::IoError);
+                    }
+                    reset_done = true;
+                    if let Err(error) = super::resolve_stall(self.host, self.controller, self.slot, self.connection) {
+                        println!("[USB-STORAGE] {:?} ctrl{} slot{}: BOT reset failed ({:?})",
+                            self.host, self.controller, self.slot, error);
+                        return Err(FsError::IoError);
+                    }
+                    // A transport error does not establish whether the write
+                    // reached the medium. Recover BOT, not the failed write.
+                    if ambiguous || mutating {
+                        return Err(FsError::IoError);
+                    }
+                }
             }
-
-            // REQUEST SENSE снимает UNIT ATTENTION, но устройству нужно
-            // время «проснуться»: пауза растёт с каждой попыткой.
-            crate::timer::sleep_ms(50 * attempt as u64);
         }
     }
 
-    /// REQUEST SENSE (0x03): узнать причину прошлой ошибки.
-    ///
-    /// Ответ в фиксированном формате: байт 0 — код ответа, байт 2 — sense
-    /// key в младших 4 битах. Для классификации повтора этого достаточно.
-    fn request_sense(&mut self) -> Option<u8> {
+    fn quarantine(&self) {
+        if !self.media_valid.swap(false, Ordering::AcqRel) { return; }
+        if self.sectors == 0 {
+            // Discovery has not published a DiskInfo, so keep a tombstone
+            // for this connection too. A rescan cannot safely send a CBW.
+            FAILED_PROBES.lock().push(self.connection);
+        }
+        MEDIA_REFRESH.store(true, Ordering::Release);
+        println!("[USB-STORAGE] connection {} quarantined; reconnect and remount", self.connection);
+    }
+
+    fn check_request(&self, sector: u64, bytes: usize) -> Result<u32, FsError> {
+        if !self.media_valid.load(Ordering::Acquire) {
+            return Err(FsError::IoError);
+        }
+        if bytes % SECTOR_SIZE != 0 {
+            return Err(FsError::InvalidPath);
+        }
+        let count = u16::try_from(bytes / SECTOR_SIZE).map_err(|_| FsError::NotSupported)?;
+        let start = u32::try_from(sector).map_err(|_| FsError::IoError)?;
+        let end = sector.checked_add(u64::from(count)).ok_or(FsError::IoError)?;
+        if self.sectors == 0 || end > self.sectors || end > u64::from(u32::MAX) + 1 {
+            return Err(FsError::IoError);
+        }
+        Ok(start)
+    }
+
+    fn log_bot_error(&self, opcode: u8, error: BotError) {
+        println!("[USB-STORAGE] {:?} ctrl{} slot{}: BOT {:#04x} failed ({:?})",
+            self.host, self.controller, self.slot, opcode, error);
+    }
+
+    fn request_sense(&mut self) -> Result<(u8, u8, u8), BotError> {
         let mut sense = [0u8; 18];
-        // Allocation length 18, остальные поля нулевые.
-        self.bot(&[0x03, 0, 0, 0, 18, 0], Some(&mut sense), true)
-            .ok()?;
-        // Формат ответа задан в старших битах байта 0:
-        //   0x70/0x71 — fixed format, sense key в байте 2;
-        //   0x72/0x73 — descriptor format, sense key в байте 1.
-        // Дешёвые контроллеры отвечают вторым, и без этой ветки
-        // UNIT ATTENTION (0x06) читался как 0x00 и не повторялся.
-        let response = sense[0] & 0x7F;
-        let key = if response >= 0x72 {
-            sense[1] & 0x0F
-        } else {
-            sense[2] & 0x0F
-        };
-        Some(key)
+        match self.bot(&[0x03, 0, 0, 0, 18, 0], Some(&mut sense), true) {
+            Ok(n) => parse_sense(&sense[..n]).ok_or(BotError::Protocol),
+            Err(error) => {
+                self.log_bot_error(0x03, error);
+                if matches!(error, BotError::AfterCbw(UsbError::NoMemory | UsbError::Unsupported)) {
+                    self.quarantine();
+                    return Err(error);
+                }
+                // Restore BOT synchronization if REQUEST SENSE itself broke its transport.
+                if !matches!(error, BotError::CheckCondition | BotError::Transport(UsbError::NoDevice)) {
+                    let _ = super::resolve_stall(self.host, self.controller, self.slot, self.connection);
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Один цикл Bulk-Only Transport.
-    fn bot(&mut self, cdb: &[u8], data: Option<&mut [u8]>, dir_in: bool) -> Result<(), FsError> {
+    fn bot(&mut self, cdb: &[u8], data: Option<&mut [u8]>, dir_in: bool) -> Result<usize, BotError> {
         let mut cbw = [0u8; 31];
         self.tag = self.tag.wrapping_add(1);
 
@@ -226,41 +297,56 @@ impl UsbDisk {
         cbw[15..15 + cdb.len()].copy_from_slice(cdb);
 
         // 1. Command stage
-        let sent = super::bulk(self.host, self.controller, self.slot, false, &mut cbw, 0)?;
+        let sent = super::bulk(self.host, self.controller, self.slot, self.connection, false, &mut cbw)?;
         if sent != cbw.len() {
-            return Err(FsError::IoError);
+            return Err(BotError::Protocol);
         }
 
-        // 2. Data stage: BOT требует DATA1 на первом пакете.
-        if let Some(buffer) = data {
-            if !buffer.is_empty() {
-                let done =
-                    super::bulk(self.host, self.controller, self.slot, dir_in, buffer, 1)?;
-                // Размер известен заранее, поэтому короткий transfer — ошибка.
-                if done != buffer.len() {
-                    return Err(FsError::IoError);
-                }
-            }
-        }
+        // 2. Data stage: consume the CSW even after a short IN.
+        let transferred = if let Some(buffer) = data.filter(|buf| !buf.is_empty()) {
+            super::bulk(self.host, self.controller, self.slot, self.connection, dir_in, buffer)
+                .map_err(BotError::AfterCbw)?
+        } else { 0 };
 
-        // 3. Status stage: CSW всегда DATA1.
+        // 3. Status stage
         let mut csw = [0u8; 13];
-        let done = super::bulk(self.host, self.controller, self.slot, true, &mut csw, 1)?;
-        if done != csw.len() {
-            return Err(FsError::IoError);
-        }
-        if u32::from_le_bytes([csw[0], csw[1], csw[2], csw[3]]) != CSW_SIGNATURE {
-            return Err(FsError::IoError);
-        }
-        // Тег должен совпадать: иначе пришёл CSW от предыдущей команды.
-        if u32::from_le_bytes([csw[4], csw[5], csw[6], csw[7]]) != self.tag {
-            return Err(FsError::IoError);
-        }
-        // 0 = passed, 1 = failed, 2 = phase error.
-        if csw[12] != 0 {
-            return Err(FsError::IoError);
-        }
-        Ok(())
+        let done = super::bulk(self.host, self.controller, self.slot, self.connection, true, &mut csw)
+            .map_err(BotError::AfterCbw)?;
+        let csw = csw.get(..done).ok_or(BotError::Protocol)?;
+        check_csw(csw, self.tag, transfer_len as usize, transferred, cdb[0] == 0x03)?;
+        Ok(transferred)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BotError {
+    Transport(UsbError),
+    AfterCbw(UsbError),
+    Protocol,
+    CheckCondition,
+}
+
+impl From<UsbError> for BotError {
+    fn from(error: UsbError) -> Self { Self::Transport(error) }
+}
+
+fn check_csw(csw: &[u8], tag: u32, expected: usize, transferred: usize, allow_short: bool) -> Result<(), BotError> {
+    if csw.len() != 13 || csw[..4] != CSW_SIGNATURE.to_le_bytes() || csw[4..8] != tag.to_le_bytes() {
+        return Err(BotError::Protocol);
+    }
+    let residue = u32::from_le_bytes(csw[8..12].try_into().unwrap()) as usize;
+    match csw[12] {
+        1 if residue <= expected => Err(BotError::CheckCondition),
+        0 if expected.checked_sub(residue) == Some(transferred) && (allow_short || residue == 0) => Ok(()),
+        _ => Err(BotError::Protocol),
+    }
+}
+
+fn parse_sense(data: &[u8]) -> Option<(u8, u8, u8)> {
+    match data.first()? & 0x7f {
+        0x70 | 0x71 if data.len() >= 14 && data[7] >= 6 => Some((data[2] & 0x0f, data[12], data[13])),
+        0x72 | 0x73 if data.len() >= 4 => Some((data[1] & 0x0f, data[2], data[3])),
+        _ => None,
     }
 }
 
@@ -271,18 +357,20 @@ impl From<UsbError> for FsError {
 }
 
 impl DiskIo for UsbDisk {
+    fn is_unavailable_usb(&self) -> bool { !self.media_valid.load(Ordering::Acquire) }
+
+    fn flush(&mut self) -> Result<(), FsError> {
+        // LBA and count zero mean the whole LUN. In particular, a previous
+        // WRITE(10) may have reached the device even if its cache sync failed.
+        self.execute(&read10_cdb(0x35, 0, 0), None, false)
+    }
     fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), FsError> {
-        if buf.is_empty() {
-            return Ok(());
-        }
-        if buf.len() % SECTOR_SIZE != 0 {
-            return Err(FsError::InvalidPath);
-        }
+        let start = self.check_request(sector, buf.len())?;
 
         let mut done = 0usize;
         while done < buf.len() {
             let sectors = ((buf.len() - done) / SECTOR_SIZE).min(self.sectors_per_cmd);
-            let lba = sector + (done / SECTOR_SIZE) as u64;
+            let lba = start + (done / SECTOR_SIZE) as u32;
             let cdb = read10_cdb(0x28, lba, sectors as u16);
             let chunk = &mut buf[done..done + sectors * SECTOR_SIZE];
             self.execute(&cdb, Some(chunk), true)?;
@@ -292,36 +380,31 @@ impl DiskIo for UsbDisk {
     }
 
     fn write(&mut self, sector: u64, buf: &[u8]) -> Result<(), FsError> {
+        let start = self.check_request(sector, buf.len())?;
         if buf.is_empty() {
             return Ok(());
-        }
-        if buf.len() % SECTOR_SIZE != 0 {
-            return Err(FsError::InvalidPath);
         }
 
         let mut done = 0usize;
         while done < buf.len() {
             let sectors = ((buf.len() - done) / SECTOR_SIZE).min(self.sectors_per_cmd);
-            let lba = sector + (done / SECTOR_SIZE) as u64;
+            let lba = start + (done / SECTOR_SIZE) as u32;
             let cdb = read10_cdb(0x2A, lba, sectors as u16);
             let mut chunk = buf[done..done + sectors * SECTOR_SIZE].to_vec();
             self.execute(&cdb, Some(&mut chunk), false)?;
             done += sectors * SECTOR_SIZE;
         }
 
-        // SYNCHRONIZE CACHE(10): без него данные остаются в кэше устройства
-        // и теряются при выдёргивании флешки.
-        let cdb = read10_cdb(0x35, sector, (buf.len() / SECTOR_SIZE) as u16);
-        let _ = self.execute(&cdb, None, true);
-        Ok(())
+        let cdb = read10_cdb(0x35, start, (buf.len() / SECTOR_SIZE) as u16);
+        self.execute(&cdb, None, false)
     }
 }
 
 /// CDB для READ(10)/WRITE(10)/SYNCHRONIZE CACHE(10) — раскладка одинаковая.
-fn read10_cdb(opcode: u8, lba: u64, count: u16) -> [u8; 10] {
+fn read10_cdb(opcode: u8, lba: u32, count: u16) -> [u8; 10] {
     let mut cdb = [0u8; 10];
     cdb[0] = opcode;
-    cdb[2..6].copy_from_slice(&(lba as u32).to_be_bytes());
+    cdb[2..6].copy_from_slice(&lba.to_be_bytes());
     cdb[7..9].copy_from_slice(&count.to_be_bytes());
     cdb
 }
@@ -341,6 +424,12 @@ fn ascii_field(bytes: &[u8]) -> String {
 // ==========================================
 
 static DISKS: Mutex<Vec<DiskInfo>> = Mutex::new(Vec::new());
+static FAILED_PROBES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static MEDIA_REFRESH: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn take_media_refresh() -> bool {
+    MEDIA_REFRESH.swap(false, Ordering::AcqRel)
+}
 
 /// Опросить все mass storage устройства и зарегистрировать накопители.
 /// Возвращает число найденных дисков.
@@ -352,12 +441,13 @@ static DISKS: Mutex<Vec<DiskInfo>> = Mutex::new(Vec::new());
 /// падало, ФС определялась как `unknown`.
 pub fn refresh() -> usize {
     let devices = super::storage_devices();
+    FAILED_PROBES.lock().retain(|id| devices.iter().any(|info| info.connection == *id));
     {
         let mut disks = DISKS.lock();
         disks.retain(|d| {
-            devices
-                .iter()
-                .any(|info| info.host == d.host && info.controller == d.controller && info.slot == d.slot)
+            let connected = devices.iter().any(|info| info.connection == d.connection);
+            if !connected { d.media_valid.store(false, Ordering::Release); }
+            connected
         });
     }
     probe()
@@ -369,11 +459,10 @@ pub fn probe() -> usize {
         return 0;
     }
 
-    let mut disks = DISKS.lock();
     for info in devices {
-        if disks
+        if FAILED_PROBES.lock().contains(&info.connection) || DISKS.lock()
             .iter()
-            .any(|d| d.host == info.host && d.controller == info.controller && d.slot == info.slot)
+            .any(|d| d.connection == info.connection)
         {
             continue;
         }
@@ -389,7 +478,7 @@ pub fn probe() -> usize {
                     disk_info.sectors,
                     disk_info.size_mb()
                 );
-                disks.push(disk_info);
+                DISKS.lock().push(disk_info);
             }
             Err(error) => println!(
                 "[USB-STORAGE] {:?} ctrl{} slot{}: probe failed ({:?})",
@@ -397,22 +486,154 @@ pub fn probe() -> usize {
             ),
         }
     }
-    disks.len()
+    DISKS.lock().iter().filter(|info| info.is_live()).count()
 }
 
 /// Список накопителей (для `diag usb`).
 pub fn disks() -> Vec<DiskInfo> {
-    DISKS.lock().clone()
+    // Quarantined entries remain as tombstones while the USB connection
+    // exists. An explicit rescan cannot accidentally enable old handles.
+    DISKS.lock().iter().filter(|info| info.is_live()).cloned().collect()
 }
 
-/// Открыть накопитель как `DiskIo` (используется `fs::blockdev`).
-pub fn open(index: usize) -> Option<Box<dyn DiskIo>> {
-    let info = DISKS.lock().get(index)?.clone();
-    Some(Box::new(UsbDisk {
-        host: info.host,
-        controller: info.controller,
-        slot: info.slot,
-        sectors_per_cmd: info.sectors_per_cmd,
-        tag: 0,
-    }))
+impl DiskInfo {
+    pub(crate) fn is_live(&self) -> bool {
+        self.media_valid.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn transport(last_lba: u32, attention: Option<u8>) -> StorageInfo {
+        use crate::drivers::usb::{BotModel, BOT};
+        BOT.with(|state| {
+            let mut model = BotModel::default();
+            model.last_lba = last_lba;
+            model.attention_on = attention;
+            *state.borrow_mut() = Some(model);
+        });
+        StorageInfo { connection: 42, host: UsbHost::Xhci, controller: 0, slot: 1,
+            port: 1, vendor: 0, product: 0, max_transfer: 512, speed: 3, max_burst: 0 }
+    }
+
+    #[test]
+    fn probe_retries_attention_but_live_write_quarantines_every_open() {
+        use crate::drivers::usb::BOT;
+        let (mut live, info) = UsbDisk::new(&transport(127, Some(0))).unwrap();
+        let mut stale = info.open();
+        BOT.with(|state| state.borrow_mut().as_mut().unwrap().attention_on = Some(0x2a));
+        assert!(live.write(2, &[42; 512]).is_err());
+        assert!(!info.is_live());
+        assert!(stale.is_unavailable_usb());
+        assert!(stale.read(0, &mut [0; 512]).is_err());
+        assert!(stale.write(0, &[1; 512]).is_err());
+        assert!(take_media_refresh());
+        BOT.with(|state| assert_eq!(state.borrow().as_ref().unwrap().commands,
+            [0, 3, 0, 0x12, 0x25, 0x2a, 3])); // no retransmit, no sync-cache
+    }
+
+    #[test]
+    fn write_protection_is_reported_without_retry_or_quarantine() {
+        use crate::drivers::usb::BOT;
+        let (mut disk, info) = UsbDisk::new(&transport(127, None)).unwrap();
+        BOT.with(|state| {
+            let mut state = state.borrow_mut();
+            let model = state.as_mut().unwrap();
+            model.attention_on = Some(0x2a);
+            model.sense = Some([7, 0x27, 0]);
+        });
+        assert!(matches!(disk.write(2, &[42; 512]), Err(FsError::ReadOnly)));
+        assert!(info.is_live());
+        BOT.with(|state| assert_eq!(state.borrow().as_ref().unwrap().commands,
+            [0, 0x12, 0x25, 0x2a, 3]));
+    }
+
+    #[test]
+    fn synchronize_cache_failure_is_not_reported_as_a_successful_flush() {
+        use crate::drivers::usb::BOT;
+        let (mut disk, info) = UsbDisk::new(&transport(127, None)).unwrap();
+        let fail_cache = || BOT.with(|state| {
+            let mut state = state.borrow_mut();
+            let model = state.as_mut().unwrap();
+            model.attention_on = Some(0x35);
+            model.sense = Some([5, 0x20, 0]); // Illegal request / unsupported opcode
+        });
+        fail_cache();
+        assert!(matches!(disk.write(2, &[42; 512]), Err(FsError::IoError)));
+        fail_cache();
+        assert!(matches!(disk.flush(), Err(FsError::IoError)));
+        fail_cache();
+        assert!(matches!(info.open().flush(), Err(FsError::IoError)));
+        assert!(info.is_live());
+        assert!(!disk.is_unavailable_usb());
+        assert!(disk.flush().is_ok());
+        BOT.with(|state| assert_eq!(state.borrow().as_ref().unwrap().commands,
+            [0, 0x12, 0x25, 0x2a, 0x35, 3, 0x35, 3, 0x35, 3, 0x35]));
+    }
+
+    #[test]
+    fn no_memory_quarantines_only_after_cbw() {
+        use crate::drivers::usb::BOT;
+        for stage in 0..=2 {
+            let (mut disk, info) = UsbDisk::new(&transport(127, None)).unwrap();
+            BOT.with(|state| state.borrow_mut().as_mut().unwrap().no_memory_stage = Some(stage));
+            assert!(disk.write(2, &[42; 512]).is_err());
+            assert_eq!(info.is_live(), stage == 0);
+            assert_eq!(info.open().read(0, &mut [0; 512]).is_ok(), stage == 0);
+            BOT.with(|state| {
+                let state = state.borrow();
+                assert_eq!(state.as_ref().unwrap().commands, [0, 0x12, 0x25, if stage == 0 { 0x28 } else { 0x2a }]);
+            });
+        }
+    }
+
+    #[test]
+    fn capacity_sentinel_and_entire_request_checked_before_cbw() {
+        use crate::drivers::usb::BOT;
+        assert!(matches!(UsbDisk::new(&transport(u32::MAX, None)), Err(FsError::NotSupported)));
+        let (mut disk, info) = UsbDisk::new(&transport(u32::MAX - 1, None)).unwrap();
+        let last = u64::from(u32::MAX - 1);
+        assert_eq!(info.sectors, last + 1);
+        assert_eq!(disk.check_request(last - 65534, 65535 * 512).unwrap(), last as u32 - 65534);
+        assert!(disk.check_request(0, 65536 * 512).is_err());
+        assert!(disk.write(last, &[1; 1024]).is_err());
+        assert!(disk.read(last, &mut [0; 1024]).is_err());
+        assert!(disk.read(1 << 32, &mut [0; 512]).is_err());
+        assert!(disk.write(u64::MAX, &[1; 512]).is_err());
+        BOT.with(|state| assert_eq!(state.borrow().as_ref().unwrap().commands, [0, 0x12, 0x25]));
+        assert!(disk.read(last, &mut [0; 512]).is_ok());
+        assert_eq!(&read10_cdb(0x28, last as u32, 1)[2..6], &[0xff, 0xff, 0xff, 0xfe]);
+    }
+
+    #[test]
+    fn csw_distinguishes_scsi_failure_from_phase_error() {
+        let mut csw = [0u8; 13];
+        csw[..4].copy_from_slice(&CSW_SIGNATURE.to_le_bytes());
+        csw[4..8].copy_from_slice(&42u32.to_le_bytes());
+        csw[8..12].copy_from_slice(&512u32.to_le_bytes());
+        csw[12] = 1;
+        assert!(matches!(check_csw(&csw, 42, 512, 0, false), Err(BotError::CheckCondition)));
+        assert!(matches!(check_csw(&csw, 41, 512, 0, false), Err(BotError::Protocol)));
+        csw[12] = 2;
+        assert!(matches!(check_csw(&csw, 42, 512, 0, false), Err(BotError::Protocol)));
+        csw[12] = 0;
+        csw[8..12].copy_from_slice(&10u32.to_le_bytes());
+        assert!(check_csw(&csw, 42, 18, 8, false).is_err());
+        assert!(check_csw(&csw, 42, 18, 8, true).is_ok());
+    }
+
+    #[test]
+    fn sense_preserves_key_asc_and_ascq_in_both_formats() {
+        let mut fixed = [0u8; 18];
+        fixed[0] = 0xf0;
+        fixed[2] = 0x86;
+        fixed[7] = 10;
+        fixed[12..14].copy_from_slice(&[0x29, 1]);
+        assert_eq!(parse_sense(&fixed), Some((6, 0x29, 1)));
+        assert_eq!(parse_sense(&[0x72, 2, 4, 1]), Some((2, 4, 1)));
+        assert_eq!(parse_sense(&fixed[..13]), None);
+        assert_eq!(parse_sense(&[0x74, 2, 4, 1]), None);
+    }
 }

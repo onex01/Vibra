@@ -48,6 +48,7 @@ static RAMFS_BOOT_WRITTEN: AtomicUsize = AtomicUsize::new(0);
 static RAMFS_SHELL_WRITTEN: AtomicUsize = AtomicUsize::new(0);
 
 mod policy;
+mod append;
 pub mod usb;
 
 // ==========================================
@@ -86,7 +87,7 @@ pub fn mark_boot_finished() {
 /// Возвращает `(скопировано, новый курсор)`.
 pub fn read_chunk(cursor: usize, out: &mut [u8]) -> (usize, usize) {
     let total = total_len();
-    let mut start = cursor.max(first_cursor());
+    let mut start = cursor.max(total.saturating_sub(LOG_SIZE));
     if start >= total || out.is_empty() {
         return (0, total);
     }
@@ -208,7 +209,7 @@ pub fn session_first_cursor() -> usize {
 /// Читает порцию журнала shell: `(скопировано, новый курсор)`.
 pub fn session_read_chunk(cursor: usize, out: &mut [u8]) -> (usize, usize) {
     let total = session_total();
-    let mut start = cursor.max(session_first_cursor());
+    let mut start = cursor.max(total.saturating_sub(SHELL_LOG_SIZE));
     if start >= total || out.is_empty() {
         return (0, total);
     }
@@ -271,7 +272,7 @@ fn usb_flush_throttled() {
     }
 
     let started = crate::timer::uptime_ms();
-    usb::flush(false);
+    usb::flush();
     let took = crate::timer::uptime_ms().saturating_sub(started) as usize;
 
     let mut interval = USB_FLUSH_INTERVAL_MS.load(Ordering::Relaxed);
@@ -292,15 +293,11 @@ fn usb_flush_throttled() {
 ///
 /// Нужен там, где данные обязательно должны попасть на носитель до
 /// выключения: `quit`, `reboot`, `sync`.
-pub fn checkpoint_now() {
-    usb::flush(false);
-    refresh_ramfs_logs(false);
+pub fn checkpoint_now() -> Result<(), &'static str> {
+    let result = usb::flush_all();
+    refresh_ramfs_logs(true);
     NEXT_USB_FLUSH_MS.store(0, Ordering::Relaxed);
-}
-
-/// Запись лога при панике: без аллокаций, максимум одна порция.
-pub fn panic_flush() {
-    usb::flush(true);
+    result
 }
 
 /// Сохранить лог в файл ramfs (после init_filesystem).
@@ -349,14 +346,9 @@ fn refresh_ramfs_logs(force: bool) {
     }
 }
 
-/// Немедленно записать оба журнала в ramfs (перед выключением, `sync`).
-pub fn flush_all_files() {
-    refresh_ramfs_logs(true);
-}
-
 /// Дописать журналы в ramfs, если накопилось достаточно нового.
 ///
-/// Используется shell-циклом после каждой команды: `flush_all_files`
+/// Используется shell-циклом после каждой команды: полный сброс
 /// перезаписывал до 256 КиБ boot-лога и 64 КиБ shell-лога на каждую
 /// команду, что на реальном железе добавляло заметную задержку.
 pub fn refresh_files() {
@@ -375,7 +367,6 @@ pub fn refresh_files() {
 /// Запись на USB запускается раньше, из `boot_log::usb::attach()` —
 /// сразу после того, как найден накопитель.
 pub fn init() {
-    usb::block_devices_registered();
     flush_to_file("/var/log/boot.log");
     RAMFS_BOOT_WRITTEN.store(total_len(), Ordering::Relaxed);
 

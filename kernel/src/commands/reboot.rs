@@ -8,12 +8,12 @@
 use super::CmdResult;
 use crate::framebuffer::{Console, COLOR_RED, COLOR_YELLOW};
 
-pub fn run(_args: &[&str], console: &mut Console) -> CmdResult {
+pub fn run(args: &[&str], console: &mut Console) -> CmdResult {
     console.print_colored("Rebooting...\n", COLOR_YELLOW);
-
-    // Сохраняем лог в единственный файл и на VIBRALOG (если подключён).
-    crate::boot_log::flush_to_file("/var/log/boot.log");
-    crate::boot_log::checkpoint_now();
+    if !super::sync::flush_storage("reboot", console) && !args.contains(&"-f") {
+        console.print_colored("Reboot cancelled. Retry or use reboot -f.\n", COLOR_RED);
+        return CmdResult::Ok;
+    }
 
     if let Err(error) = crate::acpi::power::reset() {
         console.print_colored("ACPI reset failed: ", COLOR_RED);

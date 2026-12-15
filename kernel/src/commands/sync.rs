@@ -9,33 +9,31 @@ use crate::framebuffer::{Console, COLOR_GREEN, COLOR_YELLOW};
 
 pub fn run(_args: &[&str], console: &mut Console) -> CmdResult {
     console.print_colored("Syncing filesystems...\n", COLOR_YELLOW);
-
-    let mounts = crate::fs::mount_entries();
-    let mut errors = 0usize;
-
-    for (path, _name, readonly) in mounts {
-        if readonly {
-            continue;
-        }
-        if let Err(error) = crate::fs::vfs_sync(&path) {
-            console.print_colored("sync: ", crate::framebuffer::COLOR_RED);
-            console.print(&path);
-            console.print(": ");
-            console.print(&alloc::format!("{}", error));
-            console.put_char('\n');
-            errors += 1;
-        }
-    }
-
-    // Логи живут отдельно от VFS-таблицы: сбрасываем их всегда.
-    crate::boot_log::flush_all_files();
-    crate::boot_log::checkpoint_now();
-
-    if errors == 0 {
+    if flush_storage("sync", console) {
         console.print_colored("sync: done\n", COLOR_GREEN);
     } else {
         console.print_colored("sync: completed with errors\n", crate::framebuffer::COLOR_RED);
     }
-
     CmdResult::Ok
+}
+
+/// Attempt every writable mount and the independent log sink, even if one fails.
+pub(super) fn flush_storage(command: &str, console: &mut Console) -> bool {
+    let mut ok = true;
+    for (path, _name, readonly) in crate::fs::mount_entries() {
+        if readonly {
+            continue;
+        }
+        if let Err(error) = crate::fs::vfs_sync(&path) {
+            console.print_colored(&alloc::format!("{command}: {path}: {error}\n"), crate::framebuffer::COLOR_RED);
+            ok = false;
+        }
+    }
+
+    // Логи живут отдельно от VFS-таблицы: сбрасываем их всегда.
+    if let Err(error) = crate::boot_log::checkpoint_now() {
+        console.print_colored(&alloc::format!("{command}: {error}\n"), crate::framebuffer::COLOR_RED);
+        ok = false;
+    }
+    ok
 }

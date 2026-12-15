@@ -107,6 +107,7 @@ ISO, UEFI/USB образы, `SHA256SUMS` и GitHub Release. Подробност
 - `verified-hardware.md` — отчёт о прогоне на реальной машине (заполнен для ThinkPad T450).
 - `hardware/README.md` — как снять паспорт железа под Linux (`scripts/hw-probe.sh`).
 - `hardware/matrix.md` — сводная таблица тестовых машин.
+- `acknowledgements.md` — благодарности проектам для сравнения и статус сторонних компонентов.
 - `usb_and_boot.md` — QEMU/UEFI-процедуры и статус USB.
 - `roadmap.md` — измеримые критерии версий.
 - `usb_progress.md` — инженерные заметки: xHCI/UHCI/storage/EHCI.
@@ -116,4 +117,4 @@ ISO, UEFI/USB образы, `SHA256SUMS` и GitHub Release. Подробност
 Единственная публичная версия — версия ядра. До `0.5.0` minor-версии отражают
 достигнутые проверяемые hardware milestones, а не количество файлов или
 демонстраций. `0.2.0-rc.25.8` — prerelease Foundation. Финальный `0.2.0` ждёт
-закрытия `rc.25.2`–`rc.30`, CI, QEMU boot matrix и проверки на реальном x86_64.
+закрытия `rc.25.2`–`rc.32`, CI, QEMU boot matrix и проверки на реальном x86_64.

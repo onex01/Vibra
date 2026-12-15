@@ -14,3 +14,7 @@ spin = "0.9.8"
 [[test]]
 name = "editor"
 path = "../editor.rs"
+
+[[test]]
+name = "usb"
+path = "../usb.rs"

@@ -12,18 +12,16 @@
 // Транспорт тот же, что у xHCI: `storage.rs` делает BOT+SCSI и вызывает
 // `bulk`/`resolve_stall` через `usb::UsbHost`. Здесь — только контроллер.
 //
-// DMA: все структуры и буферы обязаны лежать ниже 4 ГиБ (EHCI адресует
-// 32-битную физику), поэтому `Dma::allocate` берёт память у кучи и
-// проверяет адрес через `paging::dma_address`, отбрасывая высокие кадры.
+// DMA uses physically contiguous pages below 4 GiB; CTRLDSSEGMENT is zero.
 
 use super::xhci::{
     find_storage_interface, parse_interfaces, InterfaceInfo, PortStatus, StorageInfo,
     UsbDeviceInfo, UsbError,
 };
 use crate::drivers::usb::UsbHost;
+use crate::memory::dma::DmaBuffer;
 use crate::println;
 use alloc::vec::Vec;
-use core::alloc::Layout;
 use core::sync::atomic::Ordering;
 use spin::Mutex;
 
@@ -71,9 +69,9 @@ const PID_SETUP: u32 = 2;
 /// Бит Active в qTD token — **бит 7**, не 0.
 const TD_ACTIVE: u32 = 1 << 7;
 /// qTD завершён с halt (STALL).
-const TD_HALTED: u32 = 1 << 1;
+const TD_HALTED: u32 = 1 << 6;
 /// Ошибки qTD: data buffer error, babble, transaction error.
-const TD_ERROR: u32 = (1 << 2) | (1 << 3) | (1 << 4);
+const TD_ERROR: u32 = 0x3c;
 
 /// Один qTD покрывает не больше 20 КиБ (пять 4К-страниц). Держим transfer
 /// меньше: 16 КиБ, чтобы страниц было не больше четырёх.
@@ -117,40 +115,21 @@ fn delay_ms(ms: u64) {
 struct Dma {
     ptr: *mut u8,
     phys: u32,
-    layout: Layout,
+    buffer: DmaBuffer,
 }
 
 impl Dma {
     fn allocate(size: usize, align: usize) -> Option<Dma> {
-        let layout = Layout::from_size_align(size, align.max(32)).ok()?;
-        for _ in 0..128 {
-            let ptr = unsafe { alloc::alloc::alloc_zeroed(layout) };
-            if ptr.is_null() {
-                return None;
-            }
-            if let Some(phys) = crate::memory::paging::dma_address(ptr as u64) {
-                if phys != 0 && phys + size as u64 <= 0x1_0000_0000 {
-                    return Some(Dma {
-                        ptr,
-                        phys: phys as u32,
-                        layout,
-                    });
-                }
-            }
-            // Фрейм выше 4 ГиБ: EHCI его не увидит, возвращаем и пробуем ещё.
-            unsafe { alloc::alloc::dealloc(ptr, layout) };
+        let mut buffer = DmaBuffer::allocate(size)?;
+        let phys = buffer.physical_address();
+        if phys == 0 || phys % align != 0 || phys.checked_add(size)? > 0x1_0000_0000 {
+            return None;
         }
-        None
+        Some(Dma { ptr: buffer.as_mut_ptr(), phys: phys as u32, buffer })
     }
 
     fn size(&self) -> usize {
-        self.layout.size()
-    }
-}
-
-impl Drop for Dma {
-    fn drop(&mut self) {
-        unsafe { alloc::alloc::dealloc(self.ptr, self.layout) };
+        self.buffer.len()
     }
 }
 
@@ -192,8 +171,11 @@ impl Qh {
             word |= 1 << 15;
         }
         // Control Endpoint Flag: для EP0 на full/low speed.
-        if endpoint == 0 && !high_speed {
-            word |= 1 << 27;
+        if endpoint == 0 {
+            word |= 1 << 14; // EP0 DATA0/DATA1 comes from the qTD.
+            if !high_speed {
+                word |= 1 << 27;
+            }
         }
         self.words[1] = word;
         self.words[2] = 1 << 30; // MULT = 1
@@ -291,13 +273,13 @@ impl Qtd {
 /// Ждать завершения qTD по времени, а не по числу итераций.
 unsafe fn wait_qtd(qtd: *mut Qtd, timeout_ms: u64) -> Result<u32, UsbError> {
     let token_addr = qtd as u64 + 8;
-    let start = crate::timer::uptime_ms();
+    let mut deadline = crate::timer::deadline_ms(timeout_ms);
     loop {
         let token = core::ptr::read_volatile(token_addr as *const u32);
         if token & TD_ACTIVE == 0 {
             return Ok(token);
         }
-        if crate::timer::uptime_ms().saturating_sub(start) > timeout_ms {
+        if deadline.expired() {
             return Err(UsbError::Timeout);
         }
         core::hint::spin_loop();
@@ -329,6 +311,7 @@ struct DeviceState {
 }
 
 struct StorageState {
+    connection: u64,
     address: u8,
     port: u8,
     interface: u8,
@@ -338,6 +321,8 @@ struct StorageState {
     out_qh: Dma,
     in_max_packet: u16,
     out_max_packet: u16,
+    in_toggle: u32,
+    out_toggle: u32,
     max_transfer: usize,
     high_speed: bool,
     vendor: u16,
@@ -347,7 +332,6 @@ struct StorageState {
 
 struct Controller {
     op: u64,
-    mmio: u64,
     ports: u8,
     head: Dma,
     ctrl_qh: Dma,
@@ -366,11 +350,17 @@ struct Controller {
     port_reason: [&'static str; 16],
     devices: Vec<DeviceState>,
     storage: Vec<StorageState>,
+    /// If ASS never clears, the controller may still own the qTD and QH.
+    stuck_qtd: Option<Dma>,
 }
 
 // SAFETY: доступ строго под `EHCI`; ядро однопоточное до SMP.
 unsafe impl Send for Controller {}
 
+// Polling HCD on the BSP; no interrupt handler takes this lock. Synchronous
+// transfers share the async head and bounce buffers and wait with finite
+// deadlines, not on completion IRQs. Hotplug uses try_lock. This is still a
+// latency concern; do not call the blocking APIs from an IRQ or panic path.
 static EHCI: Mutex<Vec<Controller>> = Mutex::new(Vec::new());
 
 impl Controller {
@@ -386,12 +376,51 @@ impl Controller {
         self.ctrl_qh.ptr as *mut Qh
     }
 
-    /// Start/Run: RS=1, ASE=1. PSE не нужен.
+    /// Stop the async schedule and wait for DMA ownership to return before
+    /// modifying the QH overlay or dropping its qTD. Unlink alone is async.
+    unsafe fn finish_async(&mut self, qh: *mut Qh, qtd: Dma) -> Result<(Dma, u32), UsbError> {
+        let command = rd32(self.op + USBCMD);
+        wr32(self.op + USBCMD, command & !CMD_ASE);
+        let mut deadline = crate::timer::deadline_ms(CONTROL_TIMEOUT_MS);
+        while rd32(self.op + USBSTS) & STS_ASS != 0 {
+            if deadline.expired() {
+                println!("[EHCI] async schedule did not stop; retaining DMA until reboot");
+                self.stuck_qtd = Some(qtd);
+                return Err(UsbError::Timeout);
+            }
+            core::hint::spin_loop();
+        }
+        let toggle = core::ptr::read_volatile(core::ptr::addr_of!((*qh).words[6])) >> 31;
+        (*self.head_qh()).set_horizontal(self.head.phys);
+        (*qh).terminate();
+        (*qh).stop();
+        core::arch::asm!("sfence", options(nostack, preserves_flags));
+        Ok((qtd, toggle))
+    }
+
+    unsafe fn enable_async(&mut self, qtd: Dma) -> Result<Dma, UsbError> {
+        core::arch::asm!("sfence", options(nostack, preserves_flags));
+        let command = rd32(self.op + USBCMD);
+        wr32(self.op + USBCMD, command | CMD_ASE);
+        let mut deadline = crate::timer::deadline_ms(CONTROL_TIMEOUT_MS);
+        while rd32(self.op + USBSTS) & STS_ASS == 0 {
+            if deadline.expired() {
+                wr32(self.op + USBCMD, command & !CMD_ASE);
+                self.stuck_qtd = Some(qtd);
+                println!("[EHCI] async schedule did not start; retaining DMA until reboot");
+                return Err(UsbError::Timeout);
+            }
+            core::hint::spin_loop();
+        }
+        Ok(qtd)
+    }
+
+    /// Run the controller. Enable async scheduling only for a transfer.
     unsafe fn start(&mut self) {
         wr32(self.op + CONFIGFLAG, rd32(self.op + CONFIGFLAG) | 1);
         wr32(self.op + ASYNCLISTADDR, self.head.phys);
         let cmd = rd32(self.op + USBCMD) & !(CMD_PSE | CMD_HCRESET);
-        wr32(self.op + USBCMD, cmd | CMD_RS | CMD_ASE);
+        wr32(self.op + USBCMD, (cmd | CMD_RS) & !CMD_ASE);
         for _ in 0..2_000_000 {
             let status = rd32(self.op + USBSTS);
             if status & STS_HALT == 0 {
@@ -405,10 +434,9 @@ impl Controller {
         // Остановить, если запущен.
         let cmd = rd32(self.op + USBCMD);
         wr32(self.op + USBCMD, cmd & !CMD_RS);
-        for _ in 0..2_000_000 {
-            if rd32(self.op + USBSTS) & STS_HALT != 0 {
-                break;
-            }
+        let mut deadline = crate::timer::deadline_ms(CONTROL_TIMEOUT_MS);
+        while rd32(self.op + USBSTS) & STS_HALT == 0 {
+            if deadline.expired() { return false; }
             core::hint::spin_loop();
         }
 
@@ -435,29 +463,6 @@ impl Controller {
             STS_USBINT | STS_USBERRINT | STS_PCD | STS_FLR | STS_HSE | STS_IAA,
         );
         true
-    }
-
-    /// Отобрать порты у прошивки (EECP → USBLEGSUP).
-    unsafe fn legacy_handoff(&mut self, eecp: u64) {
-        if eecp == 0 {
-            return;
-        }
-        let reg = self.mmio + eecp;
-        let mut value = rd32(reg);
-        if value & (1 << 16) != 0 {
-            // BIOS owned: просим передать управление.
-            wr32(reg, value | (1 << 24));
-            for _ in 0..1_000_000 {
-                value = rd32(reg);
-                if value & (1 << 16) == 0 {
-                    break;
-                }
-                core::hint::spin_loop();
-            }
-            value = rd32(reg);
-        }
-        // OS owned = 1, SMI enable = 0.
-        wr32(reg, (value | (1 << 24)) & !1);
     }
 
     unsafe fn power_ports(&mut self) {
@@ -498,15 +503,13 @@ impl Controller {
         if after_delay & PORT_PR != 0 {
             wr32(reg, (after_delay & !PORT_PR) | PORT_PP | PORT_W1C);
         }
-        let start = crate::timer::uptime_ms();
+        let mut deadline = crate::timer::deadline_ms(500);
         loop {
             let value = rd32(reg);
             if value & PORT_PR == 0 {
                 break;
             }
-            if crate::timer::source_hz() != 0
-                && crate::timer::uptime_ms().saturating_sub(start) > 500
-            {
+            if deadline.expired() {
                 return None;
             }
             core::hint::spin_loop();
@@ -531,13 +534,14 @@ impl Controller {
         })
     }
 
-    fn alloc_address(&mut self) -> u8 {
-        self.next_address = if self.next_address == 0 || self.next_address >= 127 {
-            1
-        } else {
-            self.next_address + 1
-        };
-        self.next_address
+    fn alloc_address(&mut self) -> Option<u8> {
+        for _ in 0..127 {
+            self.next_address = self.next_address % 127 + 1;
+            if !self.devices.iter().any(|d| d.address == self.next_address) {
+                return Some(self.next_address);
+            }
+        }
+        None
     }
 
     /// Один control transfer на EP0.
@@ -553,6 +557,9 @@ impl Controller {
         index: u16,
         data: Option<&mut [u8]>,
     ) -> Result<usize, UsbError> {
+        if self.stuck_qtd.is_some() {
+            return Err(UsbError::NoDevice);
+        }
         let len = data.as_ref().map(|buffer| buffer.len()).unwrap_or(0);
         if len > CONTROL_DATA_MAX {
             return Err(UsbError::Unsupported);
@@ -598,7 +605,7 @@ impl Controller {
             self.setup.phys,
             8,
         );
-        let q1 = Qtd::build(
+        let mut q1 = Qtd::build(
             third,
             if dir_in { PID_IN } else { PID_OUT },
             len,
@@ -607,6 +614,7 @@ impl Controller {
             self.data.phys,
             len,
         );
+        q1.words[1] = third; // short IN still needs the Status stage
         // Status stage идёт в противоположном направлении к data stage.
         let status_pid = if len > 0 && dir_in { PID_OUT } else { PID_IN };
         let q2 = Qtd::build(1, status_pid, 0, 1, true, self.data.phys, 0);
@@ -621,28 +629,22 @@ impl Controller {
         (*self.ctrl_qh()).start(base);
         (*self.ctrl_qh()).set_horizontal(head_phys);
         (*self.head_qh()).set_horizontal(qh_phys);
-        core::arch::asm!("sfence", options(nostack, preserves_flags));
+        let qtd_dma = self.enable_async(qtd_dma)?;
 
         let result = wait_qtd(qtds.add(2), CONTROL_TIMEOUT_MS);
-
-        // Снять QH со списка до освобождения qTD.
-        (*self.head_qh()).set_horizontal(head_phys);
-        (*self.ctrl_qh()).terminate();
-        (*self.ctrl_qh()).stop();
-        core::arch::asm!("sfence", options(nostack, preserves_flags));
-
-        let _ = result?;
+        let (_qtd_dma, _) = self.finish_async(self.ctrl_qh(), qtd_dma)?;
         // Проверяем оба этапа, а не только status: ошибка data stage при
         // успешном status иначе выглядела бы как успех.
-        for qtd in [qtds, qtds.add(1)] {
+        for qtd in [qtds, qtds.add(1), qtds.add(2)] {
             let token = qtd_token(qtd);
-            if token & TD_HALTED != 0 {
-                return Err(UsbError::Stall);
-            }
             if token & TD_ERROR != 0 {
-                return Err(UsbError::TransferFailed);
+                return Err(UsbError::Completion(token));
+            }
+            if token & TD_HALTED != 0 {
+                return Err(UsbError::Stall(token));
             }
         }
+        result?;
 
         if len > 0 && dir_in {
             if let Some(buffer) = data {
@@ -659,17 +661,24 @@ impl Controller {
     unsafe fn bulk_inner(
         &mut self,
         address: u8,
+        connection: u64,
         dir_in: bool,
         data: &mut [u8],
-        toggle: u32,
     ) -> Result<usize, UsbError> {
         if data.is_empty() {
             return Ok(0);
         }
-        let Some(index) = self.storage.iter().position(|d| d.address == address) else {
+        if self.stuck_qtd.is_some() {
+            return Err(UsbError::NoDevice);
+        }
+        let Some(index) = self.storage.iter().position(|d| d.address == address && d.connection == connection) else {
             return Err(UsbError::NoDevice);
         };
-        let (qh_phys, max_packet, max_transfer, high_speed, endpoint) = {
+        let portsc = rd32(self.port_reg(self.storage[index].port));
+        if portsc & (PORT_CCS | PORT_CSC) != PORT_CCS {
+            return Err(UsbError::NoDevice);
+        }
+        let (qh_phys, qh, max_packet, max_transfer, high_speed, endpoint) = {
             let storage = &self.storage[index];
             let (qh, max_packet, address_byte) = if dir_in {
                 (&storage.in_qh, storage.in_max_packet, storage.in_address)
@@ -678,16 +687,14 @@ impl Controller {
             };
             (
                 qh.phys,
+                qh.ptr as *mut Qh,
                 max_packet,
                 storage.max_transfer.min(self.root.size()),
                 storage.high_speed,
                 address_byte & 0x0F,
             )
         };
-        let qh = qh_phys as *mut Qh;
-
         let mut done = 0usize;
-        let mut dt = toggle & 1;
         while done < data.len() {
             let chunk = (data.len() - done).min(max_transfer);
             if !dir_in {
@@ -704,7 +711,7 @@ impl Controller {
                 1,
                 if dir_in { PID_IN } else { PID_OUT },
                 chunk,
-                dt,
+                0, // bulk DT comes from the QH
                 true,
                 self.root.phys,
                 chunk,
@@ -714,23 +721,24 @@ impl Controller {
             let head_phys = self.head.phys;
             (*qh).configure(address, endpoint, max_packet, high_speed, false);
             (*qh).start(qtd_dma.phys);
+            let storage = &mut self.storage[index];
+            (*qh).words[6] = (if dir_in { storage.in_toggle } else { storage.out_toggle }) << 31;
             (*qh).set_horizontal(head_phys);
             (*self.head_qh()).set_horizontal(qh_phys);
-            core::arch::asm!("sfence", options(nostack, preserves_flags));
+            let qtd_dma = self.enable_async(qtd_dma)?;
 
             let result = wait_qtd(qtd, BULK_TIMEOUT_MS);
 
-            (*self.head_qh()).set_horizontal(head_phys);
-            (*qh).terminate();
-            (*qh).stop();
-            core::arch::asm!("sfence", options(nostack, preserves_flags));
+            let (_qtd_dma, toggle) = self.finish_async(qh, qtd_dma)?;
+            let storage = &mut self.storage[index];
+            if dir_in { storage.in_toggle = toggle; } else { storage.out_toggle = toggle; }
 
             let token = result?;
-            if token & TD_HALTED != 0 {
-                return Err(UsbError::Stall);
-            }
             if token & TD_ERROR != 0 {
-                return Err(UsbError::TransferFailed);
+                return Err(UsbError::Completion(token));
+            }
+            if token & TD_HALTED != 0 {
+                return Err(UsbError::Stall(token));
             }
             let residual = ((token >> 16) & 0x7FFF) as usize;
             let transferred = chunk.saturating_sub(residual);
@@ -747,10 +755,6 @@ impl Controller {
             }
             done += transferred;
 
-            // Data toggle для следующего chunk: считаем пакеты, включая
-            // короткий последний.
-            let packets = (transferred + max_packet as usize - 1) / max_packet as usize;
-            dt ^= (packets & 1) as u32;
             if transferred < chunk {
                 break;
             }
@@ -784,13 +788,12 @@ impl Controller {
         }
         if ep0_max_packet == 8 {
             ep0_max_packet = match short[7] {
-                3..=6 => 1u16 << short[7],
-                9 => 512,
+                size @ (8 | 16 | 32 | 64) => size as u16,
                 _ => 8,
             };
         }
 
-        let address = self.alloc_address();
+        let address = self.alloc_address().ok_or("USB address space exhausted")?;
         if self
             .control_raw(0, ep0_max_packet, high_speed, 0x00, 5, address as u16, 0, None)
             .is_err()
@@ -817,9 +820,6 @@ impl Controller {
         }
         let vendor = u16::from_le_bytes([descriptor[8], descriptor[9]]);
         let product = u16::from_le_bytes([descriptor[10], descriptor[11]]);
-        if let Some(parsed) = crate::drivers::usb::parse_device_descriptor(&descriptor) {
-            crate::drivers::usb::register_device_from_descriptor(&parsed);
-        }
 
         let mut header = [0u8; 9];
         if self
@@ -892,6 +892,8 @@ impl Controller {
             protocol = interface.protocol;
             if self.setup_storage(address, port, speed, high_speed, vendor, product, &interface) {
                 kind = "storage";
+            } else {
+                return Err("bulk endpoint allocation failed");
             }
         } else if crate::drivers::usb::xhci::has_uas_interface(&interfaces) {
             // UAS проверяем ПОСЛЕ Bulk-Only: устройство может выставлять оба
@@ -976,6 +978,7 @@ impl Controller {
         );
         let max_transfer = MAX_TRANSFER.min(self.root.size());
         self.storage.push(StorageState {
+            connection: super::next_connection(),
             address,
             port,
             interface: interface.number,
@@ -985,6 +988,8 @@ impl Controller {
             out_qh,
             in_max_packet: max_packet,
             out_max_packet: max_packet,
+            in_toggle: 0,
+            out_toggle: 0,
             max_transfer,
             high_speed,
             vendor,
@@ -1008,9 +1013,88 @@ impl Controller {
 // Публичный API
 // ==========================================
 
+/// EHCI 1.0 §2.2.4 / §5.1: EECP is a byte offset in PCI config space.
+/// Walk the list before any writes. Only USBLEGSUP's OS byte and its
+/// USBLEGCTLSTS are writable here; never force-clear BIOS ownership.
+fn legacy_handoff(
+    mut offset: u8,
+    mut read: impl FnMut(u8) -> u32,
+    mut write_byte: impl FnMut(u8, u8),
+    mut write_dword: impl FnMut(u8, u32),
+) -> bool {
+    const BIOS_OWNED: u32 = 1 << 16;
+    const OS_OWNED: u32 = 1 << 24;
+    let mut visited = 0u64;
+    let mut legacy = None;
+    while offset != 0 {
+        if offset < 0x40 || offset & 3 != 0 || visited & (1 << (offset / 4)) != 0 {
+            return false;
+        }
+        visited |= 1 << (offset / 4);
+        let value = read(offset);
+        match value as u8 {
+            0 | 0xff => return false,
+            1 if offset > 0xf8 || legacy.is_some() => return false,
+            1 => legacy = Some((offset, value)),
+            _ => {}
+        }
+        offset = (value >> 8) as u8;
+    }
+    let Some((offset, value)) = legacy else { return true };
+    if visited & (1 << (offset / 4 + 1)) != 0 {
+        return false; // another capability points inside USBLEGCTLSTS
+    }
+    if value & BIOS_OWNED != 0 {
+        write_byte(offset + 3, 1);
+        let mut deadline = crate::timer::deadline_ms(1000);
+        loop {
+            let value = read(offset);
+            if value as u8 != 1 {
+                return false;
+            }
+            if value & (BIOS_OWNED | OS_OWNED) == OS_OWNED {
+                break;
+            }
+            if deadline.expired() {
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+    }
+    // BIOS was either not using legacy support or acknowledged the handoff.
+    // Zero disables the SMI enables without acknowledging W1C status bits.
+    write_dword(offset + 4, 0);
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn pci_legacy_handoff_checks_chain_and_requires_firmware_release() {
+    use core::cell::{Cell, RefCell};
+    for release in [false, true] {
+        let requested = Cell::new(false);
+        let writes = RefCell::new(Vec::new());
+        assert_eq!(legacy_handoff(0x68, |offset| match offset {
+            0x68 => 0xc002, // unknown capability, next byte offset c0
+            0xc0 if !requested.get() => 0x0001_0001,
+            0xc0 if release => 0x0100_0001,
+            0xc0 => 0x0101_0001,
+            _ => panic!("unexpected PCI config read"),
+        }, |offset, value| {
+            writes.borrow_mut().push((offset, u32::from(value)));
+            requested.set(true);
+        }, |offset, value| writes.borrow_mut().push((offset, value))), release);
+        assert_eq!(writes.into_inner(), if release { vec![(0xc3, 1), (0xc4, 0)] } else { vec![(0xc3, 1)] });
+    }
+    for (offset, value) in [(0x3c, 1), (0x45, 1), (0xfc, 1), (0x40, 0x4001), (0x40, u32::MAX)] {
+        assert!(!legacy_handoff(offset, |_| value, |_, _| panic!(), |_, _| panic!()));
+    }
+    assert!(legacy_handoff(0, |_| panic!(), |_, _| panic!(), |_, _| panic!()));
+}
+
 /// Инициализировать контроллер по BAR0. Перечисление — отдельно
 /// (`enumerate_now`), после инициализации таймера.
-pub fn init_controller(bar_phys: u64, mmio_virt: u64) -> bool {
+pub fn init_controller(bar_phys: u64, mmio_virt: u64, bdf: (u8, u8, u8)) -> bool {
     unsafe {
         let cap0 = rd32(mmio_virt);
         let cap_len = (cap0 & 0xFF) as u8;
@@ -1043,8 +1127,20 @@ pub fn init_controller(bar_phys: u64, mmio_virt: u64) -> bool {
             ports,
             (hcs_params >> 4) & 1,
             if addr64 { "yes" } else { "no" },
-            ((hcc_params >> 8) & 0xFF) as u64 * 4
+            (hcc_params >> 8) as u8
         );
+
+        let (bus, dev, func) = bdf;
+        if !legacy_handoff(
+            (hcc_params >> 8) as u8,
+            |off| crate::drivers::pci::pci_read_u32_config(bus, dev, func, off),
+            |off, val| crate::drivers::pci::pci_write_u8_config(bus, dev, func, off, val),
+            |off, val| crate::drivers::pci::pci_write_u32_config(bus, dev, func, off, val),
+        ) {
+            println!("[EHCI] {:#x}: PCI legacy ownership not confirmed; controller left alone", bar_phys);
+            return false;
+        }
+        crate::drivers::pci::enable_bus_master(bus, dev, func);
 
         let Some(head) =
             Dma::allocate(core::mem::size_of::<Qh>(), core::mem::align_of::<Qh>())
@@ -1069,7 +1165,6 @@ pub fn init_controller(bar_phys: u64, mmio_virt: u64) -> bool {
 
         let mut controller = Controller {
             op: mmio_virt + cap_len as u64,
-            mmio: mmio_virt,
             ports,
             head,
             ctrl_qh,
@@ -1082,6 +1177,7 @@ pub fn init_controller(bar_phys: u64, mmio_virt: u64) -> bool {
             port_reason: [""; 16],
             devices: Vec::new(),
             storage: Vec::new(),
+            stuck_qtd: None,
         };
 
         if !controller.reset() {
@@ -1095,15 +1191,12 @@ pub fn init_controller(bar_phys: u64, mmio_virt: u64) -> bool {
             wr32(controller.op + CTRLDSSEGMENT, 0);
         }
 
-        let eecp = ((hcc_params >> 8) & 0xFF) as u64 * 4;
-        controller.legacy_handoff(eecp);
-
         // Голова async-списка: H=1 и петля на себя.
         let head_phys = controller.head.phys;
         (*controller.head_qh()).configure(0, 0, 64, true, true);
         // Halted в overlay: голова списка не должна искать qTD, только
         // передавать управление следующему QH.
-        (*controller.head_qh()).words[6] = 0x2;
+        (*controller.head_qh()).words[6] = TD_HALTED;
         (*controller.head_qh()).set_horizontal(head_phys);
         (*controller.ctrl_qh()).configure(0, 0, 8, false, false);
         (*controller.ctrl_qh()).terminate();
@@ -1130,6 +1223,12 @@ impl Controller {
     /// `force` игнорирует счётчик неудач (явный запрос из `diag usb`).
     /// Возвращает `(подключено, отключено)` для этого порта.
     unsafe fn service_port(&mut self, port: u8, force: bool) -> (usize, usize) {
+        if self.stuck_qtd.is_some() {
+            // Keep storage QHs alive too. Clear only visible device metadata.
+            let removed = self.devices.len();
+            self.devices.clear();
+            return (0, removed);
+        }
         let value = rd32(self.port_reg(port));
         let connected = value & PORT_CCS != 0;
         let csc = value & PORT_CSC != 0;
@@ -1138,7 +1237,8 @@ impl Controller {
         if !csc && connected == known {
             return (0, 0);
         }
-        self.clear_port_changes(port);
+        // Acknowledge only the port change bits sampled above.
+        wr32(self.port_reg(port), value | PORT_PP);
 
         // Новое физическое событие: порт переподключили, значит попытку
         // перечисления надо разрешить заново.
@@ -1147,19 +1247,27 @@ impl Controller {
             self.port_reason[port as usize] = "";
         }
 
-        if connected && !known {
+        let removed = if known && (!connected || csc) {
+            self.remove_port(port);
+            println!("[EHCI] hotplug: port {} disconnected", port);
+            1
+        } else {
+            0
+        };
+
+        if connected && (!known || csc) {
             if self.port_failures[port as usize] > 0 && !force {
                 // Уже пробовали и сорвались: не повторяем на каждом опросе,
                 // иначе блокирующее перечисление превращается в залипание
                 // клавиатуры. Ждём нового CSC (вынул/вставил).
-                return (0, 0);
+                return (0, removed);
             }
             println!("[EHCI] hotplug: port {} connected", port);
             return match self.enumerate_port(port) {
                 Ok(()) => {
                     self.port_failures[port as usize] = 0;
                     self.port_reason[port as usize] = "";
-                    (1, 0)
+                    (1, removed)
                 }
                 Err(reason) => {
                     self.port_failures[port as usize] =
@@ -1169,18 +1277,12 @@ impl Controller {
                         "[EHCI] port {}: enumeration failed ({}) — not retrying until replug",
                         port, reason
                     );
-                    (0, 0)
+                    (0, removed)
                 }
             };
         }
 
-        if !connected && known {
-            self.remove_port(port);
-            println!("[EHCI] hotplug: port {} disconnected", port);
-            return (0, 1);
-        }
-
-        (0, 0)
+        (0, removed)
     }
 }
 
@@ -1330,8 +1432,10 @@ pub fn devices() -> Vec<UsbDeviceInfo> {
 pub fn storage_devices() -> Vec<StorageInfo> {
     let mut result = Vec::new();
     for (index, controller) in EHCI.lock().iter().enumerate() {
+        if controller.stuck_qtd.is_some() { continue; }
         for storage in &controller.storage {
             result.push(StorageInfo {
+                connection: storage.connection,
                 host: UsbHost::Ehci,
                 controller: index,
                 slot: storage.address,
@@ -1376,31 +1480,34 @@ pub fn control(
     unsafe { ctrl.control_raw(address, max_packet, high_speed, bm, request, value, index, data) }
 }
 
-/// Bulk transfer. `toggle` — начальный data toggle (BOT: CBW=0, data/CSW=1).
+/// Bulk transfer with a per-endpoint data toggle.
 pub fn bulk(
     controller: usize,
     address: u8,
+    connection: u64,
     dir_in: bool,
     data: &mut [u8],
-    toggle: u32,
 ) -> Result<usize, UsbError> {
     let mut controllers = EHCI.lock();
     let Some(ctrl) = controllers.get_mut(controller) else {
         return Err(UsbError::NoDevice);
     };
-    unsafe { ctrl.bulk_inner(address, dir_in, data, toggle) }
+    unsafe { ctrl.bulk_inner(address, connection, dir_in, data) }
 }
 
 /// BOT Bulk-Only Reset + ClearFeature(HALT) для обоих bulk-эндпоинтов.
-pub fn resolve_stall(controller: usize, address: u8) -> Result<(), UsbError> {
+pub fn resolve_stall(controller: usize, address: u8, connection: u64) -> Result<(), UsbError> {
     let (interface, in_address, out_address, ep0_max_packet, high_speed) = {
         let controllers = EHCI.lock();
         let Some(ctrl) = controllers.get(controller) else {
             return Err(UsbError::NoDevice);
         };
-        let Some(storage) = ctrl.storage.iter().find(|entry| entry.address == address) else {
+        let Some(storage) = ctrl.storage.iter().find(|entry| entry.address == address && entry.connection == connection) else {
             return Err(UsbError::NoDevice);
         };
+        if unsafe { rd32(ctrl.port_reg(storage.port)) } & (PORT_CCS | PORT_CSC) != PORT_CCS {
+            return Err(UsbError::NoDevice);
+        }
         let Some(device) = ctrl.devices.iter().find(|entry| entry.address == address) else {
             return Err(UsbError::NoDevice);
         };
@@ -1418,7 +1525,7 @@ pub fn resolve_stall(controller: usize, address: u8) -> Result<(), UsbError> {
         return Err(UsbError::NoDevice);
     };
     unsafe {
-        let _ = ctrl.control_raw(
+        ctrl.control_raw(
             address,
             ep0_max_packet,
             high_speed,
@@ -1427,8 +1534,8 @@ pub fn resolve_stall(controller: usize, address: u8) -> Result<(), UsbError> {
             0,
             interface as u16,
             None,
-        );
-        let _ = ctrl.control_raw(
+        )?;
+        ctrl.control_raw(
             address,
             ep0_max_packet,
             high_speed,
@@ -1437,8 +1544,8 @@ pub fn resolve_stall(controller: usize, address: u8) -> Result<(), UsbError> {
             0,
             in_address as u16,
             None,
-        );
-        let _ = ctrl.control_raw(
+        )?;
+        ctrl.control_raw(
             address,
             ep0_max_packet,
             high_speed,
@@ -1447,7 +1554,59 @@ pub fn resolve_stall(controller: usize, address: u8) -> Result<(), UsbError> {
             0,
             out_address as u16,
             None,
-        );
+        )?;
     }
+    let storage = ctrl.storage.iter_mut().find(|entry| entry.connection == connection).unwrap();
+    storage.in_toggle = 0;
+    storage.out_toggle = 0;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::dma::DROPS;
+
+    fn dma() -> Dma {
+        // Fake bus address, real (separate) virtual pointer.
+        let mut buffer = DmaBuffer::allocate(512).unwrap();
+        Dma { ptr: buffer.as_mut_ptr(), phys: 0x1000, buffer }
+    }
+
+    #[test]
+    fn ehci_wait_and_unlink_keep_dma_until_async_schedule_stops() {
+        for stopped in [true, false] {
+            let mut mmio = [0u32; 32];
+            let base = mmio.as_mut_ptr() as u64;
+            let mut ctrl = Controller {
+                op: base, ports: 1,
+                head: dma(), ctrl_qh: dma(), setup: dma(), data: dma(), root: dma(),
+                next_address: 0, addr64: false, port_failures: [0; 16], port_reason: [""; 16],
+                devices: Vec::new(), storage: Vec::new(), stuck_qtd: None,
+            };
+            let qtd = dma();
+            let before = DROPS.get();
+            unsafe {
+                wr32(qtd.ptr as u64 + 8, TD_ACTIVE);
+                assert_eq!(wait_qtd(qtd.ptr.cast(), 500), Err(UsbError::Timeout));
+                let qh = ctrl.ctrl_qh();
+                (*qh).words[4] = qtd.phys;
+                wr32(base + USBCMD, CMD_RS | CMD_ASE);
+                wr32(base + USBSTS, if stopped { 0 } else { STS_ASS });
+                let result = ctrl.finish_async(qh, qtd);
+                assert_eq!(rd32(base + USBCMD) & CMD_ASE, 0);
+                assert_eq!(DROPS.get(), before);
+                if stopped {
+                    assert_eq!((*qh).words[4], 1);
+                    drop(result.ok().unwrap());
+                    assert_eq!(DROPS.get(), before + 1);
+                } else {
+                    assert!(matches!(result, Err(UsbError::Timeout)));
+                    assert!(ctrl.stuck_qtd.is_some());
+                    assert_eq!((*qh).words[4], 0x1000);
+                    assert_eq!(DROPS.get(), before);
+                }
+            }
+        }
+    }
 }

@@ -58,21 +58,18 @@ impl VM {
 
     pub fn run(&mut self, program: &Program) -> ScriptResult {
         for stmt in program {
-            // Ctrl+C обрабатывается клавиатурой/серийным портом; скрипт
-            // должен явно опустошить очередь, иначе флаг отмены не поднимется.
-            let _ = crate::serial::poll_key().or_else(crate::keyboard::poll_key);
-            // Проверяем Ctrl+Z/Ctrl+C отмену
+            if let Err(e) = self.exec(stmt) { return ScriptResult::Error(e); }
             if crate::is_cancelled() {
                 crate::reset_cancel();
-                self.println("\n[Script] Cancelled by user (Ctrl+Z)");
+                self.println("\n[Script] Cancelled by user");
                 return ScriptResult::Ok;
             }
-            if let Err(e) = self.exec(stmt) { return ScriptResult::Error(e); }
         }
         ScriptResult::Ok
     }
 
     fn exec(&mut self, stmt: &Stmt) -> Result<(), String> {
+        if crate::poll_cancel() { return Ok(()); }
         match stmt {
             Stmt::VarDecl(name, expr) => { let v = self.eval(expr); self.set_var(name, v); Ok(()) }
             Stmt::Assign(name, expr) => { let v = self.eval(expr); self.set_var(name, v); Ok(()) }
@@ -88,17 +85,11 @@ impl VM {
                 Ok(())
             }
             Stmt::While { cond, body } => {
-                // Ограничение на число итераций: Ctrl+Z обрабатывается
-                // редактором строки, а не во время выполнения скрипта, поэтому
-                // бесконечный `while` иначе навсегда занимает shell.
+                // Ограничиваем бесконечный цикл даже без ввода пользователя.
                 const MAX_ITERATIONS: u64 = 10_000_000;
                 let mut iterations = 0u64;
                 while self.eval(cond).to_num() != 0 {
-                    if crate::is_cancelled() {
-                        crate::reset_cancel();
-                        self.println("\n[Script] Cancelled by user");
-                        return Ok(());
-                    }
+                    if crate::poll_cancel() { return Ok(()); }
                     iterations += 1;
                     if iterations > MAX_ITERATIONS {
                         return Err(String::from("[Script] iteration limit exceeded"));

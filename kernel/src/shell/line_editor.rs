@@ -116,7 +116,9 @@ impl LineEditor {
             // миллисекунд на строку.
             console.flush_if_due(false);
 
-            let next_key = crate::serial::poll_key().or_else(keyboard::poll_key);
+            let next_key = keyboard::pop_back()
+                .or_else(crate::serial::poll_key)
+                .or_else(keyboard::poll_fresh_key);
             if let Some(key) = next_key {
                 match key {
                     Key::Enter => {

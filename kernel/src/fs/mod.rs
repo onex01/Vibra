@@ -1,6 +1,8 @@
-mod slot;
+pub(crate) mod slot;
 mod operations;
 pub use operations::*;
+mod transfer;
+pub use transfer::*;
 pub mod vfs;
 pub mod mount;
 pub mod ramfs;
@@ -38,7 +40,7 @@ use alloc::boxed::Box;
 /// Единственный корневой RamFS. Раньше в VFS монтировался второй, пустой
 /// экземпляр, из-за чего `ls /` был пуст, а `write_file` писал в копию `Vec`.
 static ROOT_RAMFS: Lazy<Mutex<ramfs::RamFs>> = Lazy::new(|| {
-    Mutex::new(ramfs::RamFs::new())
+    Mutex::new(ramfs::RamFs::new_root())
 });
 
 static CURRENT_DIR: Lazy<Mutex<Option<String>>> = Lazy::new(|| {
@@ -124,10 +126,12 @@ pub fn init_filesystem() {
 
     // Принудительная инициализация Lazy
     Lazy::force(&VFS_MANAGER);
-    Lazy::force(&DISK_MANAGER);
+}
 
-    // Блочные устройства: SATA-диски + таблицы разделов (MBR/GPT).
-    // Вызывается после drivers::init(), поэтому AHCI уже проинициализирован.
+/// Register disks once, after driver and USB enumeration, before opening
+/// the boot-log sink or mounting filesystems on those registrations.
+#[cfg(not(test))]
+pub(crate) fn init_block_devices() {
     let mut mgr = DiskManager::new();
     let found = blockdev::probe(&mut mgr);
     *DISK_MANAGER.lock() = mgr;
@@ -527,5 +531,25 @@ pub fn vfs_sync(path: &str) -> Result<(), FsError> {
 
 /// Размонтировать точку монтирования.
 pub fn vfs_unmount(path: &str) -> Result<(), FsError> {
-    VFS_MANAGER.mount_table.lock().unmount(path)
+    unmount_mode(path, false).map(|_| ())
+}
+
+/// `Some` means a known unavailable USB mount was detached despite this error.
+pub fn vfs_unmount_force(path: &str) -> Result<Option<FsError>, FsError> {
+    unmount_mode(path, true)
+}
+
+fn unmount_mode(path: &str, force: bool) -> Result<Option<FsError>, FsError> {
+    let path = resolve_path("/", path);
+    if path == "/" { return Err(FsError::PermissionDenied); }
+    let (handle, readonly) = VFS_MANAGER.mount_table.lock().exact_handle(&path)?;
+    handle.with(|fs| {
+        let unsynced = match fs.unmount() {
+            Ok(()) => None,
+            Err(error @ FsError::IoError) if force && !readonly && fs.is_unavailable_usb() => Some(error),
+            Err(error) => return Err(error),
+        };
+        VFS_MANAGER.mount_table.lock().remove_unmounted(&path, &handle)?;
+        Ok(unsynced)
+    })
 }

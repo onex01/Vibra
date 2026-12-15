@@ -5,6 +5,7 @@ pub mod touch;
 pub mod cd;
 pub mod cp;
 pub mod mv;
+mod transfer;
 pub mod mkdir;
 pub mod rmdir;
 pub mod cat;
@@ -72,8 +73,8 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "pwd",     help: "print working directory",    func: pwd::run },
     Command { name: "touch",   help: "create empty file",          func: touch::run },
     Command { name: "cd",      help: "change directory",           func: cd::run },
-    Command { name: "cp",      help: "copy file",                  func: cp::run },
-    Command { name: "mv",      help: "move/rename file",           func: mv::run },
+    Command { name: "cp",      help: "cp [-r] [--] <source>... <destination>", func: cp::run },
+    Command { name: "mv",      help: "mv [--] <source>... <destination>", func: mv::run },
     Command { name: "mkdir",   help: "create directory",           func: mkdir::run },
     Command { name: "rmdir",   help: "remove empty directory",      func: rmdir::run },
     Command { name: "cat",     help: "print file contents",        func: cat::run },

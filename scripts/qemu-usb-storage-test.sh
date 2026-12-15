@@ -17,7 +17,7 @@ hello="$log_dir/usb-storage-hello.txt"
 timeout_seconds="${USB_STORAGE_TEST_TIMEOUT:-120}"
 ready_timeout="${BOOT_READY_TIMEOUT:-60}"
 
-for tool in "$qemu" mkfs.fat mcopy mtype mdir cmp; do
+for tool in "$qemu" mkfs.fat mcopy mtype mdir mmd cmp; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "missing required tool: $tool" >&2
         exit 127
@@ -37,6 +37,8 @@ mkfs.fat -F 32 -n VIBRADATA "$usb_img" >/dev/null
 printf 'hello from usb\n' > "$hello"
 mcopy -i "$usb_img" "$hello" ::/HELLO.TXT
 printf 'old file which must be replaced\n' | mcopy -i "$usb_img" - ::/COPY.TXT
+mmd -i "$usb_img" ::/TREE ::/TREE/SUB ::/OUT ::/MOVED
+mcopy -i "$usb_img" "$hello" ::/TREE/SUB/DEEP.TXT
 mdir -i "$usb_img" ::/ | sed 's/^/    /'
 
 qemu_key() {
@@ -46,6 +48,7 @@ qemu_key() {
         '-') echo "minus" ;;
         '.') echo "dot" ;;
         '/') echo "slash" ;;
+        '*') echo "shift-8" ;;
         # Верхний регистр требует shift: иначе sendkey молча теряет символ.
         [A-Z]) printf 'shift-%s\n' "${1,,}" ;;
         *) echo "$1" ;;
@@ -87,6 +90,18 @@ rm -f "$serial_log"
     send_text $'\n'
     sleep 1
     send_text "cp /mnt/copy.txt /mnt/./copy.txt"
+    send_text $'\n'
+    sleep 1
+    send_text "cp /mnt/hello.txt /mnt/tree/"
+    send_text $'\n'
+    sleep 1
+    send_text "cp -r /mnt/tree/* /mnt/out/"
+    send_text $'\n'
+    sleep 1
+    send_text "mv /mnt/out/sub /mnt/moved/"
+    send_text $'\n'
+    sleep 1
+    send_text "mv /mnt/out/*.txt /mnt/moved/"
     send_text $'\n'
     sleep 1
     send_text "ls /mnt"
@@ -131,12 +146,27 @@ check_serial 'hello from usb' 'cat /mnt/hello.txt returned file contents'
 check_serial 'Copied: /mnt/hello.txt -> /mnt/copy.txt' 'cp wrote into the mounted volume'
 check_serial 'Touched: /mnt/copy.txt' 'touch recognized an existing file'
 check_serial 'Error copying: Source and destination are the same file' 'self-copy refused'
+check_serial 'Copied: /mnt/hello.txt -> /mnt/tree/hello.txt' 'copy into directory uses the basename'
+check_serial 'Copied: /mnt/tree/SUB -> /mnt/out/SUB' 'recursive copy expanded the source glob'
+check_serial 'Moved: /mnt/out/sub -> /mnt/moved/sub' 'directory move completed'
+check_serial 'Moved: /mnt/out/HELLO.TXT -> /mnt/moved/HELLO.TXT' 'file move expanded a lowercase glob on FAT32'
 
 echo "==> Verifying write-back with mtools"
 if mtype -i "$usb_img" ::/COPY.TXT | cmp - "$hello" && mtype -i "$usb_img" ::/HELLO.TXT | cmp - "$hello"; then
     echo "  ok: /COPY.TXT on the USB image contains the copied data"
 else
     echo "  FAIL: /COPY.TXT missing or wrong on the USB image" >&2
+    fail=1
+fi
+
+if mtype -i "$usb_img" ::/MOVED/HELLO.TXT | cmp - "$hello" &&
+   mtype -i "$usb_img" ::/MOVED/SUB/DEEP.TXT | cmp - "$hello" &&
+   mtype -i "$usb_img" ::/TREE/SUB/DEEP.TXT | cmp - "$hello" &&
+   ! mdir -i "$usb_img" ::/OUT/SUB >/dev/null 2>&1 &&
+   ! mdir -i "$usb_img" ::/OUT/HELLO.TXT >/dev/null 2>&1; then
+    echo '  ok: recursive copy and moves persisted with the expected contents and paths'
+else
+    echo '  FAIL: recursive copy or moves produced unexpected USB image contents' >&2
     fail=1
 fi
 

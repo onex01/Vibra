@@ -6,7 +6,7 @@
 //
 // `umount <path>`   — размонтировать точку
 // `umount -a`       — размонтировать всё, кроме корня
-// `umount <path> -f` — то же, но ошибки игнорируются
+// `umount -f <path>` — при недоступном USB RW разрешить отключение без сброса
 //
 // Корень `/` не размонтируется: на нём живёт ramfs с /dev, /proc и /cfg.
 
@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 
 pub fn run(args: &[&str], console: &mut Console) -> CmdResult {
     if args.is_empty() || args.iter().any(|a| *a == "-h" || *a == "--help") {
-        console.print_colored("Usage: umount <path> | umount -a [-f]\n", COLOR_YELLOW);
+        console.print_colored("Usage: umount [-f] <path> | umount -a [-f]\n", COLOR_YELLOW);
         return CmdResult::Ok;
     }
 
@@ -48,8 +48,15 @@ pub fn run(args: &[&str], console: &mut Console) -> CmdResult {
             console.print_colored("umount: cannot unmount /\n", COLOR_RED);
             continue;
         }
-        match fs::vfs_unmount(&target) {
-            Ok(()) => {
+        let result = if force { fs::vfs_unmount_force(&target) }
+            else { fs::vfs_unmount(&target).map(|_| None) };
+        match result {
+            Ok(unsynced) => {
+                if let Some(error) = unsynced {
+                    console.print_colored(&format!(
+                        "umount: warning: {} detached without sync ({}); data may be lost\n", target, error
+                    ), COLOR_YELLOW);
+                }
                 console.print_colored("Unmounted ", COLOR_GREEN);
                 console.print(&target);
                 console.put_char('\n');
@@ -60,9 +67,6 @@ pub fn run(args: &[&str], console: &mut Console) -> CmdResult {
                 console.print(": ");
                 console.print(&format!("{}", error));
                 console.put_char('\n');
-                if !force {
-                    continue;
-                }
             }
         }
     }

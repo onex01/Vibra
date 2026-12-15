@@ -72,7 +72,9 @@ pub fn request_cancel() {
 /// просто выбрасывал клавишу, поэтому Ctrl+C/Ctrl+Z не останавливали `tree`;
 /// Ctrl+Z вообще не выставлял флаг.
 pub fn poll_cancel() -> bool {
-    if let Some(key) = serial::poll_key().or_else(keyboard::poll_key) {
+    // Do not poll the deferred queue here: that would recycle its head and
+    // starve USB polling and any cancellation behind that first key.
+    for key in [serial::poll_key(), keyboard::poll_fresh_key()].into_iter().flatten() {
         if matches!(key, keyboard::Key::Char('\x03') | keyboard::Key::Char('\x1A')) {
             request_cancel();
         } else {
@@ -218,6 +220,9 @@ pub fn init() -> BootConsole {
     crate::acpi::init();
     crate::acpi::smbios::init();
 
+    println!("[BOOT] Step 5.5: Early clock");
+    crate::timer::init_early();
+
     println!("[BOOT] Step 6: Keyboard");
     keyboard::init();
     input::init();
@@ -235,14 +240,14 @@ pub fn init() -> BootConsole {
         println!("[NET] e1000 not found; network not initialized");
     }
 
-    println!("[BOOT] Step 8: Timer");
+    println!("[BOOT] Step 8: Timer (RTC)");
     crate::timer::init();
 
     println!("[BOOT] Step 8.5: USB enumeration");
     // Перечисление USB отложено до таймера: на реальном железе оно занимает
     // секунды, а интервалы HID легче считать, когда время уже есть.
     crate::drivers::usb::xhci::enumerate_now();
-    // EHCI: USB2-порты на Haswell/Broadwell (флешка на T450).
+    // EHCI: USB2-порты, назначенные этому контроллеру.
     crate::drivers::usb::ehci::enumerate_now();
     // UHCI: low/full-speed устройства (клавиатуры на USB2-портах чипсета).
     let uhci_found = crate::drivers::usb::uhci::enumerate();
@@ -253,8 +258,9 @@ pub fn init() -> BootConsole {
     if usb_disks > 0 {
         println!("[USB-STORAGE] {} disk(s) ready", usb_disks);
     }
-    // Boot-лог на USB подключаем сразу: дальше идёт инициализация ФС,
-    // и падение на ней должно быть видно на флешке.
+    // The log sink and VFS must share the same physical disk registration.
+    // Attach before VFS init so that early filesystem diagnostics can be saved.
+    fs::init_block_devices();
     crate::boot_log::usb::attach();
 
     println!("[BOOT] Step 9: Filesystem");
@@ -452,8 +458,14 @@ pub fn shell_loop(mut bc: BootConsole) -> ! {
 
         let mut parts: [&str; 16] = [""; 16];
         let mut n_parts = 0usize;
-        for p in trimmed.split_whitespace() {
-            if n_parts < 16 { parts[n_parts] = p; n_parts += 1; }
+        let mut words = trimmed.split_whitespace();
+        for word in words.by_ref().take(parts.len()) {
+            parts[n_parts] = word;
+            n_parts += 1;
+        }
+        if words.next().is_some() {
+            console.print_colored("Too many command arguments\n", framebuffer::COLOR_RED);
+            continue;
         }
 
         if n_parts == 0 { continue; }
@@ -463,7 +475,7 @@ pub fn shell_loop(mut bc: BootConsole) -> ! {
 
         if let Some(cmd) = commands::find_command(cmd_name) {
             // Единая подсказка для всех команд: `cmd --help` / `cmd -h`.
-            if args.iter().any(|a| *a == "--help" || *a == "-h") {
+            if args.iter().take_while(|a| **a != "--").any(|a| *a == "--help" || *a == "-h") {
                 console.print_colored("  ", framebuffer::COLOR_YELLOW);
                 console.print_colored(cmd.name, framebuffer::COLOR_VIBRA_PROMPT);
                 console.print_colored(" - ", framebuffer::COLOR_YELLOW);
@@ -523,9 +535,6 @@ fn alloc_error(layout: core::alloc::Layout) -> ! {
     if let Some(addr) = bad {
         println!("[HEAP] free-list CORRUPT at {:#x}", addr);
     }
-    // Никаких flush_to_file: он аллоцирует Vec из кольца лога, а мы уже
-    // внутри обработчика нехватки памяти.
-    boot_log::panic_flush();
     panic!("kernel heap exhausted ({} bytes requested)", layout.size());
 }
 
@@ -646,9 +655,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
         console.print_colored("\n\nThe system has halted. Restart the machine.\n", TEXT_WHITE);
     }
 
-    // Не используем flush_to_file: он собирает Vec из кольца и снова
-    // обращается к куче/VFS. panic_flush пишет порцию без аллокаций.
-    boot_log::panic_flush();
-
+    // Persistent logging needs FAT ownership validation and may allocate DMA.
+    // The panic diagnostic above is emitted through the emergency console.
     loop { halt(); }
 }

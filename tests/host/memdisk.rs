@@ -9,8 +9,15 @@ pub struct State {
     pub reads: usize,
     pub writes: usize,
     pub read_only: bool,
+    pub unavailable_usb: bool,
     pub fail_read: Option<u64>,
+    pub fail_read_once: Option<u64>,
     pub fail_write: Option<u64>,
+    pub fail_after_write: Option<u64>,
+    pub fail_flush: Option<usize>,
+    pub on_flush: Option<(usize, fn(&mut State))>,
+    pub durable: Option<Vec<u8>>,
+    pub flushes: usize,
     pub sector_size: usize,
 }
 
@@ -32,8 +39,15 @@ impl MemDisk {
             reads: 0,
             writes: 0,
             read_only: false,
+            unavailable_usb: false,
             fail_read: None,
+            fail_read_once: None,
             fail_write: None,
+            fail_after_write: None,
+            fail_flush: None,
+            on_flush: None,
+            durable: None,
+            flushes: 0,
             sector_size: 512,
         })))
     }
@@ -48,12 +62,24 @@ fn range(sector: u64, len: usize) -> Result<std::ops::Range<usize>, FsError> {
 }
 
 impl DiskIo for MemDisk {
+    fn flush(&mut self) -> Result<(), FsError> {
+        let mut state = self.0.lock().unwrap();
+        state.flushes += 1;
+        if state.unavailable_usb { return Err(FsError::IoError); }
+        if let Some((n, callback)) = state.on_flush {
+            if n == state.flushes { callback(&mut state); }
+        }
+        if state.fail_flush == Some(state.flushes) { return Err(FsError::IoError); }
+        if state.durable.is_some() { state.durable = Some(state.image.clone()); }
+        Ok(())
+    }
     fn sector_size(&self) -> usize {
         self.0.lock().unwrap().sector_size
     }
     fn is_read_only(&self) -> bool {
         self.0.lock().unwrap().read_only
     }
+    fn is_unavailable_usb(&self) -> bool { self.0.lock().unwrap().unavailable_usb }
     fn read_lba(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), FsError> {
         self.read(
             lba.checked_mul((self.sector_size() / 512) as u64)
@@ -64,6 +90,10 @@ impl DiskIo for MemDisk {
     fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), FsError> {
         let mut s = self.0.lock().unwrap();
         s.reads += 1;
+        if s.fail_read_once == Some(sector) {
+            s.fail_read_once = None;
+            return Err(FsError::IoError);
+        }
         if s.fail_read == Some(sector) {
             return Err(FsError::IoError);
         }
@@ -87,6 +117,9 @@ impl DiskIo for MemDisk {
             .get_mut(range(sector, buf.len())?)
             .ok_or(FsError::IoError)?
             .copy_from_slice(buf);
+        if s.fail_after_write == Some(sector) {
+            return Err(FsError::IoError);
+        }
         Ok(())
     }
 }

@@ -636,6 +636,10 @@ fn drain_controller(state: &mut KeyboardState) -> usize {
 }
 
 pub fn poll_key() -> Option<Key> {
+    pop_back().or_else(poll_fresh_key)
+}
+
+pub(crate) fn poll_fresh_key() -> Option<Key> {
     // PS/2 опрашивается ПЕРВЫМ: это два чтения портов (микросекунды), и
     // ввод не должен зависеть от состояния USB. Раньше первым шёл xHCI,
     // а он может надолго уйти в ожидание события на неотвечающем
@@ -644,11 +648,6 @@ pub fn poll_key() -> Option<Key> {
     // Лок делится с ISR — берём его только с выключенными прерываниями,
     // иначе IRQ1 во время удержания лока приведёт к дедлоку.
     let ps2 = crate::interrupts::without_interrupts(|| {
-        // Отложенные клавиши идут раньше новых: их порядок задан вводом.
-        if let Some(key) = pop_back() {
-            return Some(key);
-        }
-
         // Затем очередь HID (usb) — она хранит уже распарсенные Key
         {
             let mut hid_q = HID_QUEUE.lock();
@@ -712,7 +711,7 @@ pub fn push_back(key: Key) {
 }
 
 /// Забрать клавишу, отложенную `poll_cancel()`.
-fn pop_back() -> Option<Key> {
+pub(crate) fn pop_back() -> Option<Key> {
     let mut q = TYPEAHEAD.lock();
     if q.is_empty() {
         None

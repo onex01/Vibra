@@ -1,4 +1,7 @@
 KERNEL_NAME := vibra
+# FAT image tools often live in sbin, which is absent from user PATH on
+# some distributions. Keep the user's PATH first and pass it to scripts too.
+export PATH := $(PATH):/usr/sbin:/sbin
 TARGET := x86_64-unknown-none
 BUILD_DIR := build
 LIMINE_DIR := limine-bin
@@ -152,6 +155,10 @@ bad-fs-test: build
 nvme-test: build
 	@QEMU="$(QEMU)" bash scripts/qemu-nvme-test.sh
 
+.PHONY: nvme-format-test
+nvme-format-test: build
+	@QEMU="$(QEMU)" python3 scripts/qemu-nvme-format-test.py
+
 # Большие тома: NTFS 2T, GPT выше 2T, MBR на 4Kn.
 big-fs-test: build
 	@QEMU="$(QEMU)" bash scripts/qemu-fs-big-test.sh
@@ -172,6 +179,16 @@ usb3-test: build
 ehci-test: build
 	@QEMU="$(QEMU)" bash scripts/qemu-ehci-test.sh
 
+.PHONY: usb-recovery-test usb-cycle-test usb-move-cancel-test
+usb-recovery-test:
+	@bash scripts/host-test.sh --test usb
+
+usb-cycle-test: build
+	@QEMU="$(QEMU)" python3 scripts/qemu-usb-cycle-test.py
+
+usb-move-cancel-test: build
+	@QEMU="$(QEMU)" python3 scripts/qemu-usb-move-cancel-test.py
+
 # ISO9660 с CD-ROM через ATAPI: монтирование, имена Joliet/Rock Ridge.
 iso-test: build
 	@QEMU="$(QEMU)" bash scripts/qemu-iso-test.sh
@@ -189,6 +206,15 @@ file-operations-test:
 
 edit-test:
 	@bash scripts/host-test.sh --test editor
+
+.PHONY: timeout-test ahci-read-test
+timeout-test: build
+	@bash scripts/host-test.sh --lib deadline::
+	@bash scripts/host-test.sh --lib ahci_protocol::
+	@QEMU="$(QEMU)" python3 scripts/qemu-timeout-test.py
+
+ahci-read-test: build
+	@QEMU="$(QEMU)" python3 scripts/qemu-ahci-read-test.py
 
 foreign-disk-test: build
 	@QEMU="$(QEMU)" python3 scripts/qemu-foreign-disk-test.py
@@ -475,8 +501,13 @@ USB_DEBUG_KERNEL_MB ?= 64
 boot-log-kernel: kernel
 
 # End-to-end: USB-накопитель с разделом VIBRALOG, проверка содержимого лога.
+.PHONY: boot-log-test boot-log-readonly-test
 boot-log-test: build
 	@QEMU="$(QEMU)" bash scripts/qemu-boot-log-test.sh
+
+boot-log-readonly-test: build
+	@VIBRALOG_TEST_MODE=ro-boot QEMU="$(QEMU)" bash scripts/qemu-boot-log-test.sh
+	@VIBRALOG_TEST_MODE=ro-shell QEMU="$(QEMU)" bash scripts/qemu-boot-log-test.sh
 
 # USB-накопитель через VFS: mount fat32, ls, cat, запись (`cp`).
 usb-storage-test: build

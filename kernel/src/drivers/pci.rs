@@ -12,6 +12,20 @@ use spin::Mutex;
 
 const CONFIG_ADDR: u16 = 0xCF8;
 const CONFIG_DATA: u16 = 0xCFC;
+// CF8 is a shared address latch, not part of a single port transaction.
+static CONFIG_IO: Mutex<()> = Mutex::new(());
+
+fn config_io<R>(f: impl FnOnce() -> R) -> R {
+    crate::interrupts::without_interrupts(|| {
+        let _guard = CONFIG_IO.lock();
+        f()
+    })
+}
+
+fn config_address(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
+    (1u32 << 31) | ((bus as u32) << 16) | ((dev as u32) << 11)
+        | ((func as u32) << 8) | u32::from(offset & 0xFC)
+}
 
 const MAX_BUS: u8 = 255;
 const MAX_DEV: u8 = 32;
@@ -37,25 +51,19 @@ unsafe fn outw(port: u16, val: u16) {
 /// Записать 32-битное значение в PCI конфигурационное пространство.
 /// offset — регистр (4-байтное выравнивание).
 unsafe fn pci_write_u32(bus: u8, dev: u8, func: u8, offset: u8, value: u32) {
-    let addr = (1u32 << 31)
-        | ((bus as u32) << 16)
-        | ((dev as u32) << 11)
-        | ((func as u32) << 8)
-        | ((offset & 0xFC) as u32);
-    outl(CONFIG_ADDR, addr);
-    outl(CONFIG_DATA, value);
+    config_io(|| {
+        outl(CONFIG_ADDR, config_address(bus, dev, func, offset));
+        outl(CONFIG_DATA, value);
+    });
 }
 
 /// Прочитать 32-битное значение из PCI конфигурационного пространства.
 /// offset — регистр (4-байтное выравнивание).
 unsafe fn pci_read_u32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
-    let addr = (1u32 << 31)
-        | ((bus as u32) << 16)
-        | ((dev as u32) << 11)
-        | ((func as u32) << 8)
-        | ((offset & 0xFC) as u32);
-    outl(CONFIG_ADDR, addr);
-    inl(CONFIG_DATA)
+    config_io(|| {
+        outl(CONFIG_ADDR, config_address(bus, dev, func, offset));
+        inl(CONFIG_DATA)
+    })
 }
 
 unsafe fn pci_read_u16(bus: u8, dev: u8, func: u8, offset: u8) -> u16 {
@@ -64,11 +72,10 @@ unsafe fn pci_read_u16(bus: u8, dev: u8, func: u8, offset: u8) -> u16 {
 }
 
 unsafe fn pci_write_u16(bus: u8, dev: u8, func: u8, offset: u8, value: u16) {
-    let aligned = offset & 0xFC;
-    let shift = (offset & 2) * 8;
-    let old = pci_read_u32(bus, dev, func, aligned);
-    let mask = !(0xFFFFu32 << shift);
-    pci_write_u32(bus, dev, func, aligned, (old & mask) | ((value as u32) << shift));
+    config_io(|| {
+        outl(CONFIG_ADDR, config_address(bus, dev, func, offset));
+        outw(CONFIG_DATA + u16::from(offset & 2), value);
+    });
 }
 
 unsafe fn pci_read_u8(bus: u8, dev: u8, func: u8, offset: u8) -> u8 {
@@ -236,13 +243,10 @@ impl PciDevice {
     }
 
     /// BAR (Base Address Register) — физический адрес устройства.
-    /// Для 64-битных memory BAR используем уже собранный `bar_phys`.
+    /// Полный адрес memory BAR0, включая старшее слово у 64-битного BAR.
     pub fn bar0_phys(&self) -> u64 {
-        if self.bar_phys[0] != 0 {
-            self.bar_phys[0]
-        } else {
-            self.bar0 as u64 & 0xFFFF_FFF0
-        }
+        // Both dwords in this snapshot are also updated by BAR relocation.
+        super::pci_bar::memory_address(self.bar0, self.bar1).unwrap_or(0)
     }
 
     pub fn is_io_bar(&self, bar_num: usize) -> bool {
@@ -443,7 +447,16 @@ pub fn find_device_by_id(vendor: u16, device: u16) -> Option<PciDevice> {
 
 /// Записать 16-битное значение в PCI конфигурационное пространство
 pub unsafe fn pci_write_u16_config(bus: u8, dev: u8, func: u8, offset: u8, value: u16) {
-    pci_write_u32(bus, dev, func, offset & 0xFC, value as u32);
+    pci_write_u16(bus, dev, func, offset, value);
+}
+
+/// Byte write without writing neighboring fields (e.g. firmware ownership).
+pub unsafe fn pci_write_u8_config(bus: u8, dev: u8, func: u8, offset: u8, value: u8) {
+    config_io(|| {
+        outl(CONFIG_ADDR, config_address(bus, dev, func, offset));
+        let port = CONFIG_DATA + u16::from(offset & 3);
+        core::arch::asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags));
+    });
 }
 
 /// Прочитать 8-битное значение из PCI конфигурационного пространства
@@ -474,9 +487,11 @@ pub unsafe fn enable_bus_master(bus: u8, dev: u8, func: u8) {
     // 0x04 — command (16 бит) + status (16 бит, W1C). Читать/писать 32 бита
     // нельзя: запись вернула бы прочитанный статус и сбросила его биты
     // (включая «capability list»), после чего MSI/PCIe-capabilities терялись.
-    let command = pci_read_u16(bus, dev, func, 0x04);
-    let updated = command | (1 << 2) | (1 << 1); // Bus Master + Memory Space
-    pci_write_u16(bus, dev, func, 0x04, updated);
+    config_io(|| {
+        outl(CONFIG_ADDR, config_address(bus, dev, func, 0x04));
+        let command = inl(CONFIG_DATA) as u16;
+        outw(CONFIG_DATA, command | 6); // Bus Master + Memory Space
+    });
 }
 
 /// Найти все устройства по class/subclass

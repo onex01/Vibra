@@ -7,7 +7,7 @@
 use crate::println;
 use alloc::vec::Vec;
 use spin::Mutex;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub mod hid;
 pub mod storage;
@@ -25,6 +25,11 @@ pub enum UsbHost {
     Ehci,
 }
 
+fn next_connection() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Все mass storage устройства обоих контроллеров.
 pub fn storage_devices() -> Vec<super::usb::xhci::StorageInfo> {
     let mut devices = xhci::storage_devices();
@@ -34,20 +39,18 @@ pub fn storage_devices() -> Vec<super::usb::xhci::StorageInfo> {
 
 /// Bulk transfer через контроллер, которому принадлежит устройство.
 ///
-/// `toggle` — начальный data toggle (0 = DATA0, 1 = DATA1). Нужен EHCI:
-/// BOT требует DATA0 для CBW, DATA1 для data-стадии и CSW. xHCI ведёт
-/// toggle сам и параметр игнорирует.
+/// Data toggle belongs to the USB endpoint, not to an individual BOT phase.
 pub fn bulk(
     host: UsbHost,
     controller: usize,
     slot: u8,
+    connection: u64,
     dir_in: bool,
     data: &mut [u8],
-    toggle: u32,
 ) -> Result<usize, super::usb::xhci::UsbError> {
     match host {
-        UsbHost::Xhci => xhci::bulk(controller, slot, dir_in, data),
-        UsbHost::Ehci => ehci::bulk(controller, slot, dir_in, data, toggle),
+        UsbHost::Xhci => xhci::bulk(controller, slot, connection, dir_in, data),
+        UsbHost::Ehci => ehci::bulk(controller, slot, connection, dir_in, data),
     }
 }
 
@@ -56,23 +59,33 @@ pub fn resolve_stall(
     host: UsbHost,
     controller: usize,
     slot: u8,
+    connection: u64,
 ) -> Result<(), super::usb::xhci::UsbError> {
     match host {
-        UsbHost::Xhci => xhci::resolve_stall(controller, slot),
-        UsbHost::Ehci => ehci::resolve_stall(controller, slot),
+        UsbHost::Xhci => xhci::resolve_stall(controller, slot, connection),
+        UsbHost::Ehci => ehci::resolve_stall(controller, slot, connection),
     }
 }
 
 /// Опрос hotplug обоих контроллеров. Возвращает `(подключено, отключено)`.
 pub fn poll_hotplug() -> (usize, usize) {
+    poll_hotplug_and_refresh(false)
+}
+
+/// Also refresh SCSI/block registration after an explicit retry, even if the
+/// USB device was already enumerated and only SCSI probing had failed.
+pub fn poll_hotplug_and_refresh(force_refresh: bool) -> (usize, usize) {
+    static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
     let (added_x, removed_x) = xhci::poll_hotplug();
     let (added_e, removed_e) = ehci::poll_hotplug();
     let (added, removed) = (added_x + added_e, removed_x + removed_e);
-    if added > 0 || removed > 0 {
-        // Список накопителей изменился: пересобираем записи в block layer,
-        // иначе `disks` показывал бы отключённый диск, а новый — нет.
-        if let Some(mut mgr) = crate::fs::get_disk_manager().try_lock() {
-            let (gone, back) = crate::fs::blockdev::refresh_usb(&mut mgr);
+    let media_changed = storage::take_media_refresh();
+    if force_refresh || added > 0 || removed > 0 || media_changed {
+        REFRESH_PENDING.store(true, Ordering::Relaxed);
+    }
+    if REFRESH_PENDING.load(Ordering::Relaxed) {
+        if let Some((gone, back)) = crate::fs::blockdev::refresh_usb() {
+            REFRESH_PENDING.store(false, Ordering::Relaxed);
             if gone > 0 || back > 0 {
                 crate::println!(
                     "[USB] hotplug: block devices refreshed (-{}, +{})",
@@ -123,8 +136,6 @@ pub struct UsbDevice {
     pub device_protocol: u8,
 }
 
-static USB_DEVICES: Mutex<Vec<UsbDevice>> = Mutex::new(Vec::new());
-
 /// Parse a device descriptor buffer (18 bytes) into `UsbDeviceDescriptor`.
 pub fn parse_device_descriptor(buf: &[u8]) -> Option<UsbDeviceDescriptor> {
     if buf.len() < 18 { return None; }
@@ -147,42 +158,16 @@ pub fn parse_device_descriptor(buf: &[u8]) -> Option<UsbDeviceDescriptor> {
     })
 }
 
-/// Register a USB device in kernel device registry based on descriptor.
-pub fn register_device_from_descriptor(desc: &UsbDeviceDescriptor) {
-    // Map USB class to kernel DeviceType
-    use crate::kernel::device::{register as register_dev, DeviceType};
-
-    let dev = UsbDevice {
-        vendor: desc.id_vendor,
-        product: desc.id_product,
-        device_class: desc.b_device_class,
-        device_subclass: desc.b_device_subclass,
-        device_protocol: desc.b_device_protocol,
-    };
-
-    // Decide device type
-    let dtype = match desc.b_device_class {
-        0x03 => { // HID
-            // protocol 1 = keyboard, 2 = mouse (when device-level class used)
-            match desc.b_device_protocol {
-                0x01 => DeviceType::Keyboard,
-                0x02 => DeviceType::Mouse,
-                _ => DeviceType::Unknown,
-            }
-        }
-        0x08 => DeviceType::Disk, // Mass Storage
-        _ => DeviceType::Unknown,
-    };
-
-    let name = alloc::format!("usb:{:04x}:{:04x}", desc.id_vendor, desc.id_product);
-    let id = register_dev(&name, dtype);
-    println!("[USB] registered device id={} name={} class={:#x}", id, name, desc.b_device_class);
-
-    USB_DEVICES.lock().push(dev);
-}
-
 pub fn get_devices() -> Vec<UsbDevice> {
-    USB_DEVICES.lock().clone()
+    // `lsusb` should reflect the live controller registries. A second, append-only
+    // list retained unplugged devices and accumulated duplicates after retry.
+    xhci::devices().into_iter().chain(ehci::devices()).map(|device| UsbDevice {
+        vendor: device.vendor,
+        product: device.product,
+        device_class: device.class,
+        device_subclass: device.subclass,
+        device_protocol: device.protocol,
+    }).collect()
 }
 
 /// Инициализация подсистемы USB — поиск контроллеров через PCI.
@@ -226,8 +211,10 @@ pub fn init() {
             }
         };
 
-        unsafe {
-            super::pci::enable_bus_master(pci_dev.bus, pci_dev.dev, pci_dev.func);
+        // EHCI must not enable bus mastering while firmware ownership is
+        // still unconfirmed; its init requests it after PCI handoff.
+        if pci_dev.prog_if != 0x20 {
+            unsafe { super::pci::enable_bus_master(pci_dev.bus, pci_dev.dev, pci_dev.func); }
         }
 
         match pci_dev.prog_if {
@@ -321,7 +308,7 @@ pub fn init() {
                     pci_dev.bus, pci_dev.dev, pci_dev.func,
                     pci_dev.vendor_id, pci_dev.device_id, bar0_phys
                 );
-                if crate::drivers::usb::ehci::init_controller(bar0_phys, mmio_virt) {
+                if crate::drivers::usb::ehci::init_controller(bar0_phys, mmio_virt, (pci_dev.bus, pci_dev.dev, pci_dev.func)) {
                     ehci_count += 1;
                 }
             }

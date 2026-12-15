@@ -58,7 +58,7 @@ def prepare(directory, case, labels):
     return disks
 
 
-def boot_guest(disks, serial, debug, stderr):
+def boot_guest(disks, serial, debug, stderr, ambiguous):
     args = [QEMU, '-M', 'q35', '-m', '256M', '-nodefaults', '-device', 'VGA',
             '-display', 'none', '-no-reboot',
             '-monitor', 'stdio', '-serial', f'file:{serial}', '-debugcon', f'file:{debug}',
@@ -104,7 +104,9 @@ def boot_guest(disks, serial, debug, stderr):
             # 3 × 5 с гостевого времени: пройти старый порог повторного attach (10 с).
             wait_for('idle', lambda _: debug.read_bytes().count(b'[HEARTBEAT]') >= 3)
             listing = command('disks', b'I/O: read ')
-            command('sync', b'sync: done')
+            command('sync', b'sync: completed with errors' if ambiguous else b'sync: done')
+            if ambiguous:
+                command('quit', b'Shutdown cancelled.')
             proc.stdin.write(b'quit\n')
             if proc.wait(timeout=10) != 0:
                 raise RuntimeError(f'QEMU exit status {proc.returncode}')
@@ -118,7 +120,7 @@ def run_case(case, labels, logs):
     serial, debug, stderr = logs
     with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
         disks = prepare(Path(tmp), case, labels)
-        listing = boot_guest(disks, serial, debug, stderr)
+        listing = boot_guest(disks, serial, debug, stderr, case == 'ambiguous')
         changed = [d.name for d in disks
                    if not filecmp.cmp(d, d.with_suffix('.before'), shallow=False)]
         if changed:

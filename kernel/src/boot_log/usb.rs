@@ -9,14 +9,14 @@
 // Для hybrid-образов (`iso-debug`) дополнительно смотрятся MBR-записи, даже
 // если GPT о них ничего не знает.
 //
-// Файлы создаются заранее скриптом сборки либо на месте. Порядок записи:
-// сначала данные, затем размер в записи каталога — при обрыве питания файл
-// остаётся с валидным префиксом лога, а не с «дырой».
+// Файлы создаются заранее скриптом сборки либо на месте. Приёмник дописывает
+// после опубликованного EOF. Барьеры отделяют данные от публикации размера.
 
 use super::policy::{FatId, Policy, Volume, VOLUME_LABEL};
-use super::{first_cursor, read_chunk, session_first_cursor, session_read_chunk};
+use super::append::Progress;
+use super::{first_cursor, read_chunk, session_first_cursor, session_read_chunk, session_total, total_len};
 use crate::fs::disk::{DiskIo, SharedDisk};
-use crate::fs::fat32::{DirSlot, Fat32Fs};
+use crate::fs::fat32::Fat32Fs;
 use crate::fs::partition::{read_partitions, PartitionDisk};
 use crate::fs::vfs::{FileSystem, FsError};
 use crate::println;
@@ -24,7 +24,7 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use limine::request::ExecutableCmdlineRequest;
 use spin::{Lazy, Mutex};
 
@@ -49,19 +49,14 @@ pub const SHELL_FILE: &str = "SHELL.LOG";
 const MAX_BOOT_BYTES: u64 = 4 * 1024 * 1024;
 /// Предел журнала shell на носителе.
 const MAX_SHELL_BYTES: u64 = 2 * 1024 * 1024;
-/// Порция записи: фиксированный буфер, без аллокаций (путь паники).
+/// Размер порции записи.
 const CHUNK: usize = 4096;
 
 struct Sink {
     fs: Fat32Fs,
-    slot: DirSlot,
-    start_cluster: u32,
-    /// Сколько байт можно записать в файл (размер предвыделенной цепочки).
+    progress: Progress,
+    /// Максимальный размер файла.
     capacity: u64,
-    /// Сколько байт уже записано.
-    written: u64,
-    /// Позиция в кольцевом буфере, до которой лог записан на диск.
-    cursor: usize,
     /// true — журнал shell, false — boot-лог.
     shell: bool,
     /// Сколько раз подряд запись не удалась.
@@ -79,14 +74,44 @@ const MAX_WRITE_FAILURES: u32 = 3;
 /// Оба журнала всегда относятся к одному и тому же выбранному окну.
 struct Attached {
     id: FatId,
+    window: SharedDisk,
+    offset: u64,
     boot: Sink,
     shell: Option<Sink>,
     usb_disks: Vec<SharedDisk>,
+    usb_connections: Vec<u64>,
     buffer: Box<[u8; CHUNK]>,
 }
 
 static ATTACHED: Mutex<Option<Attached>> = Mutex::new(None);
+// Keep acknowledged and in-flight positions until the same registration
+// passes policy selection and restores both logs. A new registration may
+// be the very same flash drive or a clone, with some of this boot's bytes.
+#[derive(Clone)]
+struct DetachedProgress {
+    disk: SharedDisk,
+    offset: u64,
+    id: FatId,
+    boot: (Progress, u32),
+    shell: Option<(Progress, u32)>,
+}
+
+static DETACHED: Mutex<Option<DetachedProgress>> = Mutex::new(None);
 static LAST_ERROR: Mutex<Option<&'static str>> = Mutex::new(None);
+
+// Nonblocking single writer, including the interval when flush takes the
+// sink out of ATTACHED. No spin guard is held across disk I/O.
+static SINK_BUSY: AtomicBool = AtomicBool::new(false);
+struct SinkPermit;
+impl SinkPermit {
+    fn take() -> Option<Self> {
+        SINK_BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok().map(|_| Self)
+    }
+}
+impl Drop for SinkPermit {
+    fn drop(&mut self) { SINK_BUSY.store(false, Ordering::Release); }
+}
 
 /// Время последней попытки (мс с загрузки) — троттлинг после boot.
 static LAST_ATTACH_MS: AtomicUsize = AtomicUsize::new(0);
@@ -132,7 +157,7 @@ impl Window {
     }
 
     fn open_selected(&self, id: FatId) -> Result<Fat32Fs, &'static str> {
-        let fs = Fat32Fs::new_rw(self.open()).map_err(|_| "cannot open VIBRALOG read-write")?;
+        let fs = Fat32Fs::new_log_writer(self.open()).map_err(|_| "cannot open VIBRALOG read-write")?;
         // Перепроверяем метку, идентификатор и доступ перед созданием файлов.
         let expected = Volume {
             label: VOLUME_LABEL,
@@ -187,10 +212,10 @@ fn overlaps(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
 }
 
 /// Окна-кандидаты на одном диске: разделы GPT/MBR + hybrid-MBR либо весь диск.
-fn windows_of(mut disk: Box<dyn DiskIo>, sectors: u64) -> Result<Vec<Window>, &'static str> {
-    let parts = read_partitions(disk.as_mut());
-    let mbr = mbr_entries(disk.as_mut()).map_err(|_| "cannot read partition table")?;
-    let shared = SharedDisk::new(disk);
+fn windows_of(shared: SharedDisk, sectors: u64) -> Result<Vec<Window>, &'static str> {
+    let mut view = PartitionDisk::new(shared.clone(), 0, sectors);
+    let parts = read_partitions(&mut view, sectors).map_err(|_| "invalid or unreadable partition table")?;
+    let mbr = mbr_entries(&mut view).map_err(|_| "cannot read partition table")?;
 
     let mut windows: Vec<Window> = Vec::new();
     for part in &parts {
@@ -241,42 +266,24 @@ fn windows_of(mut disk: Box<dyn DiskIo>, sectors: u64) -> Result<Vec<Window>, &'
     Ok(windows)
 }
 
-/// До init_filesystem реестра DiskManager ещё нет. Получаем размеры из
-/// драйверов и переводим логические блоки в 512-байтные единицы ровно раз.
+/// Clone disk registrations under the registry lock; probe them only after
+/// releasing it. Keep the hybrid-MBR checks in addition to the VFS partitions.
 fn candidate_windows(scan: bool, cancel: bool) -> Result<Vec<Window>, &'static str> {
-    use crate::drivers::{ahci, ide, nvme, usb::storage};
-
-    let mut disks: Vec<(Box<dyn DiskIo>, u64)> = Vec::new();
-    for (index, info) in storage::disks().iter().enumerate() {
-        let disk = storage::open(index).ok_or("USB disk disappeared")?;
-        disks.push((disk, info.sectors));
-    }
-    if let Some((blocks, size)) = nvme::disk_info() {
-        let disk = nvme::create_disk().ok_or("NVMe disk disappeared")?;
-        disks.push((disk, blocks.saturating_mul(size as u64 / 512)));
-    }
-    for port in ahci::active_ports() {
-        let info = ahci::cached_disk_info(port).ok_or("unknown SATA disk geometry")?;
-        let disk = ahci::AhciDisk::with_sector_size(port, info.sector_size);
-        let sectors = info
-            .total_sectors
-            .saturating_mul(info.sector_size as u64 / 512);
-        disks.push((Box::new(disk), sectors));
-    }
-    // Обе реализации всегда только для чтения, нужны лишь для `log scan`.
-    if scan {
-        for port in ahci::atapi_ports() {
-            if let Some(disk) = ahci::AtapiDisk::new(port) {
-                let sectors = disk.sectors_512();
-                disks.push((Box::new(disk), sectors));
-            }
+    use crate::drivers::{ahci, nvme, usb::storage};
+    let expected = (!scan).then(|| [storage::disks().len(), ahci::active_ports().len(),
+        usize::from(nvme::disk_info().is_some())]);
+    let disks = {
+        let manager = crate::fs::get_disk_manager().lock();
+        let entries = manager.entries();
+        let count = |driver| entries.iter().filter(|e| e.kind == "disk" && e.driver == driver).count();
+        // A failed registration (e.g. unreadable partition table) is not
+        // evidence that the writable disk contains no competing VIBRALOG.
+        if expected.is_some_and(|counts| counts != [count("usb"), count("ahci"), count("nvme")]) {
+            return Err("cannot check all log volumes (unregistered disk)");
         }
-        for (index, info) in ide::disks().iter().enumerate() {
-            if let Some(disk) = ide::open(index) {
-                disks.push((disk, info.sectors));
-            }
-        }
-    }
+        entries.iter().filter(|e| e.kind == "disk")
+            .map(|e| (e.disk.clone(), e.sectors)).collect::<Vec<_>>()
+    };
 
     let mut windows = Vec::new();
     for (disk, sectors) in disks {
@@ -295,7 +302,14 @@ fn candidate_windows(scan: bool, cancel: bool) -> Result<Vec<Window>, &'static s
 }
 
 /// Готовит приёмник: находит/создаёт файл и читает его цепочку.
-fn prepare(mut fs: Fat32Fs, file: &str, shell: bool) -> Option<Sink> {
+fn prepare(mut fs: Fat32Fs, file: &str, shell: bool, saved: Option<(Progress, u32)>) -> Option<Sink> {
+    let capacity = if shell { MAX_SHELL_BYTES } else { MAX_BOOT_BYTES };
+    if let Some((mut progress, write_failures)) = saved {
+        // Never recreate a previously attached file whose entry went missing.
+        let recovering = progress.needs_reconcile();
+        progress.reconcile(&mut fs, file).ok()?;
+        return Some(Sink { fs, progress, capacity, shell, write_failures: if recovering { 0 } else { write_failures } });
+    }
     let mut entry = match fs.lookup(file) {
         Ok(value) => value,
         Err(_) => return None,
@@ -305,39 +319,26 @@ fn prepare(mut fs: Fat32Fs, file: &str, shell: bool) -> Option<Sink> {
         FileSystem::create(&mut fs, file).ok()?;
         entry = fs.lookup(file).ok().flatten();
     }
-    let (start, _size, slot) = entry?;
+    let (_, size, slot) = entry?;
+    fs.check_log_name(&slot, file).ok()?;
 
-    let limit = if shell {
-        MAX_SHELL_BYTES
-    } else {
-        MAX_BOOT_BYTES
-    };
-    let clusters = fs.clusters(start).ok()?;
-    let capacity = if clusters.is_empty() {
-        // Цепочка пустая — кластеры будут выделяться по мере записи.
-        limit
-    } else {
-        (clusters.len() as u64 * fs.cluster_size() as u64).min(limit)
-    };
+    fs.validate_log_chain(&slot).ok()?;
 
     Some(Sink {
         fs,
-        slot,
-        start_cluster: start,
         capacity,
-        written: 0,
-        cursor: if shell {
+        progress: Progress::new(slot, size, if shell {
             session_first_cursor()
         } else {
             first_cursor()
-        },
+        }),
         shell,
         write_failures: 0,
     })
 }
 
-/// При hotplug реестр заменяет Arc всех USB-дисков. Снимок позволяет
-/// обнаружить и замену диска с тем же номером, без I/O под локом реестра.
+/// Compare registrations, not drive letters. Also track live connections,
+/// including disks whose partition tables prevent them from registering.
 fn usb_snapshot() -> Vec<SharedDisk> {
     crate::fs::get_disk_manager()
         .lock()
@@ -348,16 +349,12 @@ fn usb_snapshot() -> Vec<SharedDisk> {
         .collect()
 }
 
-pub(super) fn block_devices_registered() {
-    if is_attached() {
-        let disks = usb_snapshot();
-        if let Some(active) = ATTACHED.lock().as_mut() {
-            active.usb_disks = disks;
-        }
-    }
+fn usb_connections() -> Vec<u64> {
+    crate::drivers::usb::storage::disks().into_iter().map(|info| info.connection).collect()
 }
 
 fn topology_changed(active: &Attached) -> bool {
+    if active.usb_connections != usb_connections() { return true; }
     let Some(manager) = crate::fs::get_disk_manager().try_lock() else {
         return true;
     };
@@ -370,6 +367,14 @@ fn topology_changed(active: &Attached) -> bool {
         .iter()
         .any(|old| !disks.next().is_some_and(|e| old.same_device(&e.disk)))
         || disks.next().is_some()
+}
+
+fn detach(active: &Attached) {
+    *DETACHED.lock() = Some(DetachedProgress {
+        disk: active.window.clone(), offset: active.offset, id: active.id,
+        boot: (active.boot.progress, active.boot.write_failures),
+        shell: active.shell.as_ref().map(|s| (s.progress, s.write_failures)),
+    });
 }
 
 /// Первый вызов — шаг 8.5, после перечисления USB, до инициализации VFS.
@@ -387,9 +392,11 @@ fn try_attach(cancel: bool) -> bool {
         return false;
     }
     if is_attached() {
-        flush(false);
+        flush();
         return is_attached();
     }
+    let Some(permit) = SinkPermit::take() else { return false };
+    if is_attached() { return true; }
     LAST_ATTACH_MS.store(crate::timer::uptime_ms() as usize, Ordering::Relaxed);
     match select_volume(cancel) {
         Ok(active) => {
@@ -407,7 +414,8 @@ fn try_attach(cancel: bool) -> bool {
             );
             *LAST_ERROR.lock() = None;
             *ATTACHED.lock() = Some(active);
-            flush(false);
+            drop(permit);
+            flush();
             is_attached()
         }
         Err(error) => {
@@ -426,15 +434,29 @@ fn select_volume(cancel: bool) -> Result<Attached, &'static str> {
         window.probe()
     }))?;
     let window = &windows[index];
+    let saved = DETACHED.lock().clone();
+    if let Some(saved) = &saved {
+        if !saved.disk.same_device(&window.shared) || saved.offset != window.offset || saved.id != id {
+            return Err("cannot restore log position on a new VIBRALOG registration");
+        }
+    }
     let boot_fs = window.open_selected(id)?;
-    let shell_fs = window.open_selected(id)?;
-    let boot = prepare(boot_fs, LOG_FILE, false).ok_or("cannot prepare /VIBRA.LOG")?;
-    let shell = prepare(shell_fs, SHELL_FILE, true);
+    boot_fs.validate_log_volume().map_err(|_| "cannot validate VIBRALOG cluster ownership")?;
+    let shell_fs = boot_fs.clone();
+    let boot = prepare(boot_fs, LOG_FILE, false, saved.as_ref().map(|s| s.boot))
+        .ok_or(if saved.is_some() { "cannot restore /VIBRA.LOG position" } else { "cannot prepare /VIBRA.LOG" })?;
+    let saved_shell = saved.as_ref().and_then(|s| s.shell);
+    let shell = prepare(shell_fs, SHELL_FILE, true, saved_shell);
+    if saved_shell.is_some() && shell.is_none() { return Err("cannot restore /SHELL.LOG position"); }
+    *DETACHED.lock() = None;
     Ok(Attached {
         id,
+        window: window.shared.clone(),
+        offset: window.offset,
         boot,
         shell,
         usb_disks: usb_snapshot(),
+        usb_connections: usb_connections(),
         buffer: Box::new([0; CHUNK]),
     })
 }
@@ -508,13 +530,13 @@ pub fn describe() -> Vec<String> {
         lines.push(format!("volume: VIBRALOG (FAT ID {})", active.id));
         lines.push(format!(
             "boot log: {} written, {} KiB capacity",
-            active.boot.written,
+            active.boot.progress.written(),
             active.boot.capacity / 1024
         ));
         if let Some(shell) = &active.shell {
             lines.push(format!(
                 "shell log: {} written, {} KiB capacity",
-                shell.written,
+                shell.progress.written(),
                 shell.capacity / 1024
             ));
         } else {
@@ -526,137 +548,113 @@ pub fn describe() -> Vec<String> {
     lines
 }
 
-/// Одна порция на журнал. Пока выполняется I/O, приёмник принадлежит
-/// вызывающему, а не спинлоку. При панике не ищем новый том.
-pub fn flush(panic: bool) {
+/// Одна порция на журнал. Во время I/O приёмником владеет вызывающий.
+pub fn flush() {
+    let _ = flush_mode(FlushMode::OneChunk);
+}
+
+pub(super) fn flush_all() -> Result<(), &'static str> {
+    if !policy().enabled() { return Ok(()); }
+    if !is_attached() && !try_attach(false) { return Err(reason()); }
+    flush_mode(FlushMode::Drain)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlushMode { OneChunk, Drain }
+
+fn flush_mode(mode: FlushMode) -> Result<(), &'static str> {
+    let Some(permit) = SinkPermit::take() else { return Err("log sink busy"); };
     let Some(mut guard) = ATTACHED.try_lock() else {
-        return;
+        return Err("log sink busy");
     };
     let active = guard.take();
     drop(guard);
     let Some(mut active) = active else {
-        if !panic && super::boot_finished() && policy().enabled() {
+        drop(permit);
+        if mode == FlushMode::OneChunk && super::boot_finished() && policy().enabled() {
             let now = crate::timer::uptime_ms() as usize;
             if now.saturating_sub(LAST_ATTACH_MS.load(Ordering::Relaxed)) >= IDLE_RETRY_MS {
                 try_attach(false);
             }
         }
-        return;
+        return Err("log sink not attached");
     };
     // Во время boot реестр только заполняется, hotplug запускается в shell.
     if super::boot_finished() && topology_changed(&active) {
-        if !panic {
-            report_missing("USB disks changed; rechecking VIBRALOG");
-        }
-        return;
+        detach(&active);
+        report_missing("USB disks changed; rechecking VIBRALOG");
+        return Err("USB disks changed");
     }
-    if !flush_sink(&mut active.boot, &mut active.buffer[..], panic) {
-        if !panic {
-            report_missing("VIBRA.LOG: disk writes keep failing, log sink disabled");
-        }
-        return;
-    }
-    if let Some(shell) = active.shell.as_mut() {
-        if !flush_sink(shell, &mut active.buffer[..], panic) {
-            active.shell = None;
-            if !panic {
-                println!("[LOG] SHELL.LOG: disk writes keep failing, log sink disabled");
-            }
-        }
+    let (boot_end, shell_end) = (total_len(), session_total());
+    let boot = flush_sink(&mut active.boot, &mut active.buffer[..], boot_end, mode);
+    let shell = match active.shell.as_mut() {
+        Some(sink) => flush_sink(sink, &mut active.buffer[..], shell_end, mode),
+        None if shell_end != 0 => Err("SHELL.LOG unavailable"),
+        None => Ok(()),
+    };
+    let unrecoverable = |s: &Sink| s.progress.needs_reconcile() && s.write_failures >= MAX_WRITE_FAILURES;
+    if unrecoverable(&active.boot) || active.shell.as_ref().is_some_and(unrecoverable) {
+        // An unreadable or mismatched record must not be replaced by a new
+        // cursor, even after a manual attach. Preserve both positions.
+        detach(&active);
+        let error = "cannot reconcile log position after ambiguous write";
+        report_missing(error);
+        return Err(error);
     }
     *ATTACHED.lock() = Some(active);
+    boot.and(shell)
 }
 
-fn flush_sink(sink: &mut Sink, buffer: &mut [u8], panic: bool) -> bool {
-    if sink.fs.device_is_read_only() {
-        return false;
+fn flush_sink(sink: &mut Sink, buffer: &mut [u8], end: usize, mode: FlushMode) -> Result<(), &'static str> {
+    if sink.fs.device_is_read_only() || sink.write_failures >= MAX_WRITE_FAILURES {
+        return Err("log sink disabled after write failure");
     }
-    let (ok, _) = write_pending(sink, buffer, panic);
-    if ok {
+    if sink.progress.needs_reconcile() {
+        let file = if sink.shell { SHELL_FILE } else { LOG_FILE };
+        if sink.progress.reconcile(&mut sink.fs, file).is_err() {
+            sink.write_failures += 1;
+            return Err("cannot reconcile log position after ambiguous write");
+        }
         sink.write_failures = 0;
-    } else {
-        sink.write_failures += 1;
     }
-    sink.write_failures < MAX_WRITE_FAILURES
+    if sink.progress.cursor() >= end { return Ok(()); }
+    let result = write_pending(sink, buffer, end, mode);
+    match result {
+        Ok(()) => sink.write_failures = 0,
+        Err(FsError::DiskFull) => return Err("log file is full"),
+        Err(_) => sink.write_failures += 1,
+    }
+    result.map_err(|_| "cannot write log file")
 }
 
-/// Возвращает (успех, возможен остаток). Остаток заберёт следующий checkpoint.
-fn write_pending(sink: &mut Sink, buffer: &mut [u8], panic: bool) -> (bool, bool) {
-    let (first, read): (usize, fn(usize, &mut [u8]) -> (usize, usize)) = if sink.shell {
-        (session_first_cursor(), session_read_chunk)
+/// Записывает до снимка курсора или одну порцию для обычного checkpoint.
+fn write_pending(sink: &mut Sink, buffer: &mut [u8], end: usize, mode: FlushMode) -> Result<(), FsError> {
+    let (first, read): (fn() -> usize, fn(usize, &mut [u8]) -> (usize, usize)) = if sink.shell {
+        (session_first_cursor, session_read_chunk)
     } else {
-        (first_cursor(), read_chunk)
+        (first_cursor, read_chunk)
     };
 
-    // Кольцо успело перезаписать непрочитанное — фиксируем пропуск.
-    if sink.cursor < first {
-        let marker = format!(
-            "\n[LOG] {} byte(s) dropped: ring buffer overflowed\n",
-            first - sink.cursor
-        );
-        let _ = write_bytes(sink, marker.as_bytes());
-        sink.cursor = first;
-    }
-
-    loop {
-        let (count, next) = read(sink.cursor, buffer);
-        if count == 0 {
-            // Кольцо пусто — работы больше нет.
-            return (true, false);
+    while sink.progress.cursor() < end {
+        let cursor = sink.progress.cursor();
+        let first = first().min(end);
+        if cursor < first {
+            sink.progress.append(&mut sink.fs, b"\n[LOG] bytes dropped: ring buffer overflowed\n", first, sink.capacity)?;
+        } else {
+            let take = buffer.len().min(end - cursor);
+            let (count, next) = read(cursor, &mut buffer[..take]);
+            if count == 0 { return Err(FsError::IoError); }
+            if next != cursor + count { continue; }
+            sink.progress.append(&mut sink.fs, &buffer[..count], next, sink.capacity)?;
         }
-        if !write_bytes(sink, &buffer[..count]) {
-            return (false, true);
-        }
-        sink.cursor = next;
-        // При панике пишем максимум одну порцию: время ограничено.
-        // В обычном режиме — тоже одну, остальное заберёт следующий вызов.
-        if panic || count > 0 {
-            return (true, true);
-        }
+        if mode != FlushMode::Drain { break; }
     }
-}
-
-/// Записывает порцию лога; `false` — запись прекращена (переполнение/ошибка).
-fn write_bytes(sink: &mut Sink, data: &[u8]) -> bool {
-    if data.is_empty() {
-        return true;
-    }
-
-    if sink.written + data.len() as u64 > sink.capacity {
-        let marker = b"\n[LOG] log file is full; output truncated\n";
-        if sink.written + marker.len() as u64 <= sink.capacity
-            && sink
-                .fs
-                .write_at(&mut sink.start_cluster, sink.written, marker)
-                .is_ok()
-        {
-            sink.written += marker.len() as u64;
-            let _ = sink
-                .fs
-                .publish_size(&sink.slot, sink.start_cluster, sink.written as u32);
-        }
-        return false;
-    }
-
-    match sink
-        .fs
-        .write_at(&mut sink.start_cluster, sink.written, data)
-    {
-        Ok(_) => {
-            sink.written += data.len() as u64;
-            // Размер публикуем ПОСЛЕ данных (см. комментарий в шапке).
-            let _ = sink
-                .fs
-                .publish_size(&sink.slot, sink.start_cluster, sink.written as u32);
-            true
-        }
-        Err(_) => false,
-    }
+    Ok(())
 }
 
 /// Сколько байт boot-лога записано в файл.
 pub fn written() -> u64 {
-    ATTACHED.lock().as_ref().map_or(0, |a| a.boot.written)
+    ATTACHED.lock().as_ref().map_or(0, |a| a.boot.progress.written())
 }
 
 /// Сколько байт журнала shell записано в файл.
@@ -665,7 +663,7 @@ pub fn shell_written() -> u64 {
         .lock()
         .as_ref()
         .and_then(|a| a.shell.as_ref())
-        .map_or(0, |s| s.written)
+        .map_or(0, |s| s.progress.written())
 }
 
 /// Подключён ли приёмник.
