@@ -5,15 +5,14 @@
 // backspace-последовательностями. Ни курсора, ни прокрутки, ни сохранения
 // по требованию не было.
 //
-// Здесь: буфер — обычный `Vec<u8>` с разделителями '\n', курсор — байтовое
-// смещение. Строки не хранятся отдельно, поэтому вставка '\n' и склейка
-// строк (Backspace на начале строки) получаются сами собой.
+// В буфере хранится исходный UTF-8, включая BOM и переводы строк. Курсор —
+// байтовое смещение на границе символов. CRLF считается одним переводом строки.
 //
 // Управление (как в nano):
 //   стрелки, Home/End      — движение (Home/End = Ctrl+A / Ctrl+E)
 //   Ctrl+Y / Ctrl+V        — страница вверх / вниз
 //   Ctrl+O                 — сохранить
-//   Ctrl+X                 — выход (если есть изменения — предупреждает)
+//   Ctrl+X                 — выход (повторно — отбросить изменения)
 //   Ctrl+K                 — удалить строку
 //   Ctrl+D                 — удалить символ под курсором
 //   Tab                    — отступ (4 пробела)
@@ -24,7 +23,7 @@
 
 use super::CmdResult;
 use crate::framebuffer::{Console, COLOR_CYAN, COLOR_DARK_GRAY, COLOR_RED, COLOR_YELLOW};
-use crate::fs;
+use crate::fs::{self, FileType, FsError};
 use crate::keyboard::{self, Key};
 use alloc::format;
 use alloc::string::String;
@@ -34,7 +33,7 @@ use alloc::vec::Vec;
 const MAX_FILE: usize = 256 * 1024;
 
 pub fn run(args: &[&str], console: &mut Console) -> CmdResult {
-    let Some(name) = args.first() else {
+    let [name] = args else {
         console.print_colored("Usage: edit <filename>\n", COLOR_RED);
         console.print_colored(
             "  full-screen editor: arrows, Ctrl+O save, Ctrl+X exit\n",
@@ -43,55 +42,14 @@ pub fn run(args: &[&str], console: &mut Console) -> CmdResult {
         return CmdResult::Ok;
     };
 
-    let exists = fs::read_file(name).is_ok();
-    if !exists {
-        if let Err(e) = fs::create_file(name) {
-            console.print_colored("Error creating file: ", COLOR_RED);
-            console.print(&format!("{}", e));
-            console.put_char('\n');
+    let path = fs::resolve_path(&fs::get_current_dir(), name);
+    let mut editor = match Editor::open(path) {
+        Ok(editor) => editor,
+        Err(error) => {
+            console.print_colored(&format!("edit: {}: {}\n", name, error), COLOR_RED);
             return CmdResult::Ok;
         }
-    }
-
-    let mut text = if exists { fs::read_file(name).unwrap_or_default() } else { Vec::new() };
-    // Файлы в этой системе пишутся с CRLF (boot.log, shell.log). В редакторе
-    // '\r' — управляющий символ, он не даёт перевода строки и рисуется как
-    // '·', из-за чего весь лог выглядел одной строкой. Приводим к '\n'.
-    if text.contains(&b'\r') {
-        let mut normalized = Vec::with_capacity(text.len());
-        let mut index = 0;
-        while index < text.len() {
-            if text[index] == b'\r' {
-                if index + 1 < text.len() && text[index + 1] == b'\n' {
-                    index += 1;
-                    continue;
-                }
-                normalized.push(b'\n');
-            } else {
-                normalized.push(text[index]);
-            }
-            index += 1;
-        }
-        text = normalized;
-    }
-    if text.len() > MAX_FILE {
-        console.print_colored(
-            &format!("File is larger than {} KiB, opening the first part\n", MAX_FILE / 1024),
-            COLOR_YELLOW,
-        );
-        text.truncate(MAX_FILE);
-    }
-
-    let mut editor = Editor {
-        path: String::from(*name),
-        text: Vec::new(),
-        cursor: 0,
-        top: 0,
-        left: 0,
-        modified: false,
-        status: String::from("Ctrl+O save  Ctrl+X exit  Ctrl+K delete line"),
     };
-    editor.set_text(text);
     editor.run_loop(console);
 
     // Полноэкранная программа обязана вернуть экран в нормальное состояние:
@@ -102,10 +60,75 @@ pub fn run(args: &[&str], console: &mut Console) -> CmdResult {
     CmdResult::Ok
 }
 
+/// `open_file` у некоторых драйверов сам читает данные. Лимит проверяем до
+/// открытия, затем сверяем размер с дескриптором и фактическим концом файла.
+fn read_text(path: &str, size: usize) -> Result<String, String> {
+    if size > MAX_FILE {
+        return Err(format!("file too large (limit {} KiB)", MAX_FILE / 1024));
+    }
+    let mut file = fs::open_file(path).map_err(|e| format!("open failed: {}", e))?;
+    if file.size() != size {
+        return Err(String::from("read failed: file size mismatch"));
+    }
+
+    const CHUNK: usize = 16 * 1024;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(size)
+        .map_err(|_| String::from("out of memory"))?;
+    bytes.resize(size, 0);
+    let read_error = |e| format!("read failed: {}", e);
+    // poll_cancel возвращает обычную клавишу в очередь keyboard. Следующий
+    // опрос мог бы переставить её в конец. Откладываем максимум одну клавишу
+    // на порцию (всего до 16), а затем возвращаем их по порядку даже при ошибке.
+    let mut pending = Vec::new();
+    let result = bytes.chunks_mut(CHUNK).try_for_each(|chunk| {
+        if crate::poll_cancel() {
+            return Err(String::from("cancelled"));
+        }
+        match keyboard::poll_key() {
+            Some(Key::Char('\x03' | '\x1A')) => return Err(String::from("cancelled")),
+            Some(key) => pending.push(key),
+            None => {}
+        }
+        let mut pos = 0;
+        while pos < chunk.len() {
+            let n = file.read(&mut chunk[pos..]).map_err(read_error)?;
+            if n == 0 || n > chunk.len() - pos {
+                return Err(String::from("read failed: incomplete file"));
+            }
+            pos += n;
+        }
+        Ok(())
+    });
+    for key in pending {
+        keyboard::push_back(key);
+    }
+    result?;
+    if file.read(&mut [0]).map_err(read_error)? != 0 {
+        return Err(String::from("read failed: file size mismatch"));
+    }
+    file.close().map_err(read_error)?;
+
+    let unsupported = || String::from("binary or unsupported text (expected UTF-8)");
+    let text = String::from_utf8(bytes).map_err(|_| unsupported())?;
+    if text
+        .chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\n' | '\r'))
+    {
+        return Err(unsupported());
+    }
+    Ok(text)
+}
+
 struct Editor {
     path: String,
-    /// Содержимое файла; '\n' разделяет строки.
-    text: Vec<u8>,
+    /// До первого успешного сохранения допустимо только создание без замены.
+    new_file: bool,
+    text: String,
+    /// Начало текста после необязательного UTF-8 BOM.
+    start: usize,
+    newline: &'static str,
     /// Байтовое смещение курсора.
     cursor: usize,
     /// Первая видимая строка (вертикальная прокрутка).
@@ -117,215 +140,241 @@ struct Editor {
 }
 
 impl Editor {
-    fn set_text(&mut self, text: Vec<u8>) {
-        self.text = text;
-        self.cursor = 0;
+    fn open(path: String) -> Result<Self, String> {
+        let (text, new_file) = match fs::vfs_stat(&path) {
+            Ok(meta) if meta.file_type == FileType::File => (read_text(&path, meta.size)?, false),
+            Ok(_) => return Err(String::from("not a regular file")),
+            Err(FsError::NotFound) => {
+                // NotFound бывает и у промежуточного каталога. Открываем пустой
+                // буфер только после проверки родителя, без записи на диск.
+                let parent = match path.rsplit_once('/') {
+                    Some(("", _)) | None => "/",
+                    Some((parent, _)) => parent,
+                };
+                let meta = fs::vfs_stat(parent).map_err(|e| format!("{}: {}", parent, e))?;
+                if meta.file_type != FileType::Directory {
+                    return Err(format!("{}: not a directory", parent));
+                }
+                (String::new(), true)
+            }
+            Err(e) => return Err(format!("stat failed: {}", e)),
+        };
+
+        // В файлах с LF и CRLF сохраняем каждый исходный разделитель. Enter
+        // повторяет первый из них. Поддерживаем также файлы только с CR.
+        let newline = if let Some(first) = text.find('\n') {
+            if text
+                .match_indices('\r')
+                .any(|(i, _)| text.as_bytes().get(i + 1) != Some(&b'\n'))
+            {
+                return Err(String::from("unsupported mix of CR and LF line endings"));
+            }
+            if text[..first].ends_with('\r') {
+                "\r\n"
+            } else {
+                "\n"
+            }
+        } else if text.contains('\r') {
+            "\r"
+        } else {
+            "\n"
+        };
+        let start = if text.starts_with('\u{feff}') {
+            '\u{feff}'.len_utf8()
+        } else {
+            0
+        };
+        Ok(Self {
+            path,
+            new_file,
+            text,
+            start,
+            newline,
+            cursor: start,
+            top: 0,
+            left: 0,
+            modified: false,
+            status: String::from(if new_file {
+                "New file  Ctrl+O save  Ctrl+X exit"
+            } else {
+                "Ctrl+O save  Ctrl+X exit  Ctrl+K delete line"
+            }),
+        })
     }
 
     // ----- работа со строками -----
 
-    /// Смещения начал строк.
-    fn line_starts(&self) -> Vec<usize> {
-        let mut starts = Vec::with_capacity(32);
-        starts.push(0);
-        for (index, byte) in self.text.iter().enumerate() {
-            if *byte == b'\n' && index + 1 <= self.text.len() {
-                starts.push(index + 1);
-            }
-        }
-        starts
-    }
-
-    /// Номер строки, в которой стоит курсор.
-    fn cursor_line(&self, starts: &[usize]) -> usize {
-        match starts.binary_search(&self.cursor) {
-            Ok(index) => index,
-            Err(index) => index.saturating_sub(1),
+    fn separator(&self) -> char {
+        if self.newline == "\r" {
+            '\r'
+        } else {
+            '\n'
         }
     }
 
-    /// Длина строки без завершающего '\n'.
-    fn line_len(&self, starts: &[usize], line: usize) -> usize {
-        let start = starts[line];
-        let end = if line + 1 < starts.len() { starts[line + 1] - 1 } else { self.text.len() };
-        end.saturating_sub(start)
+    fn previous(&self, pos: usize) -> usize {
+        if self.text[..pos].ends_with("\r\n") {
+            return pos - 2;
+        }
+        pos - self.text[self.start..pos]
+            .chars()
+            .next_back()
+            .map_or(0, char::len_utf8)
     }
 
-    /// Колонка курсора в байтах от начала строки.
-    fn cursor_col(&self, starts: &[usize], line: usize) -> usize {
-        self.cursor.saturating_sub(starts[line])
+    fn next(&self, pos: usize) -> usize {
+        if self.text[pos..].starts_with("\r\n") {
+            return pos + 2;
+        }
+        pos + self.text[pos..].chars().next().map_or(0, char::len_utf8)
     }
 
-    /// Поставить курсор в строку `line`, колонку `col` (с ограничением).
-    fn place_cursor(&mut self, starts: &[usize], line: usize, col: usize) {
-        let line = line.min(starts.len().saturating_sub(1));
-        let start = starts[line];
-        let len = self.line_len(starts, line);
-        self.cursor = start + col.min(len);
+    fn line_start(&self, pos: usize) -> usize {
+        self.text[self.start..pos]
+            .rfind(self.separator())
+            .map_or(self.start, |i| self.start + i + 1)
+    }
+
+    fn line_end(&self, pos: usize) -> usize {
+        self.text[pos..]
+            .find(self.separator())
+            .map_or(self.text.len(), |i| self.previous(pos + i + 1))
     }
 
     // ----- редактирование -----
 
-    fn insert_byte(&mut self, byte: u8) {
-        if self.text.len() >= MAX_FILE {
+    /// Одна клавиша вставляет либо все байты (Tab, CRLF, UTF-8), либо ничего.
+    fn insert_str(&mut self, text: &str) {
+        if text.len() > MAX_FILE - self.text.len() {
             self.status = String::from("buffer is full");
             return;
         }
-        self.text.insert(self.cursor, byte);
-        self.cursor += 1;
-        self.modified = true;
-    }
-
-    fn insert_str(&mut self, text: &str) {
-        for byte in text.bytes() {
-            self.insert_byte(byte);
-        }
-    }
-
-    /// Удалить символ перед курсором (Backspace).
-    fn delete_before(&mut self) {
-        if self.cursor == 0 {
+        if self.text.try_reserve(text.len()).is_err() {
+            self.status = String::from("out of memory");
             return;
         }
-        self.cursor -= 1;
-        self.text.remove(self.cursor);
+        self.text.insert_str(self.cursor, text);
+        self.cursor += text.len();
         self.modified = true;
     }
 
-    /// Удалить символ под курсором (Ctrl+D).
-    fn delete_at(&mut self) {
-        if self.cursor < self.text.len() {
-            self.text.remove(self.cursor);
+    fn delete(&mut self, start: usize, end: usize) {
+        if start < end {
+            self.text.replace_range(start..end, "");
+            self.cursor = start;
             self.modified = true;
         }
     }
 
     /// Удалить текущую строку целиком (Ctrl+K).
     fn delete_line(&mut self) {
-        let starts = self.line_starts();
-        let line = self.cursor_line(&starts);
-        let start = starts[line];
-        let end = if line + 1 < starts.len() {
-            starts[line + 1]
-        } else if start > 0 {
+        let mut start = self.line_start(self.cursor);
+        let end = self.line_end(self.cursor);
+        if end == self.text.len() {
             // Последняя строка: убираем и разделитель перед ней.
-            start - 1
-        } else {
-            self.text.len()
-        };
-        if start < end {
-            self.text.drain(start..end.min(self.text.len()));
-            self.cursor = start.min(self.text.len());
-            self.modified = true;
+            start = self.previous(start);
         }
-    }
-
-    fn move_up(&mut self) {
-        let starts = self.line_starts();
-        let line = self.cursor_line(&starts);
-        if line > 0 {
-            let col = self.cursor_col(&starts, line);
-            self.place_cursor(&starts, line - 1, col);
-        }
-    }
-
-    fn move_down(&mut self) {
-        let starts = self.line_starts();
-        let line = self.cursor_line(&starts);
-        if line + 1 < starts.len() {
-            let col = self.cursor_col(&starts, line);
-            self.place_cursor(&starts, line + 1, col);
-        }
-    }
-
-    fn move_home(&mut self) {
-        let starts = self.line_starts();
-        let line = self.cursor_line(&starts);
-        self.place_cursor(&starts, line, 0);
-    }
-
-    fn move_end(&mut self) {
-        let starts = self.line_starts();
-        let line = self.cursor_line(&starts);
-        let len = self.line_len(&starts, line);
-        self.place_cursor(&starts, line, len);
+        self.delete(start, self.next(end));
     }
 
     /// Сместиться на `delta` строк, сохранив колонку.
     fn move_lines(&mut self, delta: isize) {
-        let starts = self.line_starts();
-        let line = self.cursor_line(&starts);
-        let col = self.cursor_col(&starts, line);
-        let target = (line as isize + delta).clamp(0, starts.len().saturating_sub(1) as isize);
-        self.place_cursor(&starts, target as usize, col);
+        let mut start = self.line_start(self.cursor);
+        let col = self.text[start..self.cursor].chars().count();
+        for _ in 0..delta.unsigned_abs() {
+            if delta < 0 {
+                start = self.line_start(self.previous(start));
+            } else {
+                let end = self.line_end(start);
+                if end == self.text.len() {
+                    break;
+                }
+                start = self.next(end);
+            }
+        }
+        let end = self.line_end(start);
+        self.cursor = self.text[start..end]
+            .char_indices()
+            .nth(col)
+            .map_or(end, |(offset, _)| start + offset);
     }
 
     /// Ближайшая граница слова слева от курсора в текущей строке.
     fn word_left(&mut self) {
-        let starts = self.line_starts();
-        let line = self.cursor_line(&starts);
-        let start = starts[line];
-        let mut col = self.cursor_col(&starts, line);
-        let text = &self.text[start..start + self.line_len(&starts, line)];
-        while col > 0 && !text[col - 1].is_ascii_alphanumeric() && text[col - 1] != b'_' {
-            col -= 1;
+        let start = self.line_start(self.cursor);
+        let mut in_word = false;
+        for ch in self.text[start..self.cursor].chars().rev() {
+            if ch.is_alphanumeric() || ch == '_' {
+                in_word = true;
+            } else if in_word {
+                break;
+            }
+            self.cursor -= ch.len_utf8();
         }
-        while col > 0 && (text[col - 1].is_ascii_alphanumeric() || text[col - 1] == b'_') {
-            col -= 1;
-        }
-        self.place_cursor(&starts, line, col);
     }
 
     /// Ближайшая граница слова справа от курсора.
     fn word_right(&mut self) {
-        let starts = self.line_starts();
-        let line = self.cursor_line(&starts);
-        let start = starts[line];
-        let len = self.line_len(&starts, line);
-        let mut col = self.cursor_col(&starts, line);
-        let text = &self.text[start..start + len];
-        while col < len && (text[col].is_ascii_alphanumeric() || text[col] == b'_') {
-            col += 1;
+        let end = self.line_end(self.cursor);
+        let mut after_word = false;
+        for ch in self.text[self.cursor..end].chars() {
+            if ch.is_alphanumeric() || ch == '_' {
+                if after_word {
+                    break;
+                }
+            } else {
+                after_word = true;
+            }
+            self.cursor += ch.len_utf8();
         }
-        while col < len && !text[col].is_ascii_alphanumeric() && text[col] != b'_' {
-            col += 1;
-        }
-        self.place_cursor(&starts, line, col);
     }
 
     fn save(&mut self) {
-        match fs::write_file(&self.path, &self.text) {
-            Ok(()) => {
-                self.modified = false;
-                self.status = format!("saved {} bytes", self.text.len());
-            }
+        if !self.new_file && !self.modified {
+            self.status = String::from("unchanged");
+            return;
+        }
+        let result = if self.new_file {
+            fs::write_new_file(&self.path, self.text.as_bytes())
+        } else {
+            fs::write_file(&self.path, self.text.as_bytes())
+        };
+        self.status = match result {
+            Ok(()) => format!("saved {} bytes", self.text.len()),
+            // FAT уже опубликовала данные. Повторная запись не освободит
+            // старую цепочку, а скрывать ошибку обслуживания тома нельзя.
+            Err(FsError::CleanupFailed) => format!("warning: {}", FsError::CleanupFailed),
             Err(error) => {
                 self.status = format!("save failed: {}", error);
+                return;
             }
-        }
+        };
+        self.new_file = false;
+        self.modified = false;
     }
 
     // ----- отрисовка -----
 
     /// Высота области текста.
     ///
-    /// Резервируются две строки: последняя под статус и ещё одна, потому что
-    /// строка ровно во всю ширину экрана переносит курсор на следующую.
+    /// У сообщения своя строка: длинный путь не должен скрывать ошибку
+    /// сохранения или запрос подтверждения выхода.
     fn text_rows(console: &Console) -> usize {
         console.fb_rows().saturating_sub(2).max(1)
     }
 
-    /// Строка статуса — последняя на экране.
-    fn status_row(console: &Console) -> usize {
-        console.fb_rows().saturating_sub(1)
-    }
-
     fn draw(&mut self, console: &mut Console) {
-        let starts = self.line_starts();
-        let line = self.cursor_line(&starts);
-        let col = self.cursor_col(&starts, line);
+        // Консоль отводит одну ячейку на char, а не на байт UTF-8.
+        let separator = self.separator();
+        let text = &self.text[self.start..];
+        let line = self.text[self.start..self.cursor]
+            .matches(separator)
+            .count();
+        let col = self.text[self.line_start(self.cursor)..self.cursor]
+            .chars()
+            .count();
         let rows = Self::text_rows(console);
-        let cols = console.fb_cols();
+        let cols = console.fb_cols().saturating_sub(1).max(1);
 
         // Держим курсор в видимой области.
         if line < self.top {
@@ -335,57 +384,44 @@ impl Editor {
         }
         if col < self.left {
             self.left = col;
-        } else if col >= self.left + cols.saturating_sub(1) {
-            self.left = col + 1 - cols.saturating_sub(1);
+        } else if col >= self.left + cols {
+            self.left = col + 1 - cols;
         }
 
         console.clear();
 
-        let total = starts.len();
-        for offset in 0..rows {
-            let index = self.top + offset;
-            if index >= total {
-                break;
-            }
-            let start = starts[index];
-            let len = self.line_len(&starts, index);
-            let from = self.left.min(len);
-            let to = (self.left + cols).min(len);
-            // Каждая строка файла — отдельная строка экрана. Без явной
-            // установки курсора `print` продолжал печатать в той же строке,
-            // и весь файл слипался в одну простыню поверх самого себя.
+        let total = text.matches(separator).count() + 1;
+        for (offset, row) in text.split(separator).skip(self.top).take(rows).enumerate() {
             console.set_cursor_position(0, offset);
-            if let Ok(text) = core::str::from_utf8(&self.text[start + from..start + to]) {
-                // Заменяем управляющие символы: иначе они портят экран.
-                let mut cleaned = String::with_capacity(text.len());
-                for ch in text.chars() {
-                    cleaned.push(if ch == '\t' { ' ' } else if ch.is_control() { '·' } else { ch });
-                }
-                console.print(&cleaned);
+            for ch in row
+                .trim_end_matches('\r')
+                .chars()
+                .skip(self.left)
+                .take(cols)
+            {
+                console.put_char(if ch == '\t' { ' ' } else { ch });
             }
         }
 
-        // Статус: имя, позиция, признак изменений, подсказка. Отдельная
-        // строка внизу: текст занимает 0..rows-1, поэтому последняя строка
-        // файла не перекрывается статусом.
-        let status_row = Self::status_row(console);
-        console.set_cursor_position(0, status_row);
-        let marker = if self.modified { "*" } else { " " };
-        let mut status = format!(
-            "{} {}{}/{} c{}",
-            self.path,
+        let marker = if self.modified { "*" } else { "" };
+        let info = format!(
+            "{}{}/{} c{}  {}",
             marker,
             line + 1,
             total,
-            col + 1
+            col + 1,
+            self.path
         );
-        if status.len() > cols {
-            status.truncate(cols);
-        }
-        console.print_colored(&status, COLOR_CYAN);
-        if status_row > 0 && self.status.len() + status.len() + 2 < cols {
-            console.print_colored("  ", COLOR_DARK_GRAY);
-            console.print_colored(&self.status, COLOR_DARK_GRAY);
+        for (row, message, color) in [
+            (rows, info.as_str(), COLOR_CYAN),
+            (rows + 1, self.status.as_str(), COLOR_YELLOW),
+        ] {
+            console.set_cursor_position(0, row);
+            let end = message
+                .char_indices()
+                .nth(cols)
+                .map_or(message.len(), |(i, _)| i);
+            console.print_colored(&message[..end], color);
         }
 
         // Курсор — в текстовой области. Раньше здесь только выставлялась
@@ -401,109 +437,65 @@ impl Editor {
         console.draw_block_cursor();
     }
 
-    /// Основной цикл. Возвращает `true`, если файл сохранён при выходе.
     fn run_loop(&mut self, console: &mut Console) {
         // Перерисовываем только после обработанной клавиши. Раньше `draw()`
         // вызывался на каждой итерации цикла опроса — то есть тысячи раз в
         // секунду; на uncached-фреймбуфере (ноутбук) это делало редактор
         // нерабочим. Пока клавиш нет, экран не меняется.
         self.draw(console);
+        let mut confirm_exit = false;
         loop {
-            let Some(key) = crate::serial::poll_key().or_else(keyboard::poll_key) else {
+            // poll_cancel при загрузке мог отложить ввод COM1 в очередь
+            // keyboard. Разбираем его до новых байтов с порта.
+            let Some(key) = keyboard::poll_key().or_else(crate::serial::poll_key) else {
                 console.update_cursor_blink();
                 core::hint::spin_loop();
                 continue;
             };
 
             self.status.clear();
-            let mut redraw = true;
+            let discard = confirm_exit && key == Key::Char('\x18');
+            confirm_exit = false;
             match key {
-                Key::Char('\x18') => {
-                    // Ctrl+X — выход; несохранённые изменения не теряем молча.
-                    if self.modified {
-                        self.status = String::from("unsaved changes: Ctrl+O save, Ctrl+X again exit");
-                        self.draw(console);
-                        if let Some(Key::Char('\x18')) =
-                            crate::serial::poll_key().or_else(keyboard::poll_key)
-                        {
-                            return;
-                        }
-                        continue;
+                Key::Char('\x18' | '\x1B' | '\x03' | '\x1A') => {
+                    crate::reset_cancel();
+                    if !self.modified || discard {
+                        return;
                     }
-                    return;
+                    // Ожидаем следующую клавишу в обычном цикле. Любая другая
+                    // (в том числе Ctrl+O) снимает подтверждение и обрабатывается.
+                    self.status = String::from("unsaved changes: Ctrl+X discard, Ctrl+O save");
+                    confirm_exit = true;
                 }
-                Key::Char('\x1B') => return,
                 Key::Char('\x0F') => self.save(),
                 Key::Char('\x0B') => self.delete_line(),
-                Key::Char('\x04') => self.delete_at(),
-                Key::Char('\x01') => self.move_home(),
-                Key::Char('\x05') => self.move_end(),
-                Key::Char('\x19') => {
-                    // Ctrl+Y — страница вверх.
-                    let rows = Self::text_rows(console);
-                    let starts = self.line_starts();
-                    let line = self.cursor_line(&starts);
-                    let target = line.saturating_sub(rows);
-                    let col = self.cursor_col(&starts, line);
-                    self.place_cursor(&starts, target, col);
+                Key::Char('\x04') | Key::Delete => {
+                    self.delete(self.cursor, self.next(self.cursor));
                 }
-                Key::Char('\x16') => {
-                    // Ctrl+V — страница вниз.
-                    let rows = Self::text_rows(console);
-                    let starts = self.line_starts();
-                    let line = self.cursor_line(&starts);
-                    let last = starts.len().saturating_sub(1);
-                    let col = self.cursor_col(&starts, line);
-                    self.place_cursor(&starts, (line + rows).min(last), col);
+                Key::Char('\x01') | Key::Home => self.cursor = self.line_start(self.cursor),
+                Key::Char('\x05') | Key::End => self.cursor = self.line_end(self.cursor),
+                Key::Char('\x19') | Key::PageUp => {
+                    self.move_lines(-(Self::text_rows(console) as isize));
                 }
-                Key::Char('\x03') | Key::Char('\x1A') => {
-                    // Ctrl+C / Ctrl+Z — отмена: выходим без сохранения.
-                    crate::reset_cancel();
-                    self.status = String::from("cancelled");
-                    return;
+                Key::Char('\x16') | Key::PageDown => {
+                    self.move_lines(Self::text_rows(console) as isize)
                 }
                 Key::Char(ch) if !ch.is_control() => {
                     let mut buf = [0u8; 4];
                     self.insert_str(ch.encode_utf8(&mut buf));
                 }
-                Key::Enter => self.insert_byte(b'\n'),
-                Key::Backspace => self.delete_before(),
+                Key::Enter => self.insert_str(self.newline),
+                Key::Backspace => self.delete(self.previous(self.cursor), self.cursor),
                 Key::Tab => self.insert_str("    "),
-                Key::Left => {
-                    if self.cursor > 0 {
-                        self.cursor -= 1;
-                    }
-                }
-                Key::Right => {
-                    if self.cursor < self.text.len() {
-                        self.cursor += 1;
-                    }
-                }
-                Key::Up => self.move_up(),
-                Key::Down => self.move_down(),
-                Key::Home => self.move_home(),
-                Key::End => self.move_end(),
+                Key::Left => self.cursor = self.previous(self.cursor),
+                Key::Right => self.cursor = self.next(self.cursor),
+                Key::Up => self.move_lines(-1),
+                Key::Down => self.move_lines(1),
                 Key::WordLeft => self.word_left(),
                 Key::WordRight => self.word_right(),
-                // Insert/Delete: Insert вставлять нечего, Delete удаляет символ
-                // под курсором.
-                Key::Delete => self.delete_at(),
-                Key::Insert => {}
-                // Страницы: экран минус строка статуса.
-                Key::PageUp => {
-                    let rows = Self::text_rows(console) as isize;
-                    self.move_lines(-(rows.max(1)));
-                }
-                Key::PageDown => {
-                    let rows = Self::text_rows(console) as isize;
-                    self.move_lines(rows.max(1));
-                }
-                _ => redraw = false,
+                _ => {}
             }
-
-            if redraw {
-                self.draw(console);
-            }
+            self.draw(console);
         }
     }
 }
