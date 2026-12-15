@@ -3,7 +3,7 @@
 <p align="center"><b>Экспериментальное x86_64-ядро на Rust</b></p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.2.0--rc.25.7--Foundation-blue?style=flat-square" alt="Version"/>
+  <img src="https://img.shields.io/badge/version-0.2.0--rc.25.8--Foundation-blue?style=flat-square" alt="Version"/>
   <img src="https://img.shields.io/badge/target-x86__64-orange?style=flat-square" alt="Target"/>
   <img src="https://img.shields.io/badge/Rust-no__std-red?style=flat-square" alt="Rust"/>
   <img src="https://img.shields.io/badge/license-MIT-yellow?style=flat-square" alt="License"/>
@@ -13,7 +13,7 @@
 
 Vibra — **не операционная система и не готовый дистрибутив**. Это раннее
 монолитное ядро для x86_64, разрабатываемое для освоения bare-metal Rust и
-достижения устойчивой работы на реальном оборудовании. Версия `0.2.0-rc.25.7`
+достижения устойчивой работы на реальном оборудовании. Версия `0.2.0-rc.25.8`
 обозначает prerelease этапа Foundation; API, структура репозитория и форматы образов могут
 меняться без обратной совместимости.
 
@@ -175,7 +175,8 @@ sudo dnf install make qemu-system-x86 mtools dosfstools wget tar xz-utils xorris
 Монтирование дисков по умолчанию **read-only**. Запись включается только явным
 аргументом: `mount /mnt fat32 sda1 rw`. ext2/3/4, NTFS, exFAT и ISO9660
 остаются read-only:
-драйверы не поддерживают запись. Boot-лог пишется на FAT32-раздел `VIBRALOG`.
+драйверы не поддерживают запись. По умолчанию журналы остаются в RAM.
+В debug-образах задан [режим `log=vibralog`](docs/usb_and_boot.md#логи-на-носителе).
 
 Имена образов содержат дату и версию, например
 `vibra_2026-10-31_0.2.0-rc.25.iso` и

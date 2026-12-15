@@ -1,6 +1,6 @@
 # Vibra Kernel — статус проекта
 
-**Версия:** `0.2.0-rc.25.7` «Foundation RC25.7»
+**Версия:** `0.2.0-rc.25.8` «Foundation RC25.8»
 **Поддерживаемая архитектура:** только `x86_64-unknown-none`  
 **Загрузка:** Limine через UEFI; QEMU — основная тестовая среда
 
@@ -16,7 +16,7 @@ Vibra Kernel — экспериментальное ядро на Rust `no_std`,
 Подтверждено только прохождение компиляции и QEMU-путь, когда он явно
 зафиксирован тестом. Наличие исходного файла не является поддержкой железа.
 
-| Подсистема | Состояние 0.2.0-rc.25.7 |
+| Подсистема | Состояние 0.2.0-rc.25.8 |
 |---|---|
 | Limine, serial, framebuffer | базовый x86_64 boot path |
 | PMM, heap, paging/VMM | экспериментально, требуется стресс на железе |
@@ -40,6 +40,8 @@ Vibra Kernel — экспериментальное ядро на Rust `no_std`,
 | Команда | Что проверяет |
 |---|---|
 | `make build` | сборка ядра и установка его в `build/hdd.img` |
+| `make host-test` | VFS, FAT32, редактор, параметры mount и политика журналов без QEMU |
+| `make foreign-disk-test` | побайтовая проверка посторонних томов после загрузки и `sync` |
 | `make smoke` | UEFI-загрузка в QEMU, маркеры boot-пути и heartbeat |
 | `make clock-test` | `date`/`uptime`/`diag timer`, `/proc/uptime` и состав рамфс |
 | `make ramfs-test` | корневой RamFS через VFS: `ls`, запись, `hostname`, `/var/log/boot.log` |
@@ -93,6 +95,7 @@ ISO, UEFI/USB образы, `SHA256SUMS` и GitHub Release. Подробност
 ## Документы
 
 - `architecture.md` — фактическая архитектура и ограничения.
+- [Известные проблемы](known-issues.md) — состояние исправлений и способы проверки.
 - `commands.md` — справочник команд shell и горячих клавиш.
 - `ext4.md` — чтение ext2/3/4: extents, 64bit, ограничения.
 - `vktst.md` — Vibra Kernel Tests: группы, режимы, отчёт.
@@ -112,5 +115,5 @@ ISO, UEFI/USB образы, `SHA256SUMS` и GitHub Release. Подробност
 
 Единственная публичная версия — версия ядра. До `0.5.0` minor-версии отражают
 достигнутые проверяемые hardware milestones, а не количество файлов или
-демонстраций. `0.2.0-rc.25.7` — prerelease Foundation; финальный `0.2.0` ждёт
+демонстраций. `0.2.0-rc.25.8` — prerelease Foundation. Финальный `0.2.0` ждёт
 закрытия `rc.25.2`–`rc.30`, CI, QEMU boot matrix и проверки на реальном x86_64.

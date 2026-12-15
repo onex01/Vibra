@@ -5,8 +5,8 @@
 Единственный источник версии — `kernel/src/version.rs`:
 
 ```rust
-pub const KERNEL_VERSION: &str = "0.2.0-rc.25.7";
-pub const KERNEL_CODENAME: &str = "Foundation RC25.7";
+pub const KERNEL_VERSION: &str = "0.2.0-rc.25.8";
+pub const KERNEL_CODENAME: &str = "Foundation RC25.8";
 ```
 
 `Makefile` читает `KERNEL_VERSION` из этого файла, `kernel/build.rs` добавляет
@@ -44,16 +44,12 @@ SOURCE_DATE_EPOCH=1793491200 make iso-release
 1. `VIBRA-ESP` — FAT32, `EFI/BOOT/BOOTX64.EFI` + `limine/limine.conf`;
 2. `VIBRA` — FAT32, `kernel.elf`; Limine грузит его как
    `fslabel(VIBRA):/kernel.elf`;
-3. `VIBRALOG` — FAT32 с предвыделенным `/VIBRA.LOG`.
+3. `VIBRALOG` — FAT32 с пустым `/VIBRA.LOG`.
 
 `make iso-debug` добавляет к ISO те же `VIBRA` и `VIBRALOG` через
-`xorriso -append_partition`. ISO, записанный на USB, видит все разделы через
-AHCI/ATAPI и пишет лог; CD/DVD физически только для чтения, и ядро сообщает
-об этом:
-
-```text
-[LOG] VIBRALOG is on read-only media (CD/DVD); flash the ISO to USB to persist logs
-```
+`xorriso -append_partition`. На CD/DVD запись невозможна. В debug-образах
+`log=vibralog` разрешает запись на единственный подходящий доступный для
+записи том `VIBRALOG`, в том числе на отдельном накопителе.
 
 ## Локальный полный прогон
 
@@ -132,16 +128,22 @@ NOSERIAL=1 bash scripts/qemu-debug-image-test.sh <образ>   # проверк
 ### Выпуск версии
 
 ```sh
-# 1. обновить kernel/src/version.rs, CHANGELOG.md, README/docs
+# Обновить kernel/src/version.rs, kernel/Cargo.toml, Cargo.lock, CHANGELOG.md и README/docs
 make check
 ./build.sh smoke
 ./build.sh fs-test
-git add -A
-git commit -m "release: 0.2.0-rc.25.7"
+./build.sh vktst-test
+./build.sh foreign-disk-test
+./build.sh boot-log-test
+./build.sh debug-image-test
+./build.sh iso-debug-test
+./build.sh iso-release
+# Добавить проверенные файлы и сверить git diff --cached
+git commit -m "release: 0.2.0-rc.25.8"
 git push origin main      # этого достаточно: тег и релиз создаст CI
 ```
 
-Тег можно поставить и руками (`git tag v0.2.0-rc.25.7 && git push --tags`) —
+Тег можно поставить и руками (`git tag v0.2.0-rc.25.8 && git push origin v0.2.0-rc.25.8`) —
 тогда `release.yml` пересоберёт и перезальёт релиз, а не создаст дубликат.
 
 ### Что попадает в релиз
