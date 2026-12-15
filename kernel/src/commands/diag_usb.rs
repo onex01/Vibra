@@ -31,15 +31,16 @@ pub fn diag_usb(console: &mut Console) {
     ));
     // Раскладка структур EHCI зависит от HCCPARAMS[0]; здесь же видно,
     // сколько устройств на контроллере перечислено.
-    for (index, (addr64, devices)) in crate::drivers::usb::ehci::addressing()
+    for (index, (addr64, devices, quarantined)) in crate::drivers::usb::ehci::controller_status()
         .into_iter()
         .enumerate()
     {
         console.print(&format!(
-            "  ctrl{}: 64-bit addressing {}, device(s) {}\n",
+            "  ctrl{}: 64-bit addressing {}, device(s) {}{}\n",
             index,
             if addr64 { "on" } else { "off" },
-            devices
+            devices,
+            if quarantined { " (controller quarantined; DMA retained until reboot)" } else { "" }
         ));
     }
     // Порт, на котором перечисление сорвалось: причина и число попыток.
@@ -139,6 +140,9 @@ pub fn diag_usb(console: &mut Console) {
         crate::drivers::usb::xhci::controller_count(),
         crate::drivers::usb::xhci::keyboard_status()
     ));
+    for (index, fault) in crate::drivers::usb::xhci::command_faults() {
+        console.print_colored(&format!("  ctrl{}: {}; retry does not reset this controller\n", index, fault), COLOR_RED);
+    }
 
     // Контроллеры USB, которых у нас нет. Ищем по class 0x0C / subclass 0x03
     // (USB) и различаем по prog_if: 0x00 UHCI, 0x10 OHCI, 0x20 EHCI,
@@ -300,7 +304,8 @@ pub fn diag_usb(console: &mut Console) {
         // EHCI номера слотов/адресов могут совпадать.
         let info = crate::drivers::usb::storage_devices()
             .into_iter()
-            .find(|d| d.host == disk.host && d.controller == disk.controller && d.slot == disk.slot);
+            .find(|d| d.host == disk.host && d.controller == disk.controller
+                && d.slot == disk.slot && d.connection == disk.connection);
         console.print(&format!(
             "  {:?} ctrl{} slot{}: {} {} ({} MiB, {} sectors, {} sec/cmd, {} speed, burst {})\n",
             disk.host,
@@ -314,6 +319,7 @@ pub fn diag_usb(console: &mut Console) {
             crate::drivers::usb::xhci::speed_name(info.as_ref().map(|d| d.speed).unwrap_or(0)),
             info.as_ref().map(|d| d.max_burst).unwrap_or(0)
         ));
+        console.print(&format!("    last SYNCHRONIZE CACHE(10): {}\n", disk.flush_status()));
     }
 
     console.print_colored("[boot log sink]\n", COLOR_YELLOW);

@@ -1,8 +1,9 @@
 //! Polling AHCI driver. One non-NCQ command in slot 0 per port.
 
 use super::ahci_protocol::{
-    command_completion, dma_range_supported, identify_logical_sector_size, prd_byte_count,
-    request_range, sectors_512, stop_port, wait_for, Completion, PortState, CR, FRE, ST,
+    command_completion, dma_range_supported, identify_logical_sector_size, link_active,
+    prd_byte_count, request_range, sectors_512, stop_port, wait_boot_ready, wait_for, Completion,
+    PortState, CR, FRE, ST, TFD_BUSY,
 };
 use crate::{
     fs::{disk::DiskIo, vfs::FsError},
@@ -42,7 +43,6 @@ const PORT_SERR: u64 = 0x30;
 const PORT_SACT: u64 = 0x34;
 const PORT_CI: u64 = 0x38;
 
-const TFD_BUSY: u32 = (1 << 7) | (1 << 3); // BSY, DRQ
 const TFD_ERROR: u32 = (1 << 5) | 1; // DF, ERR
 const IS_ERROR: u32 = 0x7d80_0000; // TFES, HBFS, HBDS, IFS, INFS, OFS, IPMS
 const READY_MS: u64 = 1_000;
@@ -104,6 +104,26 @@ impl Port {
         wait_ms(READY_MS, || self.read(PORT_TFD) & TFD_BUSY == 0)
     }
 
+    unsafe fn wait_probe_ready(self) -> bool {
+        let mut deadline = crate::timer::deadline_ms(READY_MS);
+        wait_boot_ready(
+            || self.read(PORT_SSTS),
+            || self.read(PORT_SERR),
+            |serr| self.write(PORT_SERR, serr),
+            || self.read(PORT_TFD),
+            || deadline.expired(),
+        )
+    }
+
+    unsafe fn probe_failure(self, attempt: usize, reason: &str) {
+        let state = self.state();
+        println!(
+            "[AHCI] Port {}: probe {}/3: {} (SSTS={:#x} SIG={:#x} TFD={:#x} SERR={:#x} IS={:#x} CMD={:#x} CI={:#x} SACT={:#x})",
+            self.0, attempt + 1, reason, self.read(PORT_SSTS), self.read(PORT_SIG),
+            self.read(PORT_TFD), self.read(PORT_SERR), self.read(PORT_IS), state.cmd, state.ci, state.sact
+        );
+    }
+
     unsafe fn clear_status(self) {
         self.write(PORT_SERR, u32::MAX);
         self.write(PORT_IS, u32::MAX);
@@ -112,7 +132,8 @@ impl Port {
     unsafe fn comreset(self) -> bool {
         // Boot-only link reset. ST/CR must be clear. FRE can remain set so
         // the signature FIS lands in the driver's permanent receive area.
-        if self.read(PORT_CMD) & (ST | CR) != 0 {
+        let state = self.state();
+        if state.cmd & (ST | CR | FRE) != FRE || state.ci != 0 || state.sact != 0 {
             return false;
         }
         let ctl = self.read(PORT_SCTL) & !0xf;
@@ -127,13 +148,19 @@ impl Port {
         // still negotiating gets the full link deadline.
         let mut empty = crate::timer::deadline_ms(100);
         let mut link = crate::timer::deadline_ms(READY_MS);
-        wait_for(
-            || self.read(PORT_SSTS) & 0x0f0f == 0x0103,
+        if !wait_for(
+            || link_active(self.read(PORT_SSTS)),
             || {
                 let empty_expired = empty.expired();
                 (self.read(PORT_SSTS) & 0xf == 0 && empty_expired) || link.expired()
             },
-        )
+        ) {
+            return false;
+        }
+        // AHCI 1.3.1 §10.4.2: acknowledge the errors/diagnostics from
+        // COMRESET after the PHY is up, *before* waiting for PxTFD.
+        self.clear_status();
+        true
     }
 
     unsafe fn stop(self) -> Completion {
@@ -228,8 +255,6 @@ impl PortDma {
         self.port.write_addr(PORT_CLB, base);
         self.port.write_addr(PORT_FB, base + FIS_OFFSET as u64);
         fence(Ordering::SeqCst);
-        self.port.write(PORT_CMD, self.port.read(PORT_CMD) | FRE);
-        self.port.clear_status();
     }
 
     unsafe fn start(&self) -> bool {
@@ -241,7 +266,7 @@ impl PortDma {
         if state.cmd & ST != 0 {
             return state.cmd & FRE != 0 && port.wait_ready();
         }
-        if state.cmd & CR != 0 || port.read(PORT_SSTS) & 0x0f0f != 0x0103 {
+        if state.cmd & CR != 0 || !link_active(port.read(PORT_SSTS)) {
             return false;
         }
         port.write(PORT_CMD, state.cmd | FRE);
@@ -465,6 +490,7 @@ pub fn init() {
             }
             let port = Port(index);
             let Some(mut storage) = PortDma::new(port, cap & CAP_S64A != 0) else {
+                println!("[AHCI] Port {}: could not prepare DMA memory", index);
                 continue;
             };
             storage.install();
@@ -513,23 +539,31 @@ unsafe fn probe_port(storage: &mut PortDma) {
         if storage.disabled {
             return;
         }
-        if attempt > 0 || port.read(PORT_SSTS) & 0x0f0f != 0x0103 {
+        let reset = attempt > 0 || !link_active(port.read(PORT_SSTS));
+        if reset {
             // This path runs only at boot. Never reset a live registered
             // device, or use COMRESET to declare DMA safe to reclaim.
             if port.stop() != Completion::Stopped {
                 storage.disabled = true;
+                port.probe_failure(attempt, "port did not stop before COMRESET");
                 return; // No pending command. Retain the installed FIS region.
             }
-            port.write(PORT_CMD, port.read(PORT_CMD) | FRE);
-            if !port.comreset() {
-                println!(
-                    "[AHCI] Port {}: no SATA link after bounded COMRESET",
-                    port.0
-                );
-                return;
-            }
         }
-        if !port.wait_ready() {
+        // With the command engine stopped and the permanent FB installed,
+        // clear stale connect status before the FRE edge so the HBA may
+        // post a signature FIS already kept in its receive FIFO (§5.3.2.3).
+        port.clear_status();
+        port.write(PORT_CMD, port.read(PORT_CMD) | FRE);
+        if port.read(PORT_CMD) & FRE == 0 {
+            port.probe_failure(attempt, "FIS reception did not enable");
+            return;
+        }
+        if reset && !port.comreset() {
+            port.probe_failure(attempt, "no SATA link after bounded COMRESET");
+            return;
+        }
+        if !port.wait_probe_ready() {
+            port.probe_failure(attempt, "link/task file not ready before command issue");
             continue;
         }
         let sig = port.read(PORT_SIG);
@@ -552,8 +586,8 @@ unsafe fn probe_port(storage: &mut PortDma) {
         if !storage.disabled && sig == u32::MAX && probe_atapi(storage) {
             return;
         }
+        port.probe_failure(attempt, "no usable ATA IDENTIFY");
     }
-    println!("[AHCI] Port {}: no usable ATA IDENTIFY", port.0);
 }
 
 fn identify_once(storage: &mut PortDma) -> Option<DiskInfo> {

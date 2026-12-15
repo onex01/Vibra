@@ -951,6 +951,7 @@ impl Fat32Fs {
     pub fn new_rw(disk: Box<dyn DiskIo>) -> Result<Self, FsError> {
         let fs = Self::new_writable(disk)?;
         if fs.label() == LOG_VOLUME_LABEL { return Err(FsError::ReadOnly); }
+        fs.check_write_barrier()?;
         Ok(fs)
     }
 
@@ -963,6 +964,12 @@ impl Fat32Fs {
     fn new_writable(disk: Box<dyn DiskIo>) -> Result<Self, FsError> {
         if disk.is_read_only() { return Err(FsError::ReadOnly); }
         Self::with_mode(disk, false)
+    }
+
+    /// Check that the device accepts a durability barrier before any FAT
+    /// write. Not a write probe: never issue a write just to test capability.
+    pub(crate) fn check_write_barrier(&self) -> Result<(), FsError> {
+        barrier(&self.disk)
     }
 
     fn with_mode(disk: Box<dyn DiskIo>, read_only: bool) -> Result<Self, FsError> {

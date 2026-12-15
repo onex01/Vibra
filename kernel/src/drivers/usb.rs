@@ -88,7 +88,7 @@ pub fn poll_hotplug_and_refresh(force_refresh: bool) -> (usize, usize) {
             REFRESH_PENDING.store(false, Ordering::Relaxed);
             if gone > 0 || back > 0 {
                 crate::println!(
-                    "[USB] hotplug: block devices refreshed (-{}, +{})",
+                    "[USB] hotplug: block devices refreshed (-{}, +{}) registry entries (disks and partitions)",
                     gone, back
                 );
             }

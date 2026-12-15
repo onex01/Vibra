@@ -6,8 +6,14 @@
 > На T450 флешка, по данным Linux,
 > висит на **xHCI**, а EHCI держит только внутренний хаб `8087:8001`;
 > драйвер EHCI есть с `rc.25`, 64-битная раскладка подтверждена на железе
-> в `rc.25.1` (`64bit=yes`, хаб `8087:8001 -> hub`). Флешка не видна из-за
-> xHCI: все 15 портов `CCS=0` (см. [verified-hardware.md](verified-hardware.md)).
+> в `rc.25.1` (`64bit=yes`, хаб `8087:8001 -> hub`). В ранних сборках все
+> 15 портов xHCI читались с `CCS=0`; с `rc.25.4` флешка появилась.
+> В одном прогоне `rc.25.8` при подключении второй флешки виден таймаут
+> `Address Device` на SuperSpeed-порту и последующий карантин xHCI. В другом
+> прогоне после таймаута появился успешный поздний completion. В новом
+> прогоне обе флешки перечислились; отдельный подтверждённый отказ —
+> `SYNCHRONIZE CACHE(10)` на загрузочной флешке. Причина таймаута не
+> установлена (см. [отчёт T450](verified-hardware.md)).
 
 ## Контроллеры
 
@@ -41,7 +47,22 @@ command ring → event ring/ERST → port reset → Enable Slot → Address Devi
   выходящее за 4 ГиБ, отклоняется; отдельного низкого пула пока нет.
 - Hotplug: событие `PORT_STATUS_CHANGE` выставляет флаг, `poll_hotplug`
   перечисляет новые устройства и убирает отключённые; block layer
-  пересобирает записи USB-дисков.
+  пересобирает записи USB-дисков. CSC, возникший после сброса порта,
+  запрещает отправку `Address Device`, EP0 запросов и повторную постановку
+  HID-передач для старого подключения.
+- После сброса порта и после успешного `Address Device` выдерживаются
+  отдельные интервалы по 10 мс; в это время обслуживаются HID и изменения
+  портов. `Address Device` (BSR=0) включает `SET_ADDRESS` на шине и имеет
+  отдельный бюджет 1 с вместо 200 мс для остальных команд. У Linux бюджет
+  обычно 5 с и есть отдельный abort command ring; Vibra не переиспользует
+  кольцо без подтверждения. Это различия реализации, не доказанная причина
+  таймаута на T450. Сравнение: Linux v6.18
+  [`hub.c`](https://github.com/torvalds/linux/blob/v6.18/drivers/usb/core/hub.c#L3155-L3164),
+  [`xhci.c`](https://github.com/torvalds/linux/blob/v6.18/drivers/usb/host/xhci.c#L4385-L4400).
+- После таймаута команды `diag usb` показывает команду, порт и снимок
+  регистров, а также поздний completion code, если он появился. Позднее
+  событие само по себе не снимает карантин и не освобождает DMA;
+  `diag usb retry` не перезапускает контроллер.
 - Завершение transfer сопоставляется по адресу исходного TRB, DCI находится в
   `control[20:16]`; при ожидании команды HID и CSC проходят через общий
   dispatcher. DMA и slot reuse сохраняются до успешного `Disable Slot`.
@@ -86,7 +107,7 @@ WRITE(10) и SYNCHRONIZE CACHE после ошибки автоматическ�
 make usb3-test         # SuperSpeed-диск, монтирование, hotplug
 make usb-storage-test  # mount fat32, ls, cat, запись cp через VFS
 make usb-recovery-test # host-model xHCI/DMA/BOT recovery regressions
-make usb-cycle-test    # QEMU Disable Slot, повторный слот, старое и новое окна
+make usb-cycle-test    # вторая USB3-флешка, HID, запись на образ, reuse слота и старое окно
 ```
 
 Реальные контроллеры ещё не проходили приёмку. Таймауты остановки schedule и
@@ -96,10 +117,10 @@ command controller при неподтверждённом ownership остав�
 
 ## EHCI (USB 2.0)
 
-На Haswell/Broadwell USB2-половина каждого USB3-разъёма принадлежит EHCI.
-На Lenovo T450 оба контроллера есть (`8086:9C31` xHCI, `8086:9CA6` EHCI), но
-у xHCI все 15 портов читаются как `PORTSC=0x2a0` (`PP=1`, `CCS=0`) — ни один
-не видит подключения. Companion-контроллеров UHCI на этой машине нет.
+На Haswell/Broadwell маршрутизация части USB2-портов между EHCI и xHCI
+настраивается. У Lenovo T450 есть `8086:9CB1` (xHCI) и `8086:9CA6` (EHCI);
+по Linux-паспорту флешка на xHCI, а на EHCI — внутренний хаб. Контроллеров
+UHCI на этой машине нет.
 
 `drivers/usb/ehci.rs` реализует только async schedule: периодический список
 нужен для interrupt-эндпоинтов, а BOT их не использует; split transactions —

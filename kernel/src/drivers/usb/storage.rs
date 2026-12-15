@@ -26,6 +26,7 @@ use spin::Mutex;
 const CBW_SIGNATURE: u32 = 0x4342_5355; // "USBC" little-endian
 const CSW_SIGNATURE: u32 = 0x5342_5355; // "USBS" little-endian
 const SECTOR_SIZE: usize = 512;
+const SYNCHRONIZE_CACHE: u8 = 0x35;
 
 /// Максимум секторов в одной SCSI-команде (32 КиБ данных).
 const MAX_SECTORS_PER_CMD: usize = 64;
@@ -44,6 +45,7 @@ pub struct DiskInfo {
     /// Секторов за одну SCSI-команду (ограничено `wMaxPacketSize` контроллера).
     pub sectors_per_cmd: usize,
     media_valid: Arc<AtomicBool>,
+    last_flush: Arc<Mutex<Option<FlushOutcome>>>,
 }
 
 impl DiskInfo {
@@ -70,8 +72,23 @@ impl DiskInfo {
             sectors_per_cmd: self.sectors_per_cmd,
             sectors: self.sectors,
             media_valid: self.media_valid.clone(),
+            last_flush: self.last_flush.clone(),
             tag: 0,
         })
+    }
+
+    /// Last command outcome, retained across VIBRALOG and FAT mount opens.
+    pub fn flush_status(&self) -> String {
+        let outcome = *self.last_flush.lock();
+        match outcome {
+            None => String::from("not tested"),
+            Some(FlushOutcome::Complete) => String::from("OK"),
+            Some(FlushOutcome::CheckCondition(Ok((key, asc, ascq)))) =>
+                alloc::format!("CHECK CONDITION {key:02x}/{asc:02x}/{ascq:02x} (key/ASC/ASCQ)"),
+            Some(FlushOutcome::CheckCondition(Err(error))) =>
+                alloc::format!("CHECK CONDITION; REQUEST SENSE failed ({error:?})"),
+            Some(FlushOutcome::Bot(error)) => alloc::format!("BOT failed ({error:?})"),
+        }
     }
 }
 
@@ -86,6 +103,7 @@ pub struct UsbDisk {
     // revalidated in place: its consumers may cache partition/FS geometry.
     sectors: u64,
     media_valid: Arc<AtomicBool>,
+    last_flush: Arc<Mutex<Option<FlushOutcome>>>,
     tag: u32,
 }
 
@@ -100,6 +118,7 @@ impl UsbDisk {
             sectors_per_cmd: (info.max_transfer / SECTOR_SIZE).clamp(1, MAX_SECTORS_PER_CMD),
             sectors: 0,
             media_valid: Arc::new(AtomicBool::new(true)),
+            last_flush: Arc::new(Mutex::new(None)),
             tag: 0,
         };
 
@@ -141,6 +160,7 @@ impl UsbDisk {
             sectors,
             sectors_per_cmd: disk.sectors_per_cmd,
             media_valid: disk.media_valid.clone(),
+            last_flush: disk.last_flush.clone(),
         };
         Ok((disk, info))
     }
@@ -161,7 +181,8 @@ impl UsbDisk {
     ) -> Result<(), FsError> {
         const MAX_ATTEMPTS: u32 = 5;
         let probing = self.sectors == 0;
-        let mutating = matches!(cdb[0], 0x2a | 0x35);
+        let flush = cdb[0] == SYNCHRONIZE_CACHE;
+        let mutating = flush || cdb[0] == 0x2a;
         let mut attempt = 0u32;
         let mut reset_done = false;
 
@@ -172,12 +193,16 @@ impl UsbDisk {
             let result = self.bot(cdb, buf.as_deref_mut(), dir_in);
             attempt += 1;
             match result {
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    if flush { *self.last_flush.lock() = Some(FlushOutcome::Complete); }
+                    return Ok(());
+                }
                 Err(BotError::CheckCondition) => {
                     let sense = self.request_sense();
+                    if flush { *self.last_flush.lock() = Some(FlushOutcome::CheckCondition(sense)); }
                     println!(
-                        "[USB-STORAGE] {:?} ctrl{} slot{}: SCSI {:#04x} CHECK CONDITION, sense (key, ASC, ASCQ)={:02x?}",
-                        self.host, self.controller, self.slot, cdb[0], sense.as_ref().ok()
+                        "[USB-STORAGE] {:?} ctrl{} slot{}: SCSI {:#04x} CHECK CONDITION, sense (key, ASC, ASCQ)={:02x?}, CDB={:02x?}",
+                        self.host, self.controller, self.slot, cdb[0], sense.as_ref().ok(), cdb
                     );
                     if !probing && matches!(sense, Ok((0x06, _, _) | (0x02, 0x3a, _)) | Err(_)) {
                         // Includes 06/28/00 (medium may have changed). If
@@ -196,6 +221,7 @@ impl UsbDisk {
                     crate::timer::sleep_ms(50 * attempt as u64);
                 }
                 Err(error) => {
+                    if flush { *self.last_flush.lock() = Some(FlushOutcome::Bot(error)); }
                     self.log_bot_error(cdb[0], error);
                     if !probing && matches!(error, BotError::Transport(UsbError::NoDevice)) {
                         self.quarantine();
@@ -326,6 +352,13 @@ enum BotError {
     CheckCondition,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum FlushOutcome {
+    Complete,
+    CheckCondition(Result<(u8, u8, u8), BotError>),
+    Bot(BotError),
+}
+
 impl From<UsbError> for BotError {
     fn from(error: UsbError) -> Self { Self::Transport(error) }
 }
@@ -362,7 +395,7 @@ impl DiskIo for UsbDisk {
     fn flush(&mut self) -> Result<(), FsError> {
         // LBA and count zero mean the whole LUN. In particular, a previous
         // WRITE(10) may have reached the device even if its cache sync failed.
-        self.execute(&read10_cdb(0x35, 0, 0), None, false)
+        self.execute(&read10_cdb(SYNCHRONIZE_CACHE, 0, 0), None, false)
     }
     fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), FsError> {
         let start = self.check_request(sector, buf.len())?;
@@ -395,8 +428,10 @@ impl DiskIo for UsbDisk {
             done += sectors * SECTOR_SIZE;
         }
 
-        let cdb = read10_cdb(0x35, start, (buf.len() / SECTOR_SIZE) as u16);
-        self.execute(&cdb, None, false)
+        // Like AHCI/NVMe, report data-command completion here. Durability
+        // belongs to flush(), which syncs the whole LUN. Some BOT devices
+        // reject the optional LBA/range fields of SYNCHRONIZE CACHE(10).
+        Ok(())
     }
 }
 
@@ -551,26 +586,87 @@ mod tests {
     }
 
     #[test]
+    fn device_that_rejects_ranged_sync_uses_only_whole_lun_flush() {
+        use crate::drivers::usb::BOT;
+        let (mut disk, info) = UsbDisk::new(&transport(127, None)).unwrap();
+        BOT.with(|state| state.borrow_mut().as_mut().unwrap().reject_ranged_cache = true);
+        disk.write(2, &[42; 2 * 512]).unwrap();
+        // Simulate a second window asking for a barrier for the entire disk.
+        info.open().flush().unwrap();
+        BOT.with(|state| {
+            let state = state.borrow();
+            let model = state.as_ref().unwrap();
+            assert_eq!(model.commands, [0, 0x12, 0x25, 0x2a, 0x2a, 0x35]);
+            assert_eq!(model.cache_commands, [[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0]]);
+        });
+    }
+
+    #[test]
     fn synchronize_cache_failure_is_not_reported_as_a_successful_flush() {
         use crate::drivers::usb::BOT;
         let (mut disk, info) = UsbDisk::new(&transport(127, None)).unwrap();
-        let fail_cache = || BOT.with(|state| {
+        let fail_cache = |asc| BOT.with(|state| {
             let mut state = state.borrow_mut();
             let model = state.as_mut().unwrap();
             model.attention_on = Some(0x35);
-            model.sense = Some([5, 0x20, 0]); // Illegal request / unsupported opcode
+            model.sense = Some([5, asc, 0]);
         });
-        fail_cache();
-        assert!(matches!(disk.write(2, &[42; 512]), Err(FsError::IoError)));
-        fail_cache();
+        fail_cache(0x20); // Invalid operation code
+        assert!(disk.write(2, &[42; 512]).is_ok());
         assert!(matches!(disk.flush(), Err(FsError::IoError)));
-        fail_cache();
+        fail_cache(0x24); // Invalid field in the CDB, even for whole LUN
+        assert!(matches!(disk.flush(), Err(FsError::IoError)));
+        fail_cache(0x24);
         assert!(matches!(info.open().flush(), Err(FsError::IoError)));
         assert!(info.is_live());
         assert!(!disk.is_unavailable_usb());
         assert!(disk.flush().is_ok());
-        BOT.with(|state| assert_eq!(state.borrow().as_ref().unwrap().commands,
-            [0, 0x12, 0x25, 0x2a, 0x35, 3, 0x35, 3, 0x35, 3, 0x35]));
+        BOT.with(|state| {
+            let state = state.borrow();
+            let model = state.as_ref().unwrap();
+            assert_eq!(model.commands, [0, 0x12, 0x25, 0x2a, 0x35, 3, 0x35, 3, 0x35, 3, 0x35]);
+            assert_eq!(model.cache_commands, [[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0]; 4]);
+        });
+    }
+
+    #[test]
+    fn failed_mount_flush_keeps_check_condition_in_connection_diagnostics() {
+        use crate::drivers::usb::BOT;
+        let (mut disk, info) = UsbDisk::new(&transport(127, None)).unwrap();
+        assert_eq!(info.flush_status(), "not tested");
+        BOT.with(|state| {
+            let mut state = state.borrow_mut();
+            let model = state.as_mut().unwrap();
+            model.attention_on = Some(SYNCHRONIZE_CACHE);
+            model.sense = Some([5, 0x24, 0]);
+        });
+        assert!(matches!(info.open().flush(), Err(FsError::IoError)));
+        assert_eq!(info.flush_status(), "CHECK CONDITION 05/24/00 (key/ASC/ASCQ)");
+        assert!(disk.read(0, &mut [0; 512]).is_ok());
+        assert_eq!(info.flush_status(), "CHECK CONDITION 05/24/00 (key/ASC/ASCQ)");
+        assert!(disk.flush().is_ok());
+        assert_eq!(info.flush_status(), "OK");
+        BOT.with(|state| state.borrow_mut().as_mut().unwrap().no_memory_stage = Some(0));
+        assert!(disk.flush().is_err());
+        assert_eq!(info.flush_status(), "BOT failed (Transport(NoMemory))");
+    }
+
+    #[test]
+    fn cache_csw_timeout_resets_bot_without_request_sense_or_replaying_flush() {
+        use crate::drivers::usb::BOT;
+        let (mut disk, info) = UsbDisk::new(&transport(127, None)).unwrap();
+        BOT.with(|state| state.borrow_mut().as_mut().unwrap().timeout_on_csw = Some(SYNCHRONIZE_CACHE));
+        assert!(matches!(disk.flush(), Err(FsError::IoError)));
+        assert_eq!(info.flush_status(), "BOT failed (AfterCbw(Timeout))");
+        assert!(!info.is_live());
+        assert!(disk.is_unavailable_usb());
+        assert!(matches!(info.open().read(0, &mut [0; 512]), Err(FsError::IoError)));
+        BOT.with(|state| {
+            let state = state.borrow();
+            let model = state.as_ref().unwrap();
+            assert_eq!(model.commands, [0, 0x12, 0x25, SYNCHRONIZE_CACHE]);
+            assert_eq!(model.resets, 1);
+        });
     }
 
     #[test]

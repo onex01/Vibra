@@ -20,13 +20,18 @@ CASES = {
     'markers': ['FOREIGNESP', 'FOREIGNELF'],
     'default': ['VIBRALOG'],
     'ambiguous': ['VIBRALOG', 'VIBRALOG'],
+    'damaged-fat': ['VIBRALOG'],
+}
+REFUSALS = {
+    'ambiguous': b'ambiguous VIBRALOG volumes',
+    'damaged-fat': b'cannot validate VIBRALOG cluster ownership (I/O or inconsistent FAT)',
 }
 
 
 def prepare(directory, case, labels):
     boot = directory / 'boot.img'
     sp.run(['cp', '--sparse=always', BUILD / 'hdd.img', boot], check=True)
-    if case == 'ambiguous':
+    if case in REFUSALS:
         conf = '::/limine/limine.conf'
         data = sp.check_output(['mtype', '-i', boot, conf])
         # В образе make setup одна запись. Не передаём log= дважды, даже
@@ -49,6 +54,19 @@ def prepare(directory, case, labels):
         else:
             marker = '::/KEEP.TXT'
         sp.run(['mcopy', '-i', disk, '-', marker], input=disk.name.encode(), check=True)
+        if case == 'damaged-fat':
+            # Keep BPB and primary FAT readable. In the mirror only, mark
+            # the root's cluster free, so ownership cannot be established.
+            with disk.open('r+b') as image:
+                bpb = image.read(512)
+                bps = int.from_bytes(bpb[11:13], 'little')
+                reserved = int.from_bytes(bpb[14:16], 'little')
+                fat_size = int.from_bytes(bpb[36:40], 'little')
+                root = int.from_bytes(bpb[44:48], 'little')
+                if bpb[16] != 2 or not (bps and reserved and fat_size and root >= 2):
+                    raise RuntimeError('invalid FAT32 fixture geometry')
+                image.seek((reserved + fat_size) * bps + root * 4)
+                image.write(b'\0' * 4)
         disks.append(disk)
 
     # Загрузочный диск тоже кандидат. Эталон снимаем уже после правки Limine.
@@ -58,7 +76,7 @@ def prepare(directory, case, labels):
     return disks
 
 
-def boot_guest(disks, serial, debug, stderr, ambiguous):
+def boot_guest(disks, serial, debug, stderr, refused):
     args = [QEMU, '-M', 'q35', '-m', '256M', '-nodefaults', '-device', 'VGA',
             '-display', 'none', '-no-reboot',
             '-monitor', 'stdio', '-serial', f'file:{serial}', '-debugcon', f'file:{debug}',
@@ -104,8 +122,8 @@ def boot_guest(disks, serial, debug, stderr, ambiguous):
             # 3 × 5 с гостевого времени: пройти старый порог повторного attach (10 с).
             wait_for('idle', lambda _: debug.read_bytes().count(b'[HEARTBEAT]') >= 3)
             listing = command('disks', b'I/O: read ')
-            command('sync', b'sync: completed with errors' if ambiguous else b'sync: done')
-            if ambiguous:
+            command('sync', b'sync: completed with errors' if refused else b'sync: done')
+            if refused:
                 command('quit', b'Shutdown cancelled.')
             proc.stdin.write(b'quit\n')
             if proc.wait(timeout=10) != 0:
@@ -120,7 +138,7 @@ def run_case(case, labels, logs):
     serial, debug, stderr = logs
     with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
         disks = prepare(Path(tmp), case, labels)
-        listing = boot_guest(disks, serial, debug, stderr, case == 'ambiguous')
+        listing = boot_guest(disks, serial, debug, stderr, case in REFUSALS)
         changed = [d.name for d in disks
                    if not filecmp.cmp(d, d.with_suffix('.before'), shallow=False)]
         if changed:
@@ -133,8 +151,8 @@ def run_case(case, labels, logs):
     output = serial.read_bytes()
     if re.search(rb'PANIC|FATAL|\[LOG\] writing logs to', output) or b'[HALT]' in debug.read_bytes():
         raise RuntimeError('kernel failure or unexpected disk log sink')
-    if case == 'ambiguous' and b'ambiguous VIBRALOG volumes' not in output:
-        raise RuntimeError('missing ambiguous VIBRALOG diagnostic; check Limine cmdline')
+    if case in REFUSALS and REFUSALS[case] not in output:
+        raise RuntimeError(f'missing VIBRALOG refusal diagnostic {REFUSALS[case]!r}')
 
 
 def main():

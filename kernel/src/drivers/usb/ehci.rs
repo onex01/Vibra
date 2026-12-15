@@ -475,33 +475,26 @@ impl Controller {
         delay_ms(20);
     }
 
-    /// Сбросить изменения порта, не трогая питание и enable.
-    unsafe fn clear_port_changes(&self, port: u8) {
-        let reg = self.port_reg(port);
-        let value = rd32(reg);
-        wr32(reg, value | PORT_PP | PORT_W1C);
-    }
-
     /// Сброс порта. Возвращает нормализованную скорость.
     unsafe fn reset_port(&mut self, port: u8) -> Option<u32> {
         let reg = self.port_reg(port);
         let mut value = rd32(reg);
         if value & PORT_PP == 0 {
-            wr32(reg, value | PORT_PP | PORT_W1C);
+            wr32(reg, (value & !PORT_W1C) | PORT_PP);
             delay_ms(20);
             value = rd32(reg);
         }
-        if value & PORT_CCS == 0 {
+        if value & (PORT_CCS | PORT_CSC) != PORT_CCS {
             return None;
         }
         // Port Reset. На реальном железе PR снимает контроллер сам; QEMU
         // (и часть эмуляторов) завершает reset по записи PR=0, поэтому
         // после паузы снимаем бит явно, если он ещё стоит.
-        wr32(reg, value | PORT_PP | PORT_PR);
+        wr32(reg, (value & !PORT_W1C) | PORT_PP | PORT_PR);
         delay_ms(50);
         let after_delay = rd32(reg);
         if after_delay & PORT_PR != 0 {
-            wr32(reg, (after_delay & !PORT_PR) | PORT_PP | PORT_W1C);
+            wr32(reg, (after_delay & !(PORT_PR | PORT_W1C)) | PORT_PP);
         }
         let mut deadline = crate::timer::deadline_ms(500);
         loop {
@@ -514,13 +507,14 @@ impl Controller {
             }
             core::hint::spin_loop();
         }
-        // Сбросить изменения и проверить, что порт включён. Значение читаем
-        // заново: PE выставляет сам контроллер после reset.
-        self.clear_port_changes(port);
+        // A CSC since service_port took its snapshot invalidates this
+        // enumeration, even if a replacement is already connected. Leave
+        // CSC pending so hotplug notices and retries for the new device.
         let value = rd32(reg);
-        if value & PORT_PE == 0 {
+        if value & (PORT_CCS | PORT_PE | PORT_CSC) != (PORT_CCS | PORT_PE) {
             return None;
         }
+        wr32(reg, value & !PORT_CSC);
         let raw = (value >> PORT_SPEED_SHIFT) & 0x3;
         // EHCI: 0 = full, 1 = low, 2 = high. QEMU вообще не заполняет эти
         // биты, но PE=1 на EHCI означает именно high-speed (full/low-speed
@@ -875,6 +869,9 @@ impl Controller {
             .is_err()
         {
             return Err("SET_CONFIGURATION failed");
+        }
+        if rd32(self.port_reg(port)) & (PORT_CCS | PORT_CSC) != PORT_CCS {
+            return Err("connection changed during enumeration");
         }
 
         // Класс 09 — хаб. Перечислить его самого мы можем (и это уже
@@ -1325,6 +1322,7 @@ pub fn retry_failed() -> usize {
     let mut controllers = EHCI.lock();
     let mut attempted = 0usize;
     for controller in controllers.iter_mut() {
+        if controller.stuck_qtd.is_some() { continue; }
         for port in 1..=controller.ports {
             if controller.port_failures[port as usize] == 0 {
                 continue;
@@ -1358,15 +1356,15 @@ pub fn port_failures() -> Vec<(u8, u8, &'static str)> {
     result
 }
 
-/// 64-битная адресация контроллеров (для `diag usb`).
-pub fn addressing() -> Vec<(bool, usize)> {
+/// 64-битная адресация, видимые устройства и карантин DMA (для `diag usb`).
+pub fn controller_status() -> Vec<(bool, usize, bool)> {
     let controllers = match EHCI.try_lock() {
         Some(guard) => guard,
         None => return Vec::new(),
     };
     controllers
         .iter()
-        .map(|controller| (controller.addr64, controller.devices.len()))
+        .map(|controller| (controller.addr64, controller.devices.len(), controller.stuck_qtd.is_some()))
         .collect()
 }
 
@@ -1571,6 +1569,26 @@ mod tests {
         // Fake bus address, real (separate) virtual pointer.
         let mut buffer = DmaBuffer::allocate(512).unwrap();
         Dma { ptr: buffer.as_mut_ptr(), phys: 0x1000, buffer }
+    }
+
+    #[test]
+    fn reset_must_not_accept_a_replaced_connection_even_if_enabled() {
+        let mut mmio = [0u32; 32];
+        let base = mmio.as_mut_ptr() as u64;
+        let mut ctrl = Controller {
+            op: base, ports: 1,
+            head: dma(), ctrl_qh: dma(), setup: dma(), data: dma(), root: dma(),
+            next_address: 0, addr64: true, port_failures: [0; 16], port_reason: [""; 16],
+            devices: Vec::new(), storage: Vec::new(), stuck_qtd: None,
+        };
+        unsafe {
+            let reg = ctrl.port_reg(1);
+            wr32(reg, PORT_PP | PORT_CCS | PORT_PE | PORT_CSC);
+            // Plain mock MMIO retains CSC (replacement occurred before the
+            // reset finished), and deliberately still shows PE set.
+            assert_eq!(ctrl.reset_port(1), None);
+            assert_ne!(rd32(reg) & PORT_CSC, 0);
+        }
     }
 
     #[test]

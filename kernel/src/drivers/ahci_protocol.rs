@@ -5,6 +5,39 @@ pub const FRE: u32 = 1 << 4;
 pub const FR: u32 = 1 << 14;
 pub const CR: u32 = 1 << 15;
 pub const MAX_PRD_BYTES: usize = 1 << 22;
+pub const TFD_BUSY: u32 = (1 << 7) | (1 << 3); // BSY, DRQ
+const SERR_DIAG_X: u32 = 1 << 26; // COMINIT / device exchanged
+
+pub fn link_active(ssts: u32) -> bool {
+    ssts & 0x0f0f == 0x0103 // DET=3, IPM=1; no restriction on speed
+}
+
+pub fn wait_boot_ready(
+    mut read_ssts: impl FnMut() -> u32,
+    mut read_serr: impl FnMut() -> u32,
+    mut clear_serr: impl FnMut(u32),
+    mut read_tfd: impl FnMut() -> u32,
+    expired: impl FnMut() -> bool,
+) -> bool {
+    wait_for(
+        || {
+            if !link_active(read_ssts()) {
+                return false;
+            }
+            let serr = read_serr();
+            if serr & SERR_DIAG_X != 0 {
+                // AHCI 1.3.1 §10.1.2: until DIAG.X is cleared, the initial
+                // Register FIS may not update PxTFD, even with a valid PxSIG.
+                // COMINIT can arrive after the initial status clear; poll the
+                // link again before trusting TFD after the W1C acknowledgement.
+                clear_serr(serr);
+                return false;
+            }
+            read_tfd() & TFD_BUSY == 0
+        },
+        expired,
+    )
+}
 
 /// Encode just DBC and IOC. Data commands additionally require an even length.
 pub fn prd_byte_count(bytes: usize, interrupt: bool) -> Option<u32> {
@@ -121,6 +154,62 @@ pub fn stop_port(
 mod tests {
     use super::*;
     use crate::deadline::Deadline;
+
+    #[test]
+    fn boot_cominit_must_be_acknowledged_before_task_file_ready() {
+        use std::cell::Cell;
+
+        // COMRESET can leave a valid ATA signature in PxSIG, while PxTFD
+        // still reports the BSY set by COMINIT. Model the initial FIS only
+        // updating the task file once software acknowledges DIAG.X.
+        let serr = Cell::new(0x0405_0000);
+        let polls = Cell::new(0);
+        let mut deadline = Deadline::new(0, 1000, 5);
+        assert!(wait_boot_ready(
+            || {
+                polls.set(polls.get() + 1);
+                if polls.get() == 1 {
+                    0x001
+                } else {
+                    0x133
+                }
+            },
+            || serr.get(),
+            |value| {
+                assert!(polls.get() > 1, "do not clear status before DET=3");
+                assert_eq!(value, 0x0405_0000);
+                serr.set(serr.get() & !value); // W1C
+            },
+            || {
+                if serr.get() & SERR_DIAG_X != 0 || polls.get() < 3 {
+                    0x80
+                } else {
+                    0x50
+                }
+            },
+            || deadline.expired_at(0),
+        ));
+        assert_eq!(polls.get(), 3);
+    }
+
+    #[test]
+    fn boot_ready_does_not_override_busy_or_a_stuck_cominit() {
+        for (ssts, serr, tfd) in [
+            (0x133, 0, 0x80),
+            (0x133, 0, 0x08),
+            (0x133, SERR_DIAG_X, 0x50),
+            (0x633, 0, 0x50),
+        ] {
+            let mut deadline = Deadline::new(0, 1000, 3);
+            assert!(!wait_boot_ready(
+                || ssts,
+                || serr,
+                |_| {}, // acknowledgement has no effect
+                || tfd,
+                || deadline.expired_at(0),
+            ));
+        }
+    }
 
     #[test]
     fn prd_boundaries_and_ioc() {

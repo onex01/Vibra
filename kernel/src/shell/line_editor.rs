@@ -94,16 +94,12 @@ impl LineEditor {
                 if added > 0 || removed > 0 {
                     console.put_char('\n');
                     console.print_colored(
-                        "[USB] port change: ",
+                        "[USB] inventory changed: ",
                         crate::framebuffer::COLOR_YELLOW,
                     );
-                    if added > 0 {
-                        console.print("connected, ");
-                    }
-                    if removed > 0 {
-                        console.print("disconnected, ");
-                    }
-                    console.print("run 'disks' to rescan\n");
+                    // A device can also become unavailable without a physical
+                    // disconnect. `disks` shows the registry; it does not rescan.
+                    console.print(&alloc::format!("+{}, -{} device(s); see 'disks' or 'diag usb'\n", added, removed));
                     // Приглашение и набранный текст возвращаем на место.
                     // Раньше строка ввода пропадала после сообщения и shell
                     // выглядел повешенным, хотя продолжал читать ввод.

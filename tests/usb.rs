@@ -8,17 +8,52 @@ mod deadline;
 
 mod timer {
     use super::deadline;
+    use std::cell::{Cell, RefCell};
 
-    // Emulate a selected PIT with interrupts masked: source is nonzero,
-    // but no time elapses during any of the controller waits.
+    type EventHook = Option<(u64, Box<dyn FnOnce()>)>;
+    thread_local! {
+        static TIME_MS: Cell<u64> = const { Cell::new(0) };
+        static TICKING: Cell<bool> = const { Cell::new(false) };
+        static EVENT_HOOK: RefCell<EventHook> = const { RefCell::new(None) };
+    }
+
+    // Default: selected PIT with interrupts masked. Individual tests can
+    // drive time deterministically and inject an event on a chosen tick.
     pub(super) fn source_hz() -> u64 { 100 }
     pub(super) fn sleep_ms(_: u64) {}
+    pub(super) fn now_ns() -> u64 { TIME_MS.get() * 1_000_000 }
+
+    pub(super) fn with_ticking_clock(event_ms: u64, hook: impl FnOnce() + 'static, test: impl FnOnce()) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TICKING.set(false);
+                TIME_MS.set(0);
+                EVENT_HOOK.with(|hook| { hook.borrow_mut().take(); });
+            }
+        }
+        EVENT_HOOK.with(|state| *state.borrow_mut() = Some((event_ms, Box::new(hook))));
+        TICKING.set(true);
+        let _reset = Reset;
+        test();
+    }
 
     pub(super) struct Deadline(deadline::Deadline);
-    pub(super) fn deadline_ms(ms: u64) -> Deadline { Deadline(deadline::Deadline::new(42, ms, 512)) }
+    pub(super) fn deadline_ms(ms: u64) -> Deadline { Deadline(deadline::Deadline::new(TIME_MS.get(), ms, 512)) }
     impl Deadline {
         pub(super) fn expired(&mut self) -> bool {
-            self.0.expired_at(42)
+            if TICKING.get() {
+                let now = TIME_MS.get() + 1;
+                TIME_MS.set(now);
+                EVENT_HOOK.with(|state| {
+                    let mut state = state.borrow_mut();
+                    if state.as_ref().is_some_and(|(at, _)| *at == now) {
+                        let (_, hook) = state.take().unwrap();
+                        hook();
+                    }
+                });
+            }
+            self.0.expired_at(TIME_MS.get())
         }
     }
 }

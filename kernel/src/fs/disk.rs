@@ -137,7 +137,8 @@ pub trait DiskIo: Send + Sync {
 
     /// Чтение сектора
     fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), FsError>;
-    /// Запись сектора (опционально)
+    /// Запись сектора (опционально). Для долговечности вызывающий использует
+    /// `flush`. Ошибка записи сама по себе не гарантирует неизменность диска.
     fn write(&mut self, _sector: u64, _buf: &[u8]) -> Result<(), FsError> {
         // По умолчанию - только чтение
         Err(FsError::ReadOnly)

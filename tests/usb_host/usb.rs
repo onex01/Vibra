@@ -14,7 +14,15 @@ pub fn bulk(_: UsbHost, _: usize, _: u8, _: u64, dir_in: bool, data: &mut [u8]) 
     BOT.with(|state| state.borrow_mut().as_mut().unwrap().transfer(dir_in, data))
 }
 pub fn resolve_stall(_: UsbHost, _: usize, _: u8, _: u64) -> Result<(), xhci::UsbError> {
-    unreachable!()
+    BOT.with(|state| {
+        let mut state = state.borrow_mut();
+        let model = state.as_mut().unwrap();
+        assert!(model.timeout_awaiting_reset);
+        model.timeout_awaiting_reset = false;
+        model.pending = None;
+        model.resets += 1;
+        Ok(())
+    })
 }
 
 pub mod hid {
@@ -29,7 +37,12 @@ pub struct BotModel {
     pub attention_on: Option<u8>,
     pub sense: Option<[u8; 3]>,
     pub commands: Vec<u8>,
+    pub cache_commands: Vec<[u8; 10]>,
+    pub reject_ranged_cache: bool,
     pub no_memory_stage: Option<usize>, // CBW=0, data=1, CSW=2
+    pub timeout_on_csw: Option<u8>,
+    pub resets: usize,
+    timeout_awaiting_reset: bool,
     pending: Option<(u8, [u8; 4], usize, bool, bool)>,
 }
 
@@ -61,6 +74,11 @@ impl BotModel {
             } else {
                 assert!(dir_in);
                 assert_eq!(data.len(), 13);
+                if self.timeout_on_csw == Some(op) {
+                    self.timeout_on_csw = None;
+                    self.timeout_awaiting_reset = true;
+                    return Err(xhci::UsbError::Timeout);
+                }
                 data.fill(0);
                 data[..4].copy_from_slice(b"USBS");
                 data[4..8].copy_from_slice(&tag);
@@ -76,10 +94,18 @@ impl BotModel {
             assert_eq!(&data[..4], b"USBC");
             let op = data[15];
             let len = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
-            let fail = self.attention_on == Some(op);
-            if fail { self.attention_on = None; }
-            self.pending = Some((op, data[4..8].try_into().unwrap(), len, len != 0, fail));
+            let injected_check = self.attention_on == Some(op);
+            if injected_check { self.attention_on = None; }
+            let mut fail = injected_check;
             self.commands.push(op);
+            if op == 0x35 {
+                self.cache_commands.push(data[15..25].try_into().unwrap());
+                if self.reject_ranged_cache && (data[17..21] != [0; 4] || data[22..24] != [0; 2]) {
+                    self.sense = Some([5, 0x24, 0]); // INVALID FIELD IN CDB
+                    fail = true;
+                }
+            }
+            self.pending = Some((op, data[4..8].try_into().unwrap(), len, len != 0, fail));
         }
         Ok(data.len())
     }

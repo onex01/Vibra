@@ -1,6 +1,20 @@
 use crate::{cp, framebuffer::Console, fs::*, memdisk::MemDisk, mv, touch, CANCEL_AFTER};
 
 #[test]
+fn fat32_rw_mount_requires_a_working_barrier_before_any_write() {
+    let disk = MemDisk::fat32();
+    let before = disk.snapshot();
+    disk.0.lock().unwrap().fail_flush = Some(1);
+    assert_eq!(mount_fat32_rw("/barrier-unsupported", Box::new(disk.clone())), Err(FsError::IoError));
+    assert!(!is_mounted("/barrier-unsupported"));
+    assert_eq!(disk.0.lock().unwrap().writes, 0);
+    assert_eq!(disk.snapshot(), before);
+    let fs = Fat32Fs::new(Box::new(disk.clone())).unwrap();
+    assert!(fs.stat("/").is_ok());
+    assert_eq!(disk.0.lock().unwrap().flushes, 1);
+}
+
+#[test]
 fn damaged_chains_fail_before_mutation() {
     for next in [0u32, 1, 3, 0x0fff_fff7, 0x0fff_ffff] {
         let disk = MemDisk::fat32();
@@ -302,12 +316,13 @@ fn mkdir_and_directory_growth_discard_before_publication() {
             {
                 let mut state = disk.0.lock().unwrap();
                 state.durable = Some(before.clone());
+                let next = state.flushes + 1;
                 match fault {
-                    "cancel" => state.on_flush = Some((1, |_| CANCEL_AFTER.set(Some(0)))),
-                    "link read" => state.on_flush = Some((1, |s| s.fail_read_once = Some(1))),
-                    "publication" if full => state.on_flush = Some((1, |s| s.fail_after_write = Some(1))),
-                    "publication" => state.on_flush = Some((1, |s| s.fail_after_write = Some(2))),
-                    _ => state.fail_flush = Some(1),
+                    "cancel" => state.on_flush = Some((next, |_| CANCEL_AFTER.set(Some(0)))),
+                    "link read" => state.on_flush = Some((next, |s| s.fail_read_once = Some(1))),
+                    "publication" if full => state.on_flush = Some((next, |s| s.fail_after_write = Some(1))),
+                    "publication" => state.on_flush = Some((next, |s| s.fail_after_write = Some(2))),
+                    _ => state.fail_flush = Some(next),
                 }
             }
             let expected = if fault == "cancel" { FsError::Cancelled } else { FsError::IoError };

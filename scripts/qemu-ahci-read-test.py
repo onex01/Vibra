@@ -3,6 +3,7 @@
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -12,6 +13,33 @@ import time
 def digest(path):
     with path.open('rb') as image:
         return hashlib.file_digest(image, 'sha256').hexdigest()
+
+
+def check_probe_order(trace):
+    # OVMF also uses AHCI. Check writes after the last HBA reset (Vibra's
+    # GHC.HR) on the data disk's port, not the firmware's IDENTIFY/reads.
+    _, found, guest = trace.rpartition(b': HBA reset\n')
+    if not found:
+        raise RuntimeError('missing HBA reset trace')
+    writes = re.findall(rb'\[1\]: port write \[reg:(\w+)\] @ 0x\w+: 0x([0-9a-fA-F]+)', guest)
+    phase = 0
+    for register, raw in writes:
+        value = int(raw, 16)
+        if register == b'PxCI' and value:
+            if value != 1 or phase != 3:
+                raise RuntimeError('expected SError acknowledgement, FRE, ST, then slot 0 issue on port 1')
+            return
+        if register == b'PxSERR' and value & (1 << 26) and phase == 0:
+            phase = 1
+        if register == b'PxCMD' and value & 1:
+            if phase != 2 or not value & 0x10:
+                raise RuntimeError('AHCI started command engine without prior FIS receive setup')
+            phase = 3
+        elif register == b'PxCMD' and value & 0x10:
+            if phase == 0:
+                raise RuntimeError('AHCI enabled FRE before acknowledging SError')
+            phase = 2
+    raise RuntimeError('missing port 1 command issue trace')
 
 
 def main():
@@ -33,7 +61,7 @@ def main():
         boot = Path(temp) / 'boot.img'
         events = Path(temp) / 'trace-events.txt'
         shutil.copyfile(build / 'hdd.img', boot)
-        events.write_text('ide_dma_cb\nide_sector_write\n')
+        events.write_text('ahci_reset\nahci_port_write\nide_dma_cb\nide_sector_write\n')
         with disk.open('xb') as image:
             image.truncate(48 * 1024 * 1024)
         subprocess.run(['mkfs.fat', '-F', '32', '-n', 'AHCIPROBE', disk], check=True)
@@ -91,11 +119,13 @@ def main():
                     qemu.kill()
 
         transfers = trace.read_bytes()
+        check_probe_order(transfers)
         if b'cmd=DMA READ' not in transfers:
             raise RuntimeError('missing IDE DMA read trace')
         if before != digest(disk) or any(event in transfers for event in (b'cmd=DMA WRITE', b'cmd=DMA TRIM', b'ide_sector_write')):
             raise RuntimeError('unexpected guest ATA write')
-    message = 'PASS: SATA IDENTIFY and capacity, read-only FAT32 mount, file canary, zero traced writes'
+    message = ('PASS: AHCI init order, SATA IDENTIFY and capacity, read-only FAT32 mount, '
+               'file canary, zero traced writes')
     report.write_text(message + '\n')
     print(message)
 

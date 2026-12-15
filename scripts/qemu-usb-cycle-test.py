@@ -1,4 +1,4 @@
-"""Use fresh USB images to check slot reuse and block-layer hotplug via QEMU."""
+"""Check storage hotplug, slot reuse and HID input on the same xHCI controller."""
 
 import os
 from pathlib import Path
@@ -63,7 +63,9 @@ def main():
             'stable': (b'STABLE', b'stable USB disk canary'),
             'back': (b'BACK', b'replacement USB disk canary'),
         }
-        args = [os.getenv('QEMU', 'qemu-system-x86_64'), '-M', 'q35', '-m', '256M',
+        # All subsequent shell commands must come from the USB keyboard;
+        # PS/2 would hide a loss of HID after an I/O failure or hotplug.
+        args = [os.getenv('QEMU', 'qemu-system-x86_64'), '-M', 'q35,i8042=off', '-m', '256M',
                 '-display', 'none', '-no-reboot', '-serial', f'file:{serial}', '-monitor', 'stdio',
                 '-trace', f'events={events},file={trace}',
                 '-drive', 'if=pflash,format=raw,file=OVMF.fd,readonly=on',
@@ -72,9 +74,11 @@ def main():
         for key, (label, text) in disks.items():
             disk = temp / f'{key}.img'
             make_disk(disk, label.decode(), text)
-            args += ['-drive', f'if=none,id={key},file={disk},format=raw,snapshot=on']
+            # Stable is a disposable image; write through to verify it on the host.
+            snapshot = 'off' if key == 'stable' else 'on'
+            args += ['-drive', f'if=none,id={key},file={disk},format=raw,snapshot={snapshot}']
         args += ['-device', 'usb-storage,bus=xhci.0,port=1,drive=first,id=firstusb',
-                 '-device', 'usb-storage,bus=xhci.0,port=2,drive=stable,id=stableusb']
+                 '-device', 'usb-kbd,bus=xhci.0,port=3']
 
         with stderr.open('wb') as errors, subprocess.Popen(
             args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errors, bufsize=0,
@@ -108,12 +112,28 @@ def main():
                     raise RuntimeError(f'disks: expected {expected}, got {sorted(actual)}')
 
             try:
-                wait('boot', 0, lambda data: PROMPT in data, min(deadline, time.monotonic() + boot_timeout))
-                names(b'sda', b'sdb', b'sdb1', b'sdb2', b'sdc', b'sdc1', b'sdc2')
+                wait('boot', 0, lambda data: PROMPT in data and b'HID keyboard ready' in data,
+                     min(deadline, time.monotonic() + boot_timeout))
+                names(b'sda', b'sdb', b'sdb1', b'sdb2')
                 shell('mount /mnt auto sdb1 rw', b'OK (fat32, rw)')
-                shell('mount /stable auto sdc1', b'OK (fat32, ro)')
                 shell('cat /mnt/probe.txt', disks['first'][1])
+
+                start = serial.stat().st_size
+                monitor('device_add usb-storage,bus=xhci.0,port=2,drive=stable,id=stableusb')
+                wait('add second disk', start, lambda data:
+                     b'port 2 connected (speed 4 = super)' in data and
+                     b'block devices refreshed (-0, +3) registry entries' in data and
+                     b'[USB] inventory changed: +1, -0 device(s)' in data)
+                names(b'sda', b'sdb', b'sdb1', b'sdb2', b'sdc', b'sdc1', b'sdc2')
+                shell('cat /mnt/probe.txt', disks['first'][1])
+                shell('mount /stable auto sdc1 rw', b'OK (fat32, rw)')
+                # Each connection retains the outcome of its own mount barrier.
+                output = shell('diag usb', b'[boot log sink]')
+                if output.count(b'last SYNCHRONIZE CACHE(10): OK') != 2:
+                    raise RuntimeError('missing successful flush status for one of the USB connections')
                 shell('cat /stable/probe.txt', disks['stable'][1])
+                shell('cp /stable/probe.txt /stable/canary.txt', b'Copied: /stable/probe.txt -> /stable/canary.txt')
+                shell('cat /stable/canary.txt', disks['stable'][1])
 
                 start = serial.stat().st_size
                 trace_start = trace.stat().st_size
@@ -128,6 +148,10 @@ def main():
                 wait('replace', start, lambda data: b'block devices refreshed (-0, +3)' in data)
                 shell('diag usb retry', b'xHCI counter(s) cleared')
                 names(b'sda', b'sdb', b'sdb1', b'sdb2', b'sdc', b'sdc1', b'sdc2')
+                output = shell('diag usb', b'[boot log sink]')
+                if (output.count(b'last SYNCHRONIZE CACHE(10): OK') != 1 or
+                        output.count(b'last SYNCHRONIZE CACHE(10): not tested') != 1):
+                    raise RuntimeError('replacement inherited the old connection flush status')
                 shell('cat /mnt/probe.txt', b'cat: /mnt/probe.txt: I/O error')
                 output = shell('umount /mnt', b'umount: /mnt: I/O error')
                 if b'Unmounted /mnt' in output:
@@ -139,6 +163,7 @@ def main():
                 shell('mount /mnt auto sdb1', b'OK (fat32, ro)')
                 shell('cat /mnt/probe.txt', disks['back'][1])
                 shell('cat /stable/probe.txt', disks['stable'][1])
+                shell('umount /stable', b'Unmounted /stable')
                 monitor('quit')
                 if qemu.wait(timeout=10) != 0:
                     raise RuntimeError(f'QEMU exit {qemu.returncode}')
@@ -146,11 +171,15 @@ def main():
                 if qemu.poll() is None:
                     qemu.kill()
 
+        persisted = subprocess.check_output(['mtype', '-i', f'{temp / "stable.img"}@@1048576', '::/CANARY.TXT'])
+        if persisted != disks['stable'][1] + b'\n':
+            raise RuntimeError(f'second disk write differs on host: {persisted!r}')
+
     events = trace.read_bytes()[trace_start:].decode()
     disabled = re.search(r'usb_xhci_slot_disable\b.*?slotid\s+(\d+)', events)
     if disabled is None or not re.search(rf'usb_xhci_slot_enable\b.*?slotid\s+{disabled[1]}\b', events[disabled.end():]):
         raise RuntimeError(f'missing Disable Slot and subsequent reuse of that slot in {trace}')
-    message = 'PASS: xHCI slot reuse, stale RW mount retained until warned forced detach, stable disk names and data'
+    message = 'PASS: second xHCI disk hotplug, USB HID, persisted write, slot reuse, stale mount and stable disk names/data'
     status.write_text(message + '\n')
     print(message)
 

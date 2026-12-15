@@ -441,7 +441,12 @@ fn select_volume(cancel: bool) -> Result<Attached, &'static str> {
         }
     }
     let boot_fs = window.open_selected(id)?;
-    boot_fs.validate_log_volume().map_err(|_| "cannot validate VIBRALOG cluster ownership")?;
+    boot_fs.validate_log_volume().map_err(|error| match error {
+        FsError::ResourceLimit => "cannot validate VIBRALOG cluster ownership (memory limit)",
+        FsError::Busy => "cannot validate VIBRALOG cluster ownership (device busy)",
+        _ => "cannot validate VIBRALOG cluster ownership (I/O or inconsistent FAT)",
+    })?;
+    boot_fs.check_write_barrier().map_err(|_| "VIBRALOG write barrier failed")?;
     let shell_fs = boot_fs.clone();
     let boot = prepare(boot_fs, LOG_FILE, false, saved.as_ref().map(|s| s.boot))
         .ok_or(if saved.is_some() { "cannot restore /VIBRA.LOG position" } else { "cannot prepare /VIBRA.LOG" })?;
