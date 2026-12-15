@@ -60,7 +60,8 @@ BOOT_ITERATIONS=10 python3 scripts/qemu-boot-matrix.py
 
 ## Boot log
 
-Serial log is the source of truth. Kernel also mirrors to
-`/var/log/boot.log` and to `/VIBRA.LOG` on a FAT32 volume labeled
-`VIBRALOG` (USB/SATA/NVMe/ATAPI). `scripts/read-boot-log.sh <device>`
-reads it without mounting.
+Сопоставляй serial и debugcon. По умолчанию журналы остаются в RamFS.
+Debug-образы передают `log=vibralog` и требуют единственный подходящий
+записываемый FAT32-том `VIBRALOG`. Сравни `make foreign-disk-test` с
+`make boot-log-test`. `scripts/read-boot-log.sh <image>` читает журнал
+без монтирования.

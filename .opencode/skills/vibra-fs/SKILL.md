@@ -40,6 +40,8 @@ ext4 rules:
 ## Tests
 
 ```sh
+make file-operations-test edit-test # VFS, FAT32, отказ и отмена
+make foreign-disk-test             # посторонние образы неизменны
 make fs-test          # FAT32/ext2/ext4/NTFS + MBR via serial
 make debug-image-test # 3-partition USB image, VIBRALOG write-back
 make iso-debug-test   # debug ISO as USB
@@ -53,4 +55,6 @@ make iso-debug-test   # debug ISO as USB
 `make usb-debug` → GPT: `VIBRA-ESP`, `VIBRA` (kernel), `VIBRALOG`.
 `make iso-debug` → hybrid ISO with appended `VIBRA` and `VIBRALOG`.
 Limine loads the kernel via `fslabel(VIBRA):/kernel.elf`.
-CD/DVD is read-only; the kernel logs a warning instead of pretending to write.
+Для debug нужен `log=vibralog`. CD/DVD доступен только для чтения.
+По умолчанию оба журнала остаются в RAM. В `fs/operations.rs` публикация
+замены происходит после полной записи. `create` не усекает существующий файл.

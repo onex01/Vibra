@@ -44,21 +44,24 @@ make check
 ./build.sh smoke
 ./build.sh fs-test
 ./build.sh vktst-test
+./build.sh foreign-disk-test
+./build.sh boot-log-test
+./build.sh usb-storage-test
 ./build.sh debug-image-test
 ./build.sh iso-debug-test
 ./build.sh iso-release
 
-# 3. commit and tag
-git add -A
-git commit -m "release: <VERSION>"
-git tag v<VERSION>
-git push origin main --tags
+# 3. Перед коммитом проверь состав, авторство из AGENTS.md и удалённую ветку.
+git diff --cached --check
+git ls-remote origin refs/heads/main 'refs/tags/v*'
 ```
 
 ## GitHub Actions
 
-`.github/workflows/release.yml` triggers on tag `v*` or manual dispatch with
-a `tag` input. It builds release/debug ISO, UEFI/USB images, tests debug
+`.github/workflows/release.yml` срабатывает также на push в `main` при
+отсутствии тега. Для промежуточного коммита используй `[skip release]`.
+Сверяй статус CI перед публикацией. Не отправляй все теги сразу.
+The workflow builds release/debug ISO, UEFI/USB images, tests debug
 images in QEMU, writes `dist/SHA256SUMS`, and publishes a GitHub Release
 with generated notes. `permissions: contents: write` is required.
 
