@@ -10,13 +10,14 @@ set -euo pipefail
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 log_dir="$repo_root/build"
 image="$log_dir/hdd.img"
+qemu="${QEMU:-qemu-system-x86_64}"
 usb_img="$log_dir/usb-storage-test.img"
 serial_log="$log_dir/qemu-usb-storage-test.log"
 hello="$log_dir/usb-storage-hello.txt"
 timeout_seconds="${USB_STORAGE_TEST_TIMEOUT:-120}"
 ready_timeout="${BOOT_READY_TIMEOUT:-60}"
 
-for tool in qemu-system-x86_64 mkfs.fat mcopy mtype mdir; do
+for tool in "$qemu" mkfs.fat mcopy mtype mdir cmp; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "missing required tool: $tool" >&2
         exit 127
@@ -35,6 +36,7 @@ dd if=/dev/zero of="$usb_img" bs=1M count=64 status=none
 mkfs.fat -F 32 -n VIBRADATA "$usb_img" >/dev/null
 printf 'hello from usb\n' > "$hello"
 mcopy -i "$usb_img" "$hello" ::/HELLO.TXT
+printf 'old file which must be replaced\n' | mcopy -i "$usb_img" - ::/COPY.TXT
 mdir -i "$usb_img" ::/ | sed 's/^/    /'
 
 qemu_key() {
@@ -45,7 +47,7 @@ qemu_key() {
         '.') echo "dot" ;;
         '/') echo "slash" ;;
         # Верхний регистр требует shift: иначе sendkey молча теряет символ.
-        [A-Z]) printf 'shift-%s\n' "$(printf '%s' "$1" | tr 'A-Z' 'a-z')" ;;
+        [A-Z]) printf 'shift-%s\n' "${1,,}" ;;
         *) echo "$1" ;;
     esac
 }
@@ -69,7 +71,7 @@ rm -f "$serial_log"
         sleep 1
     done
 
-    send_text "mount /mnt fat32 sdb rw"
+    send_text "mount /dev/sdb /mnt rw"
     send_text $'\n'
     sleep 2
     send_text "ls /mnt"
@@ -81,23 +83,32 @@ rm -f "$serial_log"
     send_text "cp /mnt/hello.txt /mnt/copy.txt"
     send_text $'\n'
     sleep 2
+    send_text "touch /mnt/copy.txt"
+    send_text $'\n'
+    sleep 1
+    send_text "cp /mnt/copy.txt /mnt/./copy.txt"
+    send_text $'\n'
+    sleep 1
     send_text "ls /mnt"
     send_text $'\n'
     sleep 1
     echo "quit"
 } | timeout --signal=TERM --kill-after=5s "${timeout_seconds}s" \
-    qemu-system-x86_64 \
+    "$qemu" \
     -m 256M \
     -serial "file:$serial_log" \
     -monitor stdio \
     -drive "if=pflash,format=raw,file=$repo_root/OVMF.fd,readonly=on" \
-    -drive "file=$image,format=raw" \
+    -drive "file=$image,format=raw,snapshot=on" \
     -M q35 \
     -display none \
     -no-reboot \
     -device nec-usb-xhci,id=xhci \
     -drive if=none,id=usbdisk,file="$usb_img",format=raw \
-    -device usb-storage,drive=usbdisk,bus=xhci.0 >/dev/null 2>"$log_dir/qemu-usb-storage-stderr.log" || true
+    -device usb-storage,drive=usbdisk,bus=xhci.0 >/dev/null 2>"$log_dir/qemu-usb-storage-stderr.log" || {
+        cat "$log_dir/qemu-usb-storage-stderr.log" >&2
+        exit 1
+    }
 
 if [[ -s "$log_dir/qemu-usb-storage-stderr.log" ]]; then
     echo "  qemu stderr:"
@@ -118,9 +129,11 @@ check_serial '\[USB-STORAGE\].*QEMU HARDDISK' 'xHCI enumerated USB mass storage'
 check_serial '\[BLK\] sdb' 'USB disk registered as sdb'
 check_serial 'hello from usb' 'cat /mnt/hello.txt returned file contents'
 check_serial 'Copied: /mnt/hello.txt -> /mnt/copy.txt' 'cp wrote into the mounted volume'
+check_serial 'Touched: /mnt/copy.txt' 'touch recognized an existing file'
+check_serial 'Error copying: Source and destination are the same file' 'self-copy refused'
 
 echo "==> Verifying write-back with mtools"
-if mtype -i "$usb_img" ::/COPY.TXT 2>/dev/null | grep -qa 'hello from usb'; then
+if mtype -i "$usb_img" ::/COPY.TXT | cmp - "$hello" && mtype -i "$usb_img" ::/HELLO.TXT | cmp - "$hello"; then
     echo "  ok: /COPY.TXT on the USB image contains the copied data"
 else
     echo "  FAIL: /COPY.TXT missing or wrong on the USB image" >&2

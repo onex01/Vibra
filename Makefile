@@ -180,12 +180,27 @@ iso-test: build
 shell-test: build
 	@QEMU="$(QEMU)" bash scripts/qemu-shell-test.sh
 
-# Локальный quality gate: обе сборки + бюджет предупреждений.
+.PHONY: host-test file-operations-test edit-test foreign-disk-test
+host-test:
+	@bash scripts/host-test.sh
+
+file-operations-test:
+	@bash scripts/host-test.sh --lib file_operations::
+
+edit-test:
+	@bash scripts/host-test.sh --test editor
+
+foreign-disk-test: build
+	@QEMU="$(QEMU)" python3 scripts/qemu-foreign-disk-test.py
+
+# Два dev-профиля с контролем предупреждений и настоящая release-сборка.
 check:
 	@$(MAKE) kernel
 	@$(MAKE) kernel SERIAL_DEBUG=0
+	@$(MAKE) kernel RELEASE=1 SERIAL_DEBUG=0
 	@python3 scripts/check-warning-budget.py
 	@$(MAKE) build-script-test
+	@$(MAKE) host-test
 
 # Локальная сборка релиза: все образы текущей версии, контрольные суммы,
 # манифест и текст описания релиза — в `dist/`. То же самое делает

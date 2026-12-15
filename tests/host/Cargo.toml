@@ -1,0 +1,16 @@
+[package]
+name = "vibra-host-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "lib.rs"
+doctest = false
+
+[dependencies]
+spin = "0.9.8"
+
+[[test]]
+name = "editor"
+path = "../editor.rs"

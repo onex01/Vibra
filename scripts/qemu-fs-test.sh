@@ -176,7 +176,7 @@ send_text() {
     -drive "file=$img_ntfs,format=raw" \
     -drive "file=$img_mbr,format=raw" \
     -M q35 \
-    -no-reboot || true
+    -no-reboot >/dev/null
 
 failed=0
 : > "$report"
@@ -211,8 +211,12 @@ check "hello from ntfs"
 check "MBR.TXT"
 check "hello from mbr partition"
 
-check "Unmounted /mnt"
-check "sync: done"
+if awk -f "$repo_root/scripts/check-remount.awk" "$log_file"; then
+    echo '  [ OK ] FAT32 read, sync, unmount, remount and read' | tee -a "$report"
+else
+    echo '  [FAIL] incomplete FAT32 remount sequence' | tee -a "$report" >&2
+    failed=1
+fi
 
 if grep -Fq "PANIC" "$log_file"; then
     echo "  [FAIL] kernel panic detected" | tee -a "$report" >&2

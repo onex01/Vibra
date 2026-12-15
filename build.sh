@@ -158,7 +158,11 @@ preflight() {
     local kind="${1:-}"
     missing=0
     need make "build orchestration"
-    need_rust
+    case "$kind" in
+        script) ;;
+        host) need cargo "host tests"; need rustc "host tests" ;;
+        *) need_rust ;;
+    esac
     require_packages "$kind"
     if [ "$missing" -ne 0 ]; then
         echo >&2
@@ -444,7 +448,11 @@ setup|setup|setup|
 build|build|build|
 build-release|run|build|RELEASE=1 SERIAL_DEBUG=0
 check|build|check|
-build-script-test|build|build-script-test|
+build-script-test|script|build-script-test|
+host-test|host|host-test|
+file-operations-test|host|file-operations-test|
+edit-test|host|edit-test|
+foreign-disk-test|run|foreign-disk-test|
 clean||clean|
 debug|run|run|
 release|run|run|RELEASE=1 SERIAL_DEBUG=0
@@ -510,6 +518,10 @@ run_command() {
     fi
     IFS='|' read -r _ kind make_target make_args <<<"$line"
 
+    if [ "$make_target" != "-" ] && [ "${DRY_RUN:-0}" = "1" ]; then
+        echo "make ${make_target}${make_args:+ $make_args}${*:+ $*}"
+        return 0
+    fi
     if ! preflight "$kind"; then
         return 1
     fi
@@ -522,14 +534,7 @@ run_command() {
 
     printf '\n%s==> %s%s\n' "$cyan" "$name" "$reset"
     # Extra make variables (RELEASE=1, SERIAL_MODE=...) come from the table.
-    # DRY_RUN=1 prints the resolved make command instead of running it; the
-    # project's own test script uses it to check that every command in the
-    # table maps to a real target.
     # shellcheck disable=SC2086
-    if [ "${DRY_RUN:-0}" = "1" ]; then
-        echo "make ${make_target}${make_args:+ $make_args}${*:+ $*}"
-        return 0
-    fi
     make $make_target $make_args "$@"
 }
 

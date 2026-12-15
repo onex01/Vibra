@@ -4,11 +4,31 @@
 `build/hdd.img` и `OVMF.fd`, поэтому сначала нужны `./build.sh setup` и
 `make build` (или `./build.sh build`).
 
+Хостовые тесты можно запускать до `setup`. `scripts/host-test.sh` вызывает
+Cargo для установленной архитектуры хоста вне действия `build-std` из
+`.cargo/config.toml`. Для локальной установки rustup в `.ci/` пригодится
+следующее окружение в Bash.
+
+```sh
+export CARGO_HOME="$PWD/.ci/cargo" RUSTUP_HOME="$PWD/.ci/rustup"
+export PATH="$CARGO_HOME/bin:/usr/sbin:/sbin:$PATH"
+make host-test
+```
+
+На стенде `tests/host/memdisk.rs` номера секторов для подмены ошибок чтения
+и записи заданы в единицах 512 Б. В `tests/editor.rs` команды получают ввод
+из очереди. Одинаковая проверка короткой записи из `fs/operations.rs`
+выполняется в обоих тестовых бинарниках.
+
 ## Быстрый набор
 
 | Команда | Что проверяет | Обязательные пакеты |
 |---|---|---|
-| `make check` | debug + no-default сборки и бюджет предупреждений | rustup/nightly, python3 |
+| `make check` | два варианта dev с бюджетом предупреждений, release без COM1, таблица команд и хостовые тесты | rustup/nightly, python3 |
+| `make host-test` | хостовые регрессии без загрузки QEMU и без образов | cargo, rustc |
+| `make edit-test` | редактор: лимиты, UTF-8, отмена, ошибки чтения и сохранения на FAT32 | cargo, rustc |
+| `make file-operations-test` | VFS, RamFS, синтетический FAT32 в памяти, отмена, ошибки записи, повторный `mv` | cargo, rustc |
+| `make foreign-disk-test` | три загрузки: чужие EFI и KERNEL.ELF, один VIBRALOG по умолчанию, два при явном разрешении; побайтовое сравнение после `sync` | qemu, python3, mtools, dosfstools |
 | `make smoke` | UEFI boot, маркеры boot-пути, prompt, heartbeat | qemu, mtools |
 | `make clock-test` | `date`, `uptime`, `diag timer`, `/proc/uptime`, `ls /` | qemu, mtools |
 | `make ramfs-test` | корневой RamFS: `ls`, запись, `hostname`, `/var/log/boot.log`, heap stress | qemu, mtools |
