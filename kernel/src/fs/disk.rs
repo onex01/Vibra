@@ -1,11 +1,9 @@
-// src/fs/disk.rs - Disk I/O interface for FAT32/EXT filesystems
-//
-// Реализует трейт DiskIo для чтения/записи секторов с диска.
-// Пока поддерживает только чтение через RAMFS-совместимый интерфейс.
-// Для FAT32/EXT2/3/4 потребуется реальный драйвер диска (ATA/IDE/SATA).
+// Блочный ввод-вывод и совместный доступ к диску из нескольких окон.
 
+use super::slot::IoSlot;
 use super::vfs::FsError;
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Счётчики блочного I/O для `top`/`df`: сколько байт реально прошло через
@@ -20,6 +18,52 @@ pub fn io_stats() -> (u64, u64) {
     )
 }
 
+/// Один экземпляр на регистрацию устройства. Клоны ссылаются на тот же
+/// драйвер. Геометрия относится к этой регистрации и доступна даже при I/O.
+#[derive(Clone)]
+pub struct SharedDisk {
+    device: Arc<IoSlot<Box<dyn DiskIo>>>,
+    sector_size: usize,
+    read_only: bool,
+}
+
+impl SharedDisk {
+    pub fn new(device: Box<dyn DiskIo>) -> Self {
+        Self {
+            sector_size: device.sector_size(),
+            read_only: device.is_read_only(),
+            device: Arc::new(IoSlot::new(device)),
+        }
+    }
+
+    pub fn same_device(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.device, &other.device)
+    }
+
+    pub fn id(&self) -> usize {
+        Arc::as_ptr(&self.device) as usize
+    }
+}
+
+impl DiskIo for SharedDisk {
+    fn volume_id(&self) -> Option<(usize, u64)> { Some((self.id(), 0)) }
+    fn sector_size(&self) -> usize { self.sector_size }
+    fn is_read_only(&self) -> bool { self.read_only }
+
+    fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), FsError> {
+        self.device.with(|disk| disk.read(sector, buf))
+    }
+
+    fn write(&mut self, sector: u64, buf: &[u8]) -> Result<(), FsError> {
+        if self.read_only { return Err(FsError::ReadOnly); }
+        self.device.with(|disk| disk.write(sector, buf))
+    }
+
+    fn read_lba(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), FsError> {
+        self.device.with(|disk| disk.read_lba(lba, buf))
+    }
+}
+
 /// Прозрачная обёртка, которая считает прочитанные/записанные байты.
 pub struct CountingDisk {
     inner: Box<dyn DiskIo>,
@@ -32,6 +76,10 @@ impl CountingDisk {
 }
 
 impl DiskIo for CountingDisk {
+    fn volume_id(&self) -> Option<(usize, u64)> {
+        self.inner.volume_id()
+    }
+
     fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), FsError> {
         let result = self.inner.read(sector, buf);
         if result.is_ok() {
@@ -71,6 +119,9 @@ pub const SECTOR_SIZE: usize = 512;
 
 /// Трейт для дискового ввода-вывода
 pub trait DiskIo: Send + Sync {
+    /// Только на время жизни окна. Один Arc устройства + начало в секторах по 512 Б.
+    fn volume_id(&self) -> Option<(usize, u64)> { None }
+
     /// Чтение сектора
     fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), FsError>;
     /// Запись сектора (опционально)

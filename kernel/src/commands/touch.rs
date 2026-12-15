@@ -8,8 +8,12 @@ pub fn run(args: &[&str], console: &mut Console) -> CmdResult {
         console.print_colored("Usage: touch <filename>\n", COLOR_RED);
         return CmdResult::Ok;
     };
-    match fs::create_file(name) {
-        Ok(_) => { console.print_colored("Created: ", COLOR_GREEN); console.print(name); console.put_char('\n'); }
+    match fs::touch_file(name) {
+        Ok(created) => {
+            console.print_colored(if created { "Created: " } else { "Touched: " }, COLOR_GREEN);
+            console.print(name);
+            console.put_char('\n');
+        }
         Err(e) => { console.print_colored("Error: ", COLOR_RED); console.print(&format!("{}", e)); console.put_char('\n'); }
     }
     CmdResult::Ok

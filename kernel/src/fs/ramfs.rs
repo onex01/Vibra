@@ -100,6 +100,43 @@ impl Default for RamFs {
     }
 }
 
+struct RamWrite {
+    fs: RamFs,
+    file: RamFsEntry,
+    replace: bool,
+}
+
+impl PendingWrite for RamWrite {
+    fn write(&mut self, data: &[u8]) -> Result<usize, FsError> {
+        self.file.data.try_reserve(data.len()).map_err(|_| FsError::DiskFull)?;
+        self.file.data.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn commit(mut self: Box<Self>) -> Result<(), FsError> {
+        let mut inner = self.fs.inner.lock();
+        let entries = &mut inner.entries;
+        self.file.modified = crate::timer::uptime_ms();
+        if let Some(old) = entries.iter_mut().find(|e| e.name == self.file.name) {
+            if old.file_type != FileType::File { return Err(FsError::IsADirectory); }
+            if !self.replace { return Err(FsError::AlreadyExists); }
+            self.file.created = old.created;
+            *old = self.file;
+        } else {
+            if !parent_exists(entries, &self.file.name) { return Err(FsError::NotFound); }
+            entries.try_reserve(1).map_err(|_| FsError::DiskFull)?;
+            entries.push(self.file);
+        }
+        Ok(())
+    }
+
+    fn abort(self: Box<Self>) -> Result<(), FsError> {
+        // Буфер принадлежит только этой операции, в entries его ещё нет.
+        drop(self);
+        Ok(())
+    }
+}
+
 impl FileSystem for RamFs {
     fn name(&self) -> &str {
         "ramfs"
@@ -161,6 +198,48 @@ impl FileSystem for RamFs {
             position: 0,
             writable: true,
         }))
+    }
+
+    fn volume_id(&self) -> Option<(usize, u64)> {
+        Some((Arc::as_ptr(&self.inner) as usize, 0))
+    }
+
+    fn stage(&self, path: &str, replace: bool) -> Result<Box<dyn PendingWrite>, FsError> {
+        let path = normalize_path(path);
+        let inner = self.inner.lock();
+        if !parent_exists(&inner.entries, &path) { return Err(FsError::NotFound); }
+        if let Some(entry) = inner.entries.iter().find(|e| e.name == path) {
+            if entry.file_type != FileType::File { return Err(FsError::IsADirectory); }
+            if !replace { return Err(FsError::AlreadyExists); }
+        }
+        Ok(Box::new(RamWrite { fs: self.clone(), file: RamFsEntry::new_file(&path), replace }))
+    }
+
+    fn rename(&mut self, source: &str, dest: &str) -> Result<(), FsError> {
+        let source = normalize_path(source);
+        let dest = normalize_path(dest);
+        let mut inner = self.inner.lock();
+        let entries = &mut inner.entries;
+        let src = entries.iter().position(|e| e.name == source).ok_or(FsError::NotFound)?;
+        if entries[src].file_type != FileType::File { return Err(FsError::IsADirectory); }
+        if source == dest { return Err(FsError::SameFile); }
+        if !parent_exists(entries, &dest) { return Err(FsError::NotFound); }
+        let dst = entries.iter().position(|e| e.name == dest);
+        if dst.is_some_and(|i| entries[i].file_type != FileType::File) {
+            return Err(FsError::IsADirectory);
+        }
+        // Под одним локом, без копирования содержимого и без промежуточного unlink.
+        entries[src].name = dest;
+        if let Some(i) = dst { entries.swap_remove(i); }
+        Ok(())
+    }
+
+    fn touch(&mut self, path: &str) -> Result<(), FsError> {
+        let mut inner = self.inner.lock();
+        let entry = inner.entries.iter_mut().find(|e| e.name == path).ok_or(FsError::NotFound)?;
+        if entry.file_type != FileType::File { return Err(FsError::IsADirectory); }
+        entry.modified = crate::timer::uptime_ms();
+        Ok(())
     }
 
     fn remove(&mut self, path: &str) -> Result<(), FsError> {
@@ -233,8 +312,9 @@ impl FileSystem for RamFs {
         let path = normalize_path(path);
         let inner = self.inner.lock();
 
-        if !inner.entries.iter().any(|e| e.name == path) {
-            return Err(FsError::NotFound);
+        let dir = inner.entries.iter().find(|e| e.name == path).ok_or(FsError::NotFound)?;
+        if dir.file_type != FileType::Directory {
+            return Err(FsError::NotADirectory);
         }
 
         let prefix = if path == "/" {
@@ -369,8 +449,10 @@ impl File for RamFsFile {
             .ok_or(FsError::NotFound)?;
 
         let pos = self.position as usize;
-        if pos + buf.len() > entry.data.len() {
-            entry.data.resize(pos + buf.len(), 0);
+        let end = pos.checked_add(buf.len()).ok_or(FsError::DiskFull)?;
+        if end > entry.data.len() {
+            entry.data.try_reserve(end - entry.data.len()).map_err(|_| FsError::DiskFull)?;
+            entry.data.resize(end, 0);
         }
         entry.data[pos..pos + buf.len()].copy_from_slice(buf);
         self.position += buf.len() as u64;

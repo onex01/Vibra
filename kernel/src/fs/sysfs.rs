@@ -93,7 +93,14 @@ impl FileSystem for SysFs {
     }
 
     fn stat(&self, path: &str) -> Result<FileMetadata, FsError> {
-        Ok(FileMetadata { name: String::from(path), file_type: FileType::File, size: 0, permissions: Permissions::new(0o444), uid: 0, gid: 0, created: 0, modified: 0 })
+        let dir = matches!(path.trim_start_matches('/'), "" | "kernel" | "devices" | "drivers" | "modules");
+        if !dir && !self.exists(path) { return Err(FsError::NotFound); }
+        Ok(FileMetadata {
+            name: String::from(path),
+            file_type: if dir { FileType::Directory } else { FileType::File },
+            permissions: Permissions::new(if dir { 0o555 } else { 0o444 }),
+            size: 0, uid: 0, gid: 0, created: 0, modified: 0,
+        })
     }
 }
 

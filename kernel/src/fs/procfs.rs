@@ -105,11 +105,13 @@ impl FileSystem for ProcFs {
     }
 
     fn stat(&self, path: &str) -> Result<FileMetadata, FsError> {
+        let root = path.trim_start_matches('/').is_empty();
+        if !root && !self.exists(path) { return Err(FsError::NotFound); }
         Ok(FileMetadata {
             name: String::from(path),
-            file_type: FileType::File,
+            file_type: if root { FileType::Directory } else { FileType::File },
             size: 0,
-            permissions: Permissions::new(0o444),
+            permissions: Permissions::new(if root { 0o555 } else { 0o444 }),
             uid: 0, gid: 0, created: 0, modified: 0,
         })
     }

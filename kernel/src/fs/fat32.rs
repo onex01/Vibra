@@ -17,9 +17,9 @@ use super::vfs::*;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec;
+use super::slot::IoSlot;
 use alloc::vec::Vec;
-use spin::Mutex;
+
 
 const SECTOR_SIZE: usize = 512;
 const FAT_EOC: u32 = 0x0FFF_FFFF;
@@ -150,26 +150,26 @@ pub struct Fat32Geo {
 
 impl Fat32Geo {
     pub fn cluster_to_sector(&self, cluster: u32) -> Option<u64> {
-        if cluster < 2 {
+        if cluster < 2 || cluster - 2 >= self.total_clusters {
             return None;
         }
         Some(self.data_start_sector + ((cluster - 2) as u64) * self.sectors_per_cluster as u64)
     }
 }
 
-fn read_sector(disk: &Mutex<Box<dyn DiskIo>>, sector: u64, buf: &mut [u8]) -> Result<(), FsError> {
-    disk.lock().read(sector, buf).map_err(|_| FsError::IoError)
+fn read_sector(disk: &IoSlot<Box<dyn DiskIo>>, sector: u64, buf: &mut [u8]) -> Result<(), FsError> {
+    disk.with(|d| d.read(sector, buf))
 }
 
-fn write_sector(disk: &Mutex<Box<dyn DiskIo>>, sector: u64, buf: &[u8]) -> Result<(), FsError> {
-    disk.lock().write(sector, buf).map_err(|_| FsError::IoError)
+fn write_sector(disk: &IoSlot<Box<dyn DiskIo>>, sector: u64, buf: &[u8]) -> Result<(), FsError> {
+    disk.with(|d| d.write(sector, buf))
 }
 
 // ==========================================
 // FAT: чтение/запись элементов
 // ==========================================
 
-fn fat_get(disk: &Mutex<Box<dyn DiskIo>>, geo: &Fat32Geo, cluster: u32) -> Result<u32, FsError> {
+fn fat_get(disk: &IoSlot<Box<dyn DiskIo>>, geo: &Fat32Geo, cluster: u32) -> Result<u32, FsError> {
     let offset = cluster as u64 * 4;
     let sector = geo.fat_start_sector + offset / SECTOR_SIZE as u64;
     let entry = (offset % SECTOR_SIZE as u64) as usize;
@@ -189,7 +189,7 @@ fn fat_get(disk: &Mutex<Box<dyn DiskIo>>, geo: &Fat32Geo, cluster: u32) -> Resul
 /// Если писать только в первую копию, Windows/chkdsk видят «грязный» том,
 /// а вторая копия остаётся с мусором.
 fn fat_set(
-    disk: &Mutex<Box<dyn DiskIo>>,
+    disk: &IoSlot<Box<dyn DiskIo>>,
     geo: &Fat32Geo,
     cluster: u32,
     value: u32,
@@ -221,7 +221,7 @@ fn is_end_of_chain(value: u32) -> bool {
 
 /// Цепочка кластеров файла (без служебных).
 pub fn chain(
-    disk: &Mutex<Box<dyn DiskIo>>,
+    disk: &IoSlot<Box<dyn DiskIo>>,
     geo: &Fat32Geo,
     start: u32,
 ) -> Result<Vec<u32>, FsError> {
@@ -231,40 +231,55 @@ pub fn chain(
     }
 
     let mut cluster = start;
-    let limit = geo.total_clusters as usize + 2;
-    while result.len() <= limit {
+    let limit = geo.total_clusters as usize;
+    while result.len() < limit {
+        geo.cluster_to_sector(cluster).ok_or(FsError::IoError)?;
+        result.try_reserve(1).map_err(|_| FsError::DiskFull)?;
         result.push(cluster);
         let next = fat_get(disk, geo, cluster)?;
-        if next < 2 || is_end_of_chain(next) {
-            break;
+        if is_end_of_chain(next) {
+            return Ok(result);
         }
         cluster = next;
     }
-    Ok(result)
+    Err(FsError::IoError)
 }
 
 /// Освобождает всю цепочку начиная с `start`.
-fn free_chain(disk: &Mutex<Box<dyn DiskIo>>, geo: &Fat32Geo, start: u32) -> Result<(), FsError> {
-    for cluster in chain(disk, geo, start)? {
+fn free_chain(disk: &IoSlot<Box<dyn DiskIo>>, geo: &Fat32Geo, start: u32) -> Result<(), FsError> {
+    // Не выделяем Vec размером со всю цепочку при удалении больших файлов.
+    if start == 0 { return Ok(()); }
+    let mut cluster = start;
+    for _ in 0..geo.total_clusters {
+        geo.cluster_to_sector(cluster).ok_or(FsError::IoError)?;
+        let next = fat_get(disk, geo, cluster)?;
+        if !is_end_of_chain(next) && geo.cluster_to_sector(next).is_none() {
+            return Err(FsError::IoError);
+        }
         fat_set(disk, geo, cluster, FAT_FREE)?;
+        let _ = update_fsinfo(disk, geo, cluster, true);
+        if is_end_of_chain(next) { return Ok(()); }
+        cluster = next;
     }
-    Ok(())
+    Err(FsError::IoError)
 }
 
 /// Выделяет свободный кластер и (опционально) привязывает его к `prev`.
 fn alloc_cluster(
-    disk: &Mutex<Box<dyn DiskIo>>,
+    disk: &IoSlot<Box<dyn DiskIo>>,
     geo: &Fat32Geo,
     prev: Option<u32>,
 ) -> Result<u32, FsError> {
     let end = geo.total_clusters + 2;
-    for cluster in 2..end {
+    // При последовательной записи продолжаем с соседа предыдущего кластера.
+    let first = prev.map_or(2, |p| p.saturating_add(1).min(end));
+    for cluster in (first..end).chain(2..first) {
         if fat_get(disk, geo, cluster)? == FAT_FREE {
             fat_set(disk, geo, cluster, FAT_EOC)?;
             if let Some(previous) = prev {
                 fat_set(disk, geo, previous, cluster)?;
             }
-            let _ = update_fsinfo(disk, geo, cluster);
+            let _ = update_fsinfo(disk, geo, cluster, false);
             return Ok(cluster);
         }
     }
@@ -274,9 +289,10 @@ fn alloc_cluster(
 /// FSInfo: подсказка ОС о числе свободных кластеров и следующем свободном.
 /// Ошибки игнорируются — это лишь оптимизация, том остаётся консистентным.
 fn update_fsinfo(
-    disk: &Mutex<Box<dyn DiskIo>>,
+    disk: &IoSlot<Box<dyn DiskIo>>,
     geo: &Fat32Geo,
     next_free: u32,
+    released: bool,
 ) -> Result<(), FsError> {
     if geo.fs_info_sector == 0 || geo.fs_info_sector == 0xFFFF {
         return Ok(());
@@ -291,43 +307,18 @@ fn update_fsinfo(
     }
 
     let free = u32::from_le_bytes([buf[488], buf[489], buf[490], buf[491]]);
-    if free != 0xFFFF_FFFF && free > 0 {
-        buf[488..492].copy_from_slice(&(free - 1).to_le_bytes());
+    if free != u32::MAX {
+        let adjusted = if released { free.saturating_add(1) } else { free.saturating_sub(1) };
+        buf[488..492].copy_from_slice(&adjusted.to_le_bytes());
     }
     buf[492..496].copy_from_slice(&next_free.to_le_bytes());
     write_sector(disk, geo.fs_info_sector as u64, &buf)
 }
 
-/// Читает всю цепочку файла в память (без учёта `file_size`).
-fn read_chain(
-    disk: &Mutex<Box<dyn DiskIo>>,
-    geo: &Fat32Geo,
-    start: u32,
-) -> Result<Vec<u8>, FsError> {
-    let clusters = chain(disk, geo, start)?;
-    let cluster_size = geo.cluster_size as usize;
-    let mut data = Vec::with_capacity(clusters.len() * cluster_size);
-    let mut buf = vec![0u8; cluster_size];
-
-    for cluster in clusters {
-        let sector = geo.cluster_to_sector(cluster).ok_or(FsError::InvalidPath)?;
-        for index in 0..geo.sectors_per_cluster as usize {
-            let begin = index * SECTOR_SIZE;
-            read_sector(
-                disk,
-                sector + index as u64,
-                &mut buf[begin..begin + SECTOR_SIZE],
-            )?;
-        }
-        data.extend_from_slice(&buf);
-    }
-    Ok(data)
-}
-
 /// Пишет `data` в кластер по внутреннему смещению (read-modify-write для
 /// частичных секторов).
 fn write_cluster_range(
-    disk: &Mutex<Box<dyn DiskIo>>,
+    disk: &IoSlot<Box<dyn DiskIo>>,
     geo: &Fat32Geo,
     cluster: u32,
     within: usize,
@@ -366,7 +357,7 @@ fn write_cluster_range(
 /// Цепочка продлевается аллокацией кластеров; `*start` обновляется, если файл
 /// был пустым. Возвращает новый размер файла (offset + data.len()).
 pub fn write_range(
-    disk: &Mutex<Box<dyn DiskIo>>,
+    disk: &IoSlot<Box<dyn DiskIo>>,
     geo: &Fat32Geo,
     start: &mut u32,
     offset: u64,
@@ -426,7 +417,8 @@ pub fn write_range(
 /// `first_cluster`/`file_size` без повторного поиска.
 #[derive(Clone, Copy)]
 pub struct DirSlot {
-    pub entry: FatDirEntry,
+    entry: FatDirEntry,
+    has_lfn: bool,
     pub sector: u64,
     pub offset: usize,
 }
@@ -440,7 +432,7 @@ fn entry_bytes(entry: &FatDirEntry) -> [u8; 32] {
 /// Поддержаны LFN (Long File Name): цепочка записей с атрибутом 0x0F идёт
 /// перед 8.3-записью в обратном порядке.
 fn read_dir(
-    disk: &Mutex<Box<dyn DiskIo>>,
+    disk: &IoSlot<Box<dyn DiskIo>>,
     geo: &Fat32Geo,
     dir_cluster: u32,
 ) -> Result<Vec<(DirSlot, String)>, FsError> {
@@ -485,6 +477,7 @@ fn read_dir(
                     continue;
                 }
 
+                let has_lfn = !lfn.is_empty();
                 let name = if lfn.is_empty() {
                     entry.get_name()
                 } else {
@@ -508,7 +501,7 @@ fn read_dir(
 
                 // 0x08 = volume label: в листинг не попадает.
                 if entry.attributes & FatDirEntry::ATTR_VOLUME_ID == 0 {
-                    result.push((DirSlot { entry, sector, offset }, name));
+                    result.push((DirSlot { entry, sector, offset, has_lfn }, name));
                 }
             }
         }
@@ -517,13 +510,14 @@ fn read_dir(
 }
 
 fn find_in_dir(
-    disk: &Mutex<Box<dyn DiskIo>>,
+    disk: &IoSlot<Box<dyn DiskIo>>,
     geo: &Fat32Geo,
     dir_cluster: u32,
     name: &str,
 ) -> Result<Option<DirSlot>, FsError> {
+    let short = to_83(name);
     for (slot, entry_name) in read_dir(disk, geo, dir_cluster)? {
-        if entry_name.eq_ignore_ascii_case(name) {
+        if entry_name.eq_ignore_ascii_case(name) || Some(slot.entry.name) == short {
             return Ok(Some(slot));
         }
     }
@@ -532,7 +526,7 @@ fn find_in_dir(
 
 /// Ищет путь и возвращает запись с адресом. `/` возвращает корень.
 fn find_path(
-    disk: &Mutex<Box<dyn DiskIo>>,
+    disk: &IoSlot<Box<dyn DiskIo>>,
     geo: &Fat32Geo,
     path: &str,
 ) -> Result<Option<DirSlot>, FsError> {
@@ -553,6 +547,7 @@ fn find_path(
                 first_cluster_low: (geo.root_cluster & 0xFFFF) as u16,
                 file_size: 0,
             },
+            has_lfn: false,
             sector: 0,
             offset: 0,
         }));
@@ -576,7 +571,7 @@ fn find_path(
 
 /// Кластер каталога, в котором лежит `path`, и имя файла (для создания).
 fn parent_cluster(
-    disk: &Mutex<Box<dyn DiskIo>>,
+    disk: &IoSlot<Box<dyn DiskIo>>,
     geo: &Fat32Geo,
     path: &str,
 ) -> Result<(u32, String), FsError> {
@@ -600,6 +595,7 @@ fn parent_cluster(
 
 /// Преобразование имени в 8.3 (верхний регистр, выравнивание пробелами).
 fn to_83(name: &str) -> Option<[u8; 11]> {
+    if name.ends_with('.') { return None; }
     let upper = name.to_ascii_uppercase();
     let (base, ext) = match upper.rfind('.') {
         Some(position) => (&upper[..position], &upper[position + 1..]),
@@ -644,27 +640,29 @@ fn dos_now() -> (u16, u16) {
 
 /// Обновляет `first_cluster`/`file_size` записи каталога.
 fn set_entry(
-    disk: &Mutex<Box<dyn DiskIo>>,
+    disk: &IoSlot<Box<dyn DiskIo>>,
     slot: &DirSlot,
     cluster: u32,
     size: u32,
 ) -> Result<(), FsError> {
     let mut buf = [0u8; SECTOR_SIZE];
     read_sector(disk, slot.sector, &mut buf)?;
-    let mut entry: FatDirEntry =
-        unsafe { core::ptr::read(buf[slot.offset..].as_ptr() as *const FatDirEntry) };
-    entry.set_cluster(cluster);
-    entry.file_size = size;
+    let entry = &mut buf[slot.offset..slot.offset + 32];
+    if entry[..11] != slot.entry.name || entry[11] & 0x19 != 0 {
+        return Err(FsError::Busy);
+    }
+    entry[20..22].copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());
+    entry[26..28].copy_from_slice(&(cluster as u16).to_le_bytes());
+    entry[28..32].copy_from_slice(&size.to_le_bytes());
     let (date, time) = dos_now();
-    entry.write_date = date;
-    entry.write_time = time;
-    buf[slot.offset..slot.offset + 32].copy_from_slice(&entry_bytes(&entry));
+    entry[24..26].copy_from_slice(&date.to_le_bytes());
+    entry[22..24].copy_from_slice(&time.to_le_bytes());
     write_sector(disk, slot.sector, &buf)
 }
 
 /// Находит свободный слот в каталоге; при необходимости добавляет кластер.
 fn find_free_slot(
-    disk: &Mutex<Box<dyn DiskIo>>,
+    disk: &IoSlot<Box<dyn DiskIo>>,
     geo: &Fat32Geo,
     dir_cluster: u32,
 ) -> Result<(u64, usize), FsError> {
@@ -696,8 +694,11 @@ fn find_free_slot(
 }
 
 /// FAT32-том: геометрия + диск. Один экземпляр на монтирование.
+#[derive(Clone)]
 pub struct Fat32Fs {
-    disk: Arc<Mutex<Box<dyn DiskIo>>>,
+    id: Option<(usize, u64)>,
+    device_ro: bool,
+    disk: Arc<IoSlot<Box<dyn DiskIo>>>,
     geo: Fat32Geo,
     mounted: bool,
     read_only: bool,
@@ -711,11 +712,14 @@ impl Fat32Fs {
 
     /// Чтение и запись. Включается явно (boot-log, тестовые образы).
     pub fn new_rw(disk: Box<dyn DiskIo>) -> Result<Self, FsError> {
+        if disk.is_read_only() { return Err(FsError::ReadOnly); }
         Self::with_mode(disk, false)
     }
 
     fn with_mode(disk: Box<dyn DiskIo>, read_only: bool) -> Result<Self, FsError> {
-        let shared = Arc::new(Mutex::new(disk));
+        let id = disk.volume_id();
+        let device_ro = disk.is_read_only();
+        let shared = Arc::new(IoSlot::new(disk));
 
         let mut buf = [0u8; SECTOR_SIZE];
         read_sector(&shared, 0, &mut buf)?;
@@ -770,18 +774,21 @@ impl Fat32Fs {
         .checked_mul(sector_shift)
         .ok_or(FsError::InvalidPath)?;
         let data_sectors = total_sectors.saturating_sub(data_start);
-        let total_clusters = (data_sectors / spc_512) as u32;
-        if total_clusters < 2 {
+        let total_clusters = u32::try_from(data_sectors / spc_512).map_err(|_| FsError::InvalidPath)?;
+        if total_clusters < 2 || total_clusters > 0x0fff_ffed
+            || fat_size > u32::MAX as u64 || (total_clusters as u64 + 2) * 4 > fat_size * 512
+            || boot.root_cluster < 2 || boot.root_cluster - 2 >= total_clusters {
             return Err(FsError::InvalidPath);
         }
 
         let fs_info_sector = (boot.fs_info_sector as u64)
             .checked_mul(sector_shift)
-            .filter(|v| *v <= u16::MAX as u64)
+            .filter(|v| *v <= u16::MAX as u64 && *v < fat_start)
             .map(|v| v as u16)
             .unwrap_or(0);
 
         Ok(Self {
+            id, device_ro,
             disk: shared,
             geo: Fat32Geo {
                 fat_start_sector: fat_start,
@@ -796,7 +803,7 @@ impl Fat32Fs {
                 volume_label: boot.volume_label,
             },
             mounted: false,
-            read_only,
+            read_only: read_only || device_ro,
         })
     }
 
@@ -804,13 +811,12 @@ impl Fat32Fs {
         &self.geo
     }
 
-    /// Метка тома из BPB (11 байт, выровнена пробелами).
-    /// Физический носитель только для чтения (CD/DVD). FAT32-слой может
-    /// быть открыт rw, но запись всё равно невозможна.
+    /// Физический носитель только для чтения (CD/DVD).
     pub fn device_is_read_only(&self) -> bool {
-        self.disk.lock().is_read_only()
+        self.device_ro
     }
 
+    /// Метка тома из BPB (11 байт, выровнена пробелами).
     pub fn label(&self) -> [u8; 11] {
         self.geo.volume_label
     }
@@ -870,46 +876,134 @@ impl Fat32Fs {
         if !slot.entry.is_file() {
             return Err(FsError::IsADirectory);
         }
-        free_chain(&self.disk, &self.geo, slot.entry.get_cluster())?;
-        set_entry(&self.disk, &slot, 0, 0)
+        if slot.entry.attributes & 1 != 0 { return Err(FsError::ReadOnly); }
+        set_entry(&self.disk, &slot, 0, 0)?;
+        self.reclaim(slot.entry.get_cluster())
+    }
+
+    fn reclaim(&self, start: u32) -> Result<(), FsError> {
+        free_chain(&self.disk, &self.geo, start).map_err(|_| FsError::CleanupFailed)
     }
 }
 
-/// FAT32 файл. Данные держатся в памяти (как и раньше), но запись идёт
-/// сквозь на диск: `write` обновляет и кэш, и цепочку кластеров.
+/// До публикации новая цепочка не связана с записью каталога.
+struct FatWrite {
+    fs: Fat32Fs,
+    path: String,
+    old: Option<DirSlot>,
+    start: u32,
+    size: u32,
+}
+
+impl FatWrite {
+    fn prepare(&self) -> Result<(u64, [u8; SECTOR_SIZE]), FsError> {
+        let fs = &self.fs;
+        let (date, time) = dos_now();
+        let (sector, offset, mut entry) = match (self.old, fs.lookup(&self.path)?) {
+            (Some(old), Some((_, _, current))) if old.sector == current.sector
+                && old.offset == current.offset && entry_bytes(&old.entry) == entry_bytes(&current.entry) => {
+                (old.sector, old.offset, old.entry)
+            }
+            (None, None) => {
+                let (dir, name) = parent_cluster(&fs.disk, &fs.geo, &self.path)?;
+                let name = to_83(&name).ok_or(FsError::NotSupported)?;
+                let (sector, offset) = find_free_slot(&fs.disk, &fs.geo, dir)?;
+                (sector, offset, FatDirEntry {
+                    name, attributes: 0x20, reserved: 0, creation_time_tenths: 0,
+                    creation_time: time, creation_date: date, last_access_date: date,
+                    first_cluster_high: 0, first_cluster_low: 0, write_time: time,
+                    write_date: date, file_size: 0,
+                })
+            }
+            (None, Some(_)) => return Err(FsError::AlreadyExists),
+            _ => return Err(FsError::Busy),
+        };
+        let mut buf = [0; SECTOR_SIZE];
+        read_sector(&fs.disk, sector, &mut buf)?;
+        let record = &mut buf[offset..offset + 32];
+        if let Some(old) = self.old {
+            if record != entry_bytes(&old.entry) { return Err(FsError::Busy); }
+        } else if !matches!(record[0], 0 | 0xe5) { return Err(FsError::Busy); }
+        entry.set_cluster(self.start);
+        entry.file_size = self.size;
+        entry.write_date = date;
+        entry.write_time = time;
+        record.copy_from_slice(&entry_bytes(&entry));
+        Ok((sector, buf))
+    }
+}
+
+impl PendingWrite for FatWrite {
+    fn write(&mut self, data: &[u8]) -> Result<usize, FsError> {
+        if data.len() > (u32::MAX - self.size) as usize { return Err(FsError::DiskFull); }
+        self.fs.write_at(&mut self.start, self.size as u64, data)?;
+        self.size += data.len() as u32;
+        Ok(data.len())
+    }
+
+    fn abort(self: Box<Self>) -> Result<(), FsError> {
+        free_chain(&self.fs.disk, &self.fs.geo, self.start)
+    }
+
+    fn commit(self: Box<Self>) -> Result<(), FsError> {
+        let (sector, buf) = match self.prepare() {
+            Ok(pair) => pair,
+            Err(e) => { self.abort()?; return Err(e); }
+        };
+        // При ошибке устройства неизвестно, дошёл ли сектор до носителя.
+        // В этом случае не освобождаем ни одну из двух цепочек вслепую.
+        write_sector(&self.fs.disk, sector, &buf)?;
+        if let Some(old) = self.old { self.fs.reclaim(old.entry.get_cluster())?; }
+        Ok(())
+    }
+}
+
+/// Последовательное чтение держит только текущий кластер и сектор.
 pub struct Fat32File {
-    disk: Arc<Mutex<Box<dyn DiskIo>>>,
+    disk: Arc<IoSlot<Box<dyn DiskIo>>>,
     geo: Fat32Geo,
     slot: DirSlot,
     start_cluster: u32,
     size: u64,
     position: u64,
-    data: Vec<u8>,
+    cursor: (u64, u32),
     read_only: bool,
 }
 
 impl File for Fat32File {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, FsError> {
-        let pos = self.position as usize;
-        if pos >= self.data.len() {
-            return Ok(0);
+        let len = buf.len().min(self.size.saturating_sub(self.position) as usize);
+        let mut done = 0;
+        while done < len {
+            let pos = self.position + done as u64;
+            let index = pos / self.geo.cluster_size as u64;
+            if index >= self.geo.total_clusters as u64 { return Err(FsError::IoError); }
+            if index < self.cursor.0 { self.cursor = (0, self.start_cluster); }
+            while self.cursor.0 < index {
+                self.geo.cluster_to_sector(self.cursor.1).ok_or(FsError::IoError)?;
+                let next = fat_get(&self.disk, &self.geo, self.cursor.1)?;
+                self.cursor = (self.cursor.0 + 1, next);
+            }
+            let base = self.geo.cluster_to_sector(self.cursor.1).ok_or(FsError::IoError)?;
+            let offset = pos as usize % self.geo.cluster_size as usize;
+            let mut sector = [0; SECTOR_SIZE];
+            read_sector(&self.disk, base + (offset / SECTOR_SIZE) as u64, &mut sector)?;
+            let start = offset % SECTOR_SIZE;
+            let n = (len - done).min(SECTOR_SIZE - start);
+            buf[done..done+n].copy_from_slice(&sector[start..start+n]);
+            done += n;
         }
-        let to_read = buf.len().min(self.data.len() - pos);
-        buf[..to_read].copy_from_slice(&self.data[pos..pos + to_read]);
-        self.position += to_read as u64;
-        Ok(to_read)
+        self.position += done as u64;
+        Ok(done)
     }
 
     fn write(&mut self, buf: &[u8]) -> Result<usize, FsError> {
         if self.read_only {
             return Err(FsError::ReadOnly);
         }
-        let end = self.position as usize + buf.len();
-        if end > self.data.len() {
-            self.data.resize(end, 0);
+        if self.position > self.size || buf.len() as u64 > u32::MAX as u64 - self.position {
+            return Err(FsError::InvalidPath);
         }
-        self.data[self.position as usize..end].copy_from_slice(buf);
-
         let new_end = write_range(
             &self.disk,
             &self.geo,
@@ -917,29 +1011,21 @@ impl File for Fat32File {
             self.position,
             buf,
         )?;
-        if new_end > self.size {
-            self.size = new_end;
-        }
-        set_entry(
-            &self.disk,
-            &self.slot,
-            self.start_cluster,
-            self.size.min(u32::MAX as u64) as u32,
-        )?;
-        self.position += buf.len() as u64;
+        let size = self.size.max(new_end);
+        set_entry(&self.disk, &self.slot, self.start_cluster, size as u32)?;
+        self.cursor = (0, self.start_cluster);
+        self.size = size;
+        self.position = new_end;
         Ok(buf.len())
     }
 
     fn seek(&mut self, pos: SeekFrom) -> Result<u64, FsError> {
         let new = match pos {
-            SeekFrom::Start(o) => o as i64,
-            SeekFrom::Current(o) => self.position as i64 + o,
-            SeekFrom::End(o) => self.data.len() as i64 + o,
-        };
-        if new < 0 {
-            return Err(FsError::InvalidPath);
-        }
-        self.position = new as u64;
+            SeekFrom::Start(o) => Some(o),
+            SeekFrom::Current(o) => self.position.checked_add_signed(o),
+            SeekFrom::End(o) => self.size.checked_add_signed(o),
+        }.ok_or(FsError::InvalidPath)?;
+        self.position = new;
         Ok(self.position)
     }
 
@@ -948,7 +1034,7 @@ impl File for Fat32File {
     }
 
     fn size(&self) -> usize {
-        self.data.len()
+        self.size as usize
     }
 }
 
@@ -980,8 +1066,6 @@ impl FileSystem for Fat32Fs {
 
         let start_cluster = slot.entry.get_cluster();
         let size = slot.entry.file_size as usize;
-        let mut data = read_chain(&self.disk, &self.geo, start_cluster)?;
-        data.truncate(size.min(data.len()));
 
         Ok(Box::new(Fat32File {
             disk: self.disk.clone(),
@@ -990,8 +1074,8 @@ impl FileSystem for Fat32Fs {
             start_cluster,
             size: size as u64,
             position: 0,
-            data,
-            read_only: self.read_only,
+            cursor: (0, start_cluster),
+            read_only: self.read_only || slot.entry.attributes & 1 != 0,
         }))
     }
 
@@ -999,58 +1083,54 @@ impl FileSystem for Fat32Fs {
         if self.read_only {
             return Err(FsError::ReadOnly);
         }
-        let (dir_cluster, name) = parent_cluster(&self.disk, &self.geo, path)?;
-        let name83 = to_83(&name).ok_or(FsError::NotSupported)?;
+        self.stage(path, false)?.commit()?;
+        self.open(path)
+    }
 
-        let slot = match find_in_dir(&self.disk, &self.geo, dir_cluster, &name)? {
-            Some(slot) => {
-                if slot.entry.is_directory() {
-                    return Err(FsError::IsADirectory);
-                }
-                // Пересоздание: освобождаем старую цепочку и обнуляем запись.
-                free_chain(&self.disk, &self.geo, slot.entry.get_cluster())?;
-                set_entry(&self.disk, &slot, 0, 0)?;
-                slot
-            }
-            None => {
-                let (sector, offset) = find_free_slot(&self.disk, &self.geo, dir_cluster)?;
-                let (date, time) = dos_now();
-                let entry = FatDirEntry {
-                    name: name83,
-                    attributes: 0x20, // archive
-                    reserved: 0,
-                    creation_time_tenths: 0,
-                    creation_time: time,
-                    creation_date: date,
-                    last_access_date: date,
-                    first_cluster_high: 0,
-                    write_time: time,
-                    write_date: date,
-                    first_cluster_low: 0,
-                    file_size: 0,
-                };
-                let mut buf = [0u8; SECTOR_SIZE];
-                read_sector(&self.disk, sector, &mut buf)?;
-                buf[offset..offset + 32].copy_from_slice(&entry_bytes(&entry));
-                write_sector(&self.disk, sector, &buf)?;
-                DirSlot {
-                    entry,
-                    sector,
-                    offset,
-                }
-            }
-        };
+    fn volume_id(&self) -> Option<(usize, u64)> { self.id }
 
-        Ok(Box::new(Fat32File {
-            disk: self.disk.clone(),
-            geo: self.geo,
-            slot,
-            start_cluster: 0,
-            size: 0,
-            position: 0,
-            data: Vec::new(),
-            read_only: false,
+    fn same_file(&self, source: &str, dest: &str) -> Result<bool, FsError> {
+        if source.eq_ignore_ascii_case(dest) { return Ok(true); }
+        let Some(a) = self.lookup(source)? else { return Err(FsError::NotFound); };
+        Ok(self.lookup(dest)?.is_some_and(|b| (a.2.sector, a.2.offset) == (b.2.sector, b.2.offset)))
+    }
+
+    fn touch(&mut self, path: &str) -> Result<(), FsError> {
+        if self.read_only { return Err(FsError::ReadOnly); }
+        let (start, size, slot) = self.lookup(path)?.ok_or(FsError::NotFound)?;
+        if slot.entry.attributes & 1 != 0 { return Err(FsError::ReadOnly); }
+        set_entry(&self.disk, &slot, start, size)
+    }
+
+    fn stage(&self, path: &str, replace: bool) -> Result<Box<dyn PendingWrite>, FsError> {
+        if self.read_only { return Err(FsError::ReadOnly); }
+        let old = self.lookup(path)?;
+        if let Some((_, _, slot)) = old {
+            if !replace { return Err(FsError::AlreadyExists); }
+            if slot.entry.attributes & 1 != 0 { return Err(FsError::ReadOnly); }
+        } else {
+            let (_, name) = parent_cluster(&self.disk, &self.geo, path)?;
+            to_83(&name).ok_or(FsError::NotSupported)?;
+        }
+        Ok(Box::new(FatWrite {
+            fs: self.clone(), path: String::from(path), old: old.map(|v| v.2), start: 0, size: 0,
         }))
+    }
+
+    fn rename(&mut self, source: &str, dest: &str) -> Result<(), FsError> {
+        if self.read_only { return Err(FsError::ReadOnly); }
+        let (_, _, slot) = self.lookup(source)?.ok_or(FsError::NotFound)?;
+        if slot.entry.attributes & 1 != 0 { return Err(FsError::ReadOnly); }
+        if self.lookup(dest)?.is_some() { return Err(FsError::AlreadyExists); }
+        let (from, _) = parent_cluster(&self.disk, &self.geo, source)?;
+        let (to, name) = parent_cluster(&self.disk, &self.geo, dest)?;
+        // Только переименование в одном каталоге без изменения LFN-цепочки.
+        if from != to || slot.has_lfn { return Err(FsError::NotSupported); }
+        let name = to_83(&name).ok_or(FsError::NotSupported)?;
+        let mut buf = [0; SECTOR_SIZE];
+        read_sector(&self.disk, slot.sector, &mut buf)?;
+        buf[slot.offset..slot.offset + 11].copy_from_slice(&name);
+        write_sector(&self.disk, slot.sector, &buf)
     }
 
     fn remove(&mut self, path: &str) -> Result<(), FsError> {
@@ -1064,13 +1144,14 @@ impl FileSystem for Fat32Fs {
             return Err(FsError::IsADirectory);
         }
 
-        free_chain(&self.disk, &self.geo, slot.entry.get_cluster())?;
-
+        if slot.has_lfn { return Err(FsError::NotSupported); }
+        if slot.entry.attributes & 1 != 0 { return Err(FsError::ReadOnly); }
         // 0xE5 = удалённая запись (имя сохраняется для восстановления).
         let mut buf = [0u8; SECTOR_SIZE];
         read_sector(&self.disk, slot.sector, &mut buf)?;
         buf[slot.offset] = 0xE5;
-        write_sector(&self.disk, slot.sector, &buf)
+        write_sector(&self.disk, slot.sector, &buf)?;
+        self.reclaim(slot.entry.get_cluster())
     }
 
     fn mkdir(&mut self, path: &str) -> Result<(), FsError> {
@@ -1171,13 +1252,13 @@ impl FileSystem for Fat32Fs {
             return Err(FsError::NotEmpty);
         }
 
-        free_chain(&self.disk, &self.geo, cluster)?;
-
+        if slot.has_lfn { return Err(FsError::NotSupported); }
         // 0xE5 = удалённая запись (имя сохраняется для восстановления).
         let mut buf = [0u8; SECTOR_SIZE];
         read_sector(&self.disk, slot.sector, &mut buf)?;
         buf[slot.offset] = 0xE5;
-        write_sector(&self.disk, slot.sector, &buf)
+        write_sector(&self.disk, slot.sector, &buf)?;
+        self.reclaim(slot.entry.get_cluster())
     }
 
     fn readdir(&mut self, path: &str) -> Result<Vec<DirEntry>, FsError> {

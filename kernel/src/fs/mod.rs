@@ -1,3 +1,6 @@
+mod slot;
+mod operations;
+pub use operations::*;
 pub mod vfs;
 pub mod mount;
 pub mod ramfs;
@@ -8,9 +11,12 @@ pub mod exfat;
 pub mod iso9660;
 pub mod disk;
 pub mod partition;
+#[cfg(not(test))]
 pub mod blockdev;
 pub mod disk_manager;
+#[cfg(not(test))]
 pub mod procfs;
+#[cfg(not(test))]
 pub mod sysfs;
 pub mod devtmpfs;
 
@@ -48,8 +54,9 @@ static DISK_MANAGER: Lazy<Mutex<DiskManager>> = Lazy::new(|| {
 });
 
 /// Инициализация файловой системы (вызывается из main.rs)
+#[cfg(not(test))]
 pub fn init_filesystem() {
-    let mut ramfs = ROOT_RAMFS.lock();
+    let mut ramfs = ROOT_RAMFS.lock().clone();
     ramfs.mount().ok();
 
     // Канонический набор каталогов. Раньше здесь был «отладочный» набор
@@ -115,29 +122,24 @@ pub fn init_filesystem() {
     // текст дублировал `mount` и мог разойтись с фактическим состоянием.
     write_fstab(&mut ramfs);
 
-    // / — root ramfs
-    // (уже смонтирован через LEGACY_RAMFS)
-
     // Принудительная инициализация Lazy
     Lazy::force(&VFS_MANAGER);
     Lazy::force(&DISK_MANAGER);
 
     // Блочные устройства: SATA-диски + таблицы разделов (MBR/GPT).
     // Вызывается после drivers::init(), поэтому AHCI уже проинициализирован.
-    let found = {
-        let mut mgr = DISK_MANAGER.lock();
-        blockdev::probe(&mut mgr)
-    };
+    let mut mgr = DiskManager::new();
+    let found = blockdev::probe(&mut mgr);
+    *DISK_MANAGER.lock() = mgr;
     if found > 0 {
         crate::println!("[FS] block devices registered: {}", found);
     }
 }
 
 /// Пересобрать `/cfg/fstab` из текущей таблицы монтирования.
+#[cfg(not(test))]
 fn write_fstab(ramfs: &mut ramfs::RamFs) {
     let mut body = String::from("# mountpoint  filesystem\n");
-    // Корень — RamFS, смонтированный напрямую (в таблице VFS его нет).
-    body.push_str("/  ramfs  rw\n");
     for entry in list_mounts() {
         body.push_str(&entry);
         body.push('\n');
@@ -173,8 +175,11 @@ fn read_all(file: &mut dyn File) -> Result<Vec<u8>, FsError> {
         return Err(FsError::NotSupported);
     }
     let mut buf = alloc::vec![0u8; size];
-    if size > 0 {
-        file.read(&mut buf)?;
+    let mut done = 0;
+    while done < size {
+        let n = file.read(&mut buf[done..])?;
+        if n == 0 || n > size - done { return Err(FsError::IoError); }
+        done += n;
     }
     Ok(buf)
 }
@@ -216,55 +221,15 @@ pub fn resolve_path(base: &str, path: &str) -> String {
 }
 
 pub fn list_dir(path: &str) -> Vec<DirEntry> {
-    let resolved = resolve_path(&get_current_dir(), path);
-    let path = resolved.as_str();
-    // Сначала пробуем VFS (включая procfs/sysfs/devtmpfs).
-    match vfs_readdir(path) {
-        Ok(entries) => return entries,
-        Err(FsError::NotFound) => {}
-        Err(_) => return Vec::new(),
-    }
-
-    // Fallback: корневой RamFS, если путь не покрыт таблицей монтирования.
-    let mut ramfs = ROOT_RAMFS.lock();
-    if let Ok(entries) = ramfs.readdir(path) {
-        entries
-    } else {
-        Vec::new()
-    }
+    vfs_readdir(&resolve_path(&get_current_dir(), path)).unwrap_or_default()
 }
 
 pub fn create_file(name: &str) -> Result<(), FsError> {
-    let path = resolve_path(&get_current_dir(), name);
-
-    match vfs_create(&path) {
-        Ok(_) => Ok(()),
-        Err(FsError::NotFound) => {
-            let mut ramfs = ROOT_RAMFS.lock();
-            ramfs.create(&path)?;
-            Ok(())
-        }
-        Err(e) => Err(e),
-    }
+    vfs_create(&resolve_path(&get_current_dir(), name))?.close()
 }
 
-/// Открыть файл для чтения (VFS, затем корневой RamFS).
-///
-/// Нужен командам с потоковым чтением: `cat` читает кусками и не держит файл
-/// в памяти целиком.
 pub fn open_file(name: &str) -> Result<Box<dyn File>, FsError> {
-    let resolved = resolve_path(&get_current_dir(), name);
-    let path = resolved.as_str();
-
-    match vfs_open(path) {
-        Ok(file) => return Ok(file),
-        Err(FsError::NotFound) => {}
-        // Ошибку смонтированной ФС нельзя маскировать fallback-ом в ramfs.
-        Err(e) => return Err(e),
-    }
-
-    let ramfs = ROOT_RAMFS.lock();
-    ramfs.open(path)
+    vfs_open(&resolve_path(&get_current_dir(), name))
 }
 
 pub fn read_file(name: &str) -> Result<Vec<u8>, FsError> {
@@ -272,146 +237,26 @@ pub fn read_file(name: &str) -> Result<Vec<u8>, FsError> {
     read_all(file.as_mut())
 }
 
-/// Копирование файла потоком, без загрузки целиком в память.
-///
-/// Нужно для `cp`/`mv`: раньше они читали файл целиком, и копирование
-/// крупного лога на реальной машине исчерпывало кучу.
-pub fn copy_file(source: &str, dest: &str) -> Result<u64, FsError> {
-    let mut src = open_file(source)?;
-    let path = resolve_path(&get_current_dir(), dest);
-
-    let mut dst: Box<dyn File> = match vfs_create(&path) {
-        Ok(file) => file,
-        Err(FsError::NotFound) => {
-            let mut ramfs = ROOT_RAMFS.lock();
-            let _ = ramfs.remove(&path);
-            ramfs.create(&path)?
-        }
-        Err(e) => return Err(e),
-    };
-
-    const CHUNK: usize = 16 * 1024;
-    let mut buf = alloc::vec![0u8; CHUNK];
-    let mut total = 0u64;
-
-    loop {
-        if crate::poll_cancel() {
-            return Err(FsError::IoError);
-        }
-        let read = src.read(&mut buf)?;
-        if read == 0 {
-            break;
-        }
-        dst.write(&buf[..read])?;
-        total += read as u64;
-    }
-
-    Ok(total)
-}
-
-pub fn write_file(name: &str, data: &[u8]) -> Result<(), FsError> {
-    let path = resolve_path(&get_current_dir(), name);
-
-    // Перезаписываем: удаляем старый файл, если он есть. Ошибки чтения/удаления
-    // на read-only томе должны дойти до пользователя, а не осесть в ramfs.
-    match vfs_remove(&path) {
-        Ok(()) | Err(FsError::NotFound) => {}
-        Err(e) => return Err(e),
-    }
-
-    match vfs_create(&path) {
-        Ok(mut file) => {
-            file.write(data)?;
-            Ok(())
-        }
-        Err(FsError::NotFound) => {
-            let mut ramfs = ROOT_RAMFS.lock();
-            let _ = ramfs.remove(&path);
-            let mut file = ramfs.create(&path)?;
-            file.write(data)?;
-            Ok(())
-        }
-        Err(e) => Err(e),
-    }
-}
-
 pub fn create_dir(name: &str) -> Result<(), FsError> {
-    let path = resolve_path(&get_current_dir(), name);
-
-    // Сначала VFS: если путь попадает в смонтированный FAT32, каталог должен
-    // появиться именно там. Раньше вызов всегда уходил в LEGACY_RAMFS, и
-    // `mkdir /mnt/x` на диске не создавал ничего.
-    match vfs_mkdir(&path) {
-        Ok(()) => return Ok(()),
-        // Путь не принадлежит ни одной точке монтирования — это нормально
-        // для корневого RamFS.
-        Err(FsError::NotFound) => {}
-        // Том только для чтения или не умеет каталоги: пробовать RamFS
-        // бессмысленно, ошибка должна дойти до пользователя.
-        Err(e) => return Err(e),
-    }
-
-    let mut ramfs = ROOT_RAMFS.lock();
-    ramfs.mkdir(&path)
+    vfs_mkdir(&resolve_path(&get_current_dir(), name))
 }
 
-/// Удалить каталог (только пустой).
-///
-/// Отдельно от `remove_entry`, потому что `rmdir` не должен сносить файлы:
-/// иначе `rmdir file.txt` молча удалил бы файл.
 pub fn remove_dir(name: &str) -> Result<(), FsError> {
-    let path = resolve_path(&get_current_dir(), name);
-
-    match vfs_rmdir(&path) {
-        Ok(()) => return Ok(()),
-        Err(FsError::NotFound) => {}
-        Err(e) => return Err(e),
-    }
-
-    let mut ramfs = ROOT_RAMFS.lock();
-    ramfs.rmdir(&path)
+    vfs_rmdir(&resolve_path(&get_current_dir(), name))
 }
 
 pub fn remove_entry(name: &str) -> Result<(), FsError> {
     let path = resolve_path(&get_current_dir(), name);
-
-    // Файл или каталог на дисковом томе — через VFS.
     match vfs_remove(&path) {
-        Ok(()) => return Ok(()),
-        Err(FsError::NotFound) | Err(FsError::IsADirectory) => {}
-        Err(e) => return Err(e),
+        Err(FsError::IsADirectory) => vfs_rmdir(&path),
+        result => result,
     }
-    match vfs_rmdir(&path) {
-        Ok(()) => return Ok(()),
-        Err(FsError::NotFound) | Err(FsError::NotADirectory) => {}
-        Err(e) => return Err(e),
-    }
-
-    let mut ramfs = ROOT_RAMFS.lock();
-    // Пробуем удалить как файл, если не вышло - как директорию
-    if ramfs.remove(&path).is_err() {
-        ramfs.rmdir(&path)?;
-    }
-    Ok(())
 }
 
 pub fn dir_exists(path: &str) -> bool {
-    let full_path = resolve_path(&get_current_dir(), path);
-    let path = full_path.as_str();
-    // Сначала пробуем VFS
-    if vfs_exists(path) {
-        return true;
-    }
-
-    // Fallback: корневой RamFS.
-    let ramfs = ROOT_RAMFS.lock();
-    if let Ok(meta) = ramfs.stat(path) {
-        meta.file_type == FileType::Directory
-    } else {
-        false
-    }
+    vfs_stat(&resolve_path(&get_current_dir(), path))
+        .is_ok_and(|meta| meta.file_type == FileType::Directory)
 }
-
 
 // ==========================================
 // NEW API - Виртуальная файловая система
@@ -433,10 +278,6 @@ pub fn mount_fs(path: &str, fs: Box<dyn FileSystem>, readonly: bool) -> Result<(
 }
 
 /// Точка монтирования, в которую попадает `path` (самый длинный префикс).
-///
-/// `None` означает, что путь обслуживает не VFS, а legacy ramfs на `/`.
-/// Нужна вызывающему коду, чтобы отличить «здесь вообще нет ФС» от
-/// «ФС есть, но операция запрещена» — глотать второе нельзя.
 pub fn mount_point_of(path: &str) -> Option<String> {
     let mt = VFS_MANAGER.mount_table.lock();
     mt.find_fs(path).map(|(idx, _)| mt.get(idx).path.clone())
@@ -607,18 +448,13 @@ fn resolve_fs(path: &str) -> Result<(mount::FsHandle, String, bool), FsError> {
     let mount = mt.get(idx);
     let handle = mount.fs.clone();
     let readonly = mount.readonly;
-    let target = if relative_path.is_empty() {
-        String::from("/")
-    } else {
-        relative_path
-    };
-    Ok((handle, target, readonly))
+    Ok((handle, relative_path, readonly))
 }
 
 /// Попытаться найти и открыть файл через VFS.
 pub fn vfs_open(path: &str) -> Result<Box<dyn File>, FsError> {
     let (handle, target, readonly) = resolve_fs(path)?;
-    let file = handle.lock().open(&target)?;
+    let file = handle.with(|fs| fs.open(&target))?;
     if readonly {
         Ok(Box::new(vfs::ReadOnlyFile { inner: file }))
     } else {
@@ -632,15 +468,13 @@ pub fn vfs_create(path: &str) -> Result<Box<dyn File>, FsError> {
     if readonly {
         return Err(FsError::ReadOnly);
     }
-    let mut fs = handle.lock();
-    fs.create(&target)
+    handle.with(|fs| fs.create(&target))
 }
 
 /// Получить содержимое директории через VFS
 pub fn vfs_readdir(path: &str) -> Result<Vec<DirEntry>, FsError> {
     let (handle, target, _) = resolve_fs(path)?;
-    let mut fs = handle.lock();
-    fs.readdir(&target)
+    handle.with(|fs| fs.readdir(&target))
 }
 
 /// Попытаться создать каталог через VFS.
@@ -653,8 +487,7 @@ pub fn vfs_mkdir(path: &str) -> Result<(), FsError> {
     if readonly {
         return Err(FsError::ReadOnly);
     }
-    let mut fs = handle.lock();
-    fs.mkdir(&target)
+    handle.with(|fs| fs.mkdir(&target))
 }
 
 /// Удалить каталог через VFS.
@@ -663,8 +496,7 @@ pub fn vfs_rmdir(path: &str) -> Result<(), FsError> {
     if readonly {
         return Err(FsError::ReadOnly);
     }
-    let mut fs = handle.lock();
-    fs.rmdir(&target)
+    handle.with(|fs| fs.rmdir(&target))
 }
 
 /// Удалить файл через VFS.
@@ -673,31 +505,24 @@ pub fn vfs_remove(path: &str) -> Result<(), FsError> {
     if readonly {
         return Err(FsError::ReadOnly);
     }
-    let mut fs = handle.lock();
-    fs.remove(&target)
+    handle.with(|fs| fs.remove(&target))
 }
 
 /// Проверить существование файла через VFS
 pub fn vfs_exists(path: &str) -> bool {
-    if let Ok(meta) = vfs_stat(path) {
-        !meta.name.is_empty()
-    } else {
-        false
-    }
+    vfs_stat(path).is_ok()
 }
 
 /// Получить метаданные файла через VFS
 pub fn vfs_stat(path: &str) -> Result<FileMetadata, FsError> {
     let (handle, target, _) = resolve_fs(path)?;
-    let fs = handle.lock();
-    fs.stat(&target)
+    handle.with(|fs| fs.stat(&target))
 }
 
 /// Принудительно записать изменения ФС на носитель (если ФС это умеет).
 pub fn vfs_sync(path: &str) -> Result<(), FsError> {
     let (handle, target, _) = resolve_fs(path)?;
-    let mut fs = handle.lock();
-    fs.sync(&target)
+    handle.with(|fs| fs.sync(&target))
 }
 
 /// Размонтировать точку монтирования.

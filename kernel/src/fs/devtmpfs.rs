@@ -50,7 +50,14 @@ impl FileSystem for DevTmpFs {
     }
 
     fn stat(&self, path: &str) -> Result<FileMetadata, FsError> {
-        Ok(FileMetadata { name: String::from(path), file_type: FileType::Device, size: 0, permissions: Permissions::new(0o666), uid: 0, gid: 0, created: 0, modified: 0 })
+        let root = path.trim_start_matches('/').is_empty();
+        if !root && !self.exists(path) { return Err(FsError::NotFound); }
+        Ok(FileMetadata {
+            name: String::from(path),
+            file_type: if root { FileType::Directory } else { FileType::Device },
+            permissions: Permissions::new(if root { 0o555 } else { 0o666 }),
+            size: 0, uid: 0, gid: 0, created: 0, modified: 0,
+        })
     }
 }
 

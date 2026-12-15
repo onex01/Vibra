@@ -23,6 +23,10 @@ pub enum FsError {
     DiskFull,
     ReadOnly,
     NotSupported,
+    Busy,
+    SameFile,
+    Cancelled,
+    CleanupFailed,
 }
 
 impl fmt::Display for FsError {
@@ -39,6 +43,10 @@ impl fmt::Display for FsError {
             FsError::DiskFull => write!(f, "Disk full"),
             FsError::ReadOnly => write!(f, "Read-only file system"),
             FsError::NotSupported => write!(f, "Operation not supported"),
+            FsError::Busy => write!(f, "Resource busy"),
+            FsError::SameFile => write!(f, "Source and destination are the same file"),
+            FsError::Cancelled => write!(f, "Operation cancelled"),
+            FsError::CleanupFailed => write!(f, "Directory updated, failed to reclaim old clusters"),
         }
     }
 }
@@ -152,13 +160,35 @@ pub trait File: Send + Sync {
     fn close(self: Box<Self>) -> Result<(), FsError> { Ok(()) }
 }
 
+/// Запись вне каталога. До успешного commit исходная запись остаётся на месте.
+pub trait PendingWrite {
+    fn write(&mut self, data: &[u8]) -> Result<usize, FsError>;
+    fn commit(self: Box<Self>) -> Result<(), FsError>;
+    fn abort(self: Box<Self>) -> Result<(), FsError>;
+}
+
 /// Трейт для файловой системы
 pub trait FileSystem: Send + Sync {
     fn name(&self) -> &str;
     fn mount(&mut self) -> Result<(), FsError>;
     fn unmount(&mut self) -> Result<(), FsError>;
     fn open(&self, path: &str) -> Result<Box<dyn File>, FsError>;
+    /// Только создание нового файла. Существующее имя никогда не усекается.
     fn create(&mut self, path: &str) -> Result<Box<dyn File>, FsError>;
+    fn stage(&self, _path: &str, _replace: bool) -> Result<Box<dyn PendingWrite>, FsError> {
+        Err(FsError::NotSupported)
+    }
+    fn rename(&mut self, _source: &str, _dest: &str) -> Result<(), FsError> {
+        Err(FsError::NotSupported)
+    }
+    fn touch(&mut self, _path: &str) -> Result<(), FsError> {
+        Err(FsError::NotSupported)
+    }
+    /// Идентичность одного тома при нескольких монтированиях в этой загрузке.
+    fn volume_id(&self) -> Option<(usize, u64)> { None }
+    fn same_file(&self, source: &str, dest: &str) -> Result<bool, FsError> {
+        Ok(source == dest)
+    }
     fn remove(&mut self, path: &str) -> Result<(), FsError>;
     fn mkdir(&mut self, path: &str) -> Result<(), FsError>;
     fn rmdir(&mut self, path: &str) -> Result<(), FsError>;

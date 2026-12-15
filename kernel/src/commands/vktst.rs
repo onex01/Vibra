@@ -324,14 +324,15 @@ fn test_fs() -> TestResult {
     let proc_ok = crate::fs::read_file("/proc/uptime").is_ok();
 
     let probe = "/tmp/vktst-probe.txt";
-    let write_ok = crate::fs::write_file(probe, b"vktst\n").is_ok();
-    let read_ok = crate::fs::read_file(probe)
+    let write_ok = crate::fs::mount_point_of(probe).as_deref() == Some("/")
+        && crate::fs::write_new_file(probe, b"vktst\n").is_ok();
+    let read_ok = write_ok && crate::fs::read_file(probe)
         .map(|data| data == b"vktst\n")
         .unwrap_or(false);
-    let _ = crate::fs::remove_entry(probe);
+    let cleanup_ok = write_ok && crate::fs::remove_entry(probe).is_ok();
 
     let mounts = crate::fs::list_mounts();
-    let ok = has_proc && has_var && proc_ok && write_ok && read_ok;
+    let ok = has_proc && has_var && proc_ok && write_ok && read_ok && cleanup_ok;
 
     let mut result = TestResult::new("fs", ok)
         .line(format!("root entries: {}", root_entries.len()))
@@ -482,7 +483,8 @@ fn save_report(results: &[TestResult]) -> Option<String> {
     ));
 
     let path = format!("/var/log/vktst-{}.log", crate::timer::uptime_ms() / 1000);
-    crate::fs::write_file(&path, body.as_bytes()).ok()?;
+    if crate::fs::mount_point_of(&path).as_deref() != Some("/") { return None; }
+    crate::fs::write_new_file(&path, body.as_bytes()).ok()?;
     Some(path)
 }
 
