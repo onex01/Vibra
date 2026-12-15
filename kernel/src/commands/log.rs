@@ -6,8 +6,8 @@
 //     (prompt, команды, их вывод). Это «история терминала».
 //
 // На машине без COM-порта это единственный способ увидеть, что произошло.
-// На носитель оба лога пишутся инкрементально: VIBRA.LOG и SHELL.LOG на
-// разделе VIBRALOG либо на загрузочном томе.
+// `log=vibralog` разрешает инкрементальную запись в VIBRA.LOG и SHELL.LOG
+// на единственном подходящем томе. По умолчанию оба журнала остаются в ОЗУ.
 //
 // Подкоманды:
 //   log            — последние 40 строк boot-лога
@@ -143,7 +143,7 @@ fn flush(console: &mut Console) -> CmdResult {
         ));
     } else {
         console.print_colored("  volume: ", COLOR_YELLOW);
-        console.print("not attached (see `log scan`)\n");
+        console.print(&format!("not attached ({})\n", crate::boot_log::usb::reason()));
     }
 
     CmdResult::Ok
@@ -176,7 +176,11 @@ fn path(console: &mut Console) -> CmdResult {
         console.print_colored("boot : ", COLOR_GREEN);
         console.print(crate::boot_log::usb::LOG_FILE);
         console.print("\nshell: ");
-        console.print(crate::boot_log::usb::SHELL_FILE);
+        console.print(if crate::boot_log::usb::is_shell_attached() {
+            crate::boot_log::usb::SHELL_FILE
+        } else {
+            "RAM only"
+        });
         console.print("\n");
     } else {
         console.print_colored(
@@ -189,7 +193,7 @@ fn path(console: &mut Console) -> CmdResult {
 
 /// Какие тома видны и почему не подошли.
 fn scan(console: &mut Console) -> CmdResult {
-    console.print_colored("[LOG] scanning volumes\n", COLOR_CYAN);
+    console.print_colored("[LOG] scanning volumes (read-only)\n", COLOR_CYAN);
     for line in crate::boot_log::usb::scan() {
         console.print(&line);
         console.print("\n");
@@ -199,13 +203,23 @@ fn scan(console: &mut Console) -> CmdResult {
 
 /// Повторить поиск приёмника (флешку можно воткнуть после загрузки).
 fn attach(console: &mut Console) -> CmdResult {
+    let mode = crate::boot_log::usb::policy();
+    if !mode.enabled() {
+        console.print_colored(
+            &format!("[LOG] {}: disk logging disabled. Boot with log=vibralog to enable it.\n", mode),
+            COLOR_YELLOW,
+        );
+        return CmdResult::Ok;
+    }
     console.print_colored("[LOG] searching for a log volume...\n", COLOR_CYAN);
     // Сбрасываем троттлинг, чтобы попытка была немедленной.
-    crate::boot_log::usb::force_attach();
-    if crate::boot_log::usb::is_attached() {
+    if crate::boot_log::usb::force_attach() {
         console.print_colored("  attached\n", COLOR_GREEN);
     } else {
-        console.print_colored("  not found\n", COLOR_YELLOW);
+        console.print_colored(
+            &format!("  RAM only: {} (see `log scan`)\n", crate::boot_log::usb::reason()),
+            COLOR_YELLOW,
+        );
     }
     CmdResult::Ok
 }

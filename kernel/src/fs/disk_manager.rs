@@ -4,16 +4,14 @@
 // разделов. Файловая система монтируется не с диска, а с раздела, поэтому
 // менеджер хранит «окна» (offset + размер) поверх общего устройства.
 //
-// Устройство хранится как `Arc<Mutex<Box<dyn DiskIo>>>`: так можно выдать
+// Устройство хранится как `SharedDisk`: так можно выдать
 // файловой системе независимое окно, не отбирая диск у менеджера.
 
-use super::disk::DiskIo;
+use super::disk::{DiskIo, SharedDisk};
 use super::partition::PartitionDisk;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use alloc::boxed::Box;
-use spin::Mutex;
 
 /// Запись реестра: диск или раздел.
 pub struct DiskEntry {
@@ -39,7 +37,7 @@ pub struct DiskEntry {
     /// Метка тома (FAT `LABEL` из BPB) или GPT-имя раздела.
     pub label: String,
     /// Общее устройство ввода-вывода.
-    pub disk: Arc<Mutex<Box<dyn DiskIo>>>,
+    pub disk: SharedDisk,
 }
 
 impl DiskEntry {
@@ -74,7 +72,7 @@ impl DiskManager {
         let e = self.disks.get(index)?;
         if e.sectors == 0 {
             return Some(Box::new(super::disk::CountingDisk::new(Box::new(
-                WholeDisk::new(e.disk.clone()),
+                e.disk.clone(),
             ))));
         }
         Some(Box::new(super::disk::CountingDisk::new(Box::new(
@@ -113,9 +111,12 @@ impl DiskManager {
 
     /// Найти устройство по метке тома (`LABEL=VIBRALOG`).
     pub fn find_by_label(&self, label: &str) -> Option<usize> {
-        self.disks
+        let mut matches = self.disks
             .iter()
-            .position(|e| !e.label.is_empty() && e.label.eq_ignore_ascii_case(label))
+            .enumerate()
+            .filter(|(_, e)| !e.label.is_empty() && e.label.eq_ignore_ascii_case(label));
+        let (idx, _) = matches.next()?;
+        matches.next().is_none().then_some(idx)
     }
 
     /// Количество дисков
@@ -129,35 +130,3 @@ impl Default for DiskManager {
         Self::new()
     }
 }
-
-/// Прямой доступ к устройству без ограничения границ (для `sectors == 0`).
-struct WholeDisk {
-    inner: Arc<Mutex<Box<dyn DiskIo>>>,
-}
-
-impl WholeDisk {
-    fn new(inner: Arc<Mutex<Box<dyn DiskIo>>>) -> Self { Self { inner } }
-}
-
-impl DiskIo for WholeDisk {
-    fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), super::vfs::FsError> {
-        self.inner.lock().read(sector, buf)
-    }
-
-    fn write(&mut self, sector: u64, buf: &[u8]) -> Result<(), super::vfs::FsError> {
-        self.inner.lock().write(sector, buf)
-    }
-
-    fn sector_size(&self) -> usize {
-        self.inner.lock().sector_size()
-    }
-
-    fn is_read_only(&self) -> bool {
-        self.inner.lock().is_read_only()
-    }
-
-    fn read_lba(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), super::vfs::FsError> {
-        self.inner.lock().read_lba(lba, buf)
-    }
-}
-

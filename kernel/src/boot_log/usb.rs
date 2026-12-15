@@ -1,12 +1,11 @@
 // Приёмник логов на FAT32: boot-лог (VIBRA.LOG) и журнал shell (SHELL.LOG).
 //
-// Раздел ищется в таком порядке:
-//   1. том с меткой `VIBRALOG` — явно выделенный раздел логов;
-//   2. загрузочный том — тот, где лежит `KERNEL.ELF` (или
-//      `EFI/BOOT/BOOTX64.EFI`). Так лог появляется даже на машине, где
-//      никто не готовил VIBRALOG: снял загрузочный носитель — прочитал лог.
+// Только по явному разрешению Limine `log=vibralog` или
+// `log=vibralog:XXXX-XXXX` (FAT Volume ID). Сначала проверяем ВСЕ окна
+// только для чтения. Открываем rw только однозначно выбранный VIBRALOG.
 //
-// Проверяются все диски: USB mass storage, NVMe, AHCI (SATA), ATAPI (CD).
+// Проверяются USB mass storage, NVMe, AHCI (SATA). IDE и ATAPI (CD)
+// доступны только для чтения и показываются при явном `log scan`.
 // Для hybrid-образов (`iso-debug`) дополнительно смотрятся MBR-записи, даже
 // если GPT о них ничего не знает.
 //
@@ -14,8 +13,9 @@
 // сначала данные, затем размер в записи каталога — при обрыве питания файл
 // остаётся с валидным префиксом лога, а не с «дырой».
 
+use super::policy::{FatId, Policy, Volume, VOLUME_LABEL};
 use super::{first_cursor, read_chunk, session_first_cursor, session_read_chunk};
-use crate::fs::disk::DiskIo;
+use crate::fs::disk::{DiskIo, SharedDisk};
 use crate::fs::fat32::{DirSlot, Fat32Fs};
 use crate::fs::partition::{read_partitions, PartitionDisk};
 use crate::fs::vfs::{FileSystem, FsError};
@@ -23,21 +23,27 @@ use crate::println;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use spin::Mutex;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use limine::request::ExecutableCmdlineRequest;
+use spin::{Lazy, Mutex};
 
-/// Метка тома-приёмника (11 байт BPB, выровнена пробелами).
-pub const VOLUME_LABEL: [u8; 11] = *b"VIBRALOG   ";
+static CMDLINE: ExecutableCmdlineRequest = ExecutableCmdlineRequest::new();
+// Запоминаем только значение политики, без ссылки на память загрузчика.
+static POLICY: Lazy<Policy> = Lazy::new(|| {
+    CMDLINE
+        .response()
+        .map_or(Policy::Ram, |r| Policy::parse(r.cmdline()))
+});
+
+pub(crate) fn policy() -> Policy {
+    *POLICY
+}
+
 /// Имя файла boot-лога (8.3).
 pub const LOG_FILE: &str = "VIBRA.LOG";
 /// Имя файла журнала shell (8.3).
 pub const SHELL_FILE: &str = "SHELL.LOG";
-/// Маркер загрузочного тома: ядро, которое сейчас исполняется.
-const KERNEL_FILE: &str = "KERNEL.ELF";
-/// Второй маркер загрузочного тома (UEFI-загрузчик Limine).
-const ESP_MARKER: &str = "EFI/BOOT/BOOTX64.EFI";
 
 /// Предел boot-лога на носителе.
 const MAX_BOOT_BYTES: u64 = 4 * 1024 * 1024;
@@ -45,26 +51,6 @@ const MAX_BOOT_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SHELL_BYTES: u64 = 2 * 1024 * 1024;
 /// Порция записи: фиксированный буфер, без аллокаций (путь паники).
 const CHUNK: usize = 4096;
-
-static mut CHUNK_BUF: [u8; CHUNK] = [0; CHUNK];
-
-/// Куда пишется лог.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Target {
-    /// Раздел с меткой VIBRALOG.
-    LogVolume,
-    /// Загрузочный том (рядом с KERNEL.ELF).
-    BootVolume,
-}
-
-impl Target {
-    fn as_str(self) -> &'static str {
-        match self {
-            Target::LogVolume => "VIBRALOG",
-            Target::BootVolume => "boot volume",
-        }
-    }
-}
 
 struct Sink {
     fs: Fat32Fs,
@@ -90,23 +76,20 @@ struct Sink {
 /// Сколько подряд неудачных записей терпим, прежде чем отключить приёмник.
 const MAX_WRITE_FAILURES: u32 = 3;
 
-static BOOT_SINK: Mutex<Option<Sink>> = Mutex::new(None);
-static SHELL_SINK: Mutex<Option<Sink>> = Mutex::new(None);
+/// Оба журнала всегда относятся к одному и тому же выбранному окну.
+struct Attached {
+    id: FatId,
+    boot: Sink,
+    shell: Option<Sink>,
+    usb_disks: Vec<SharedDisk>,
+    buffer: Box<[u8; CHUNK]>,
+}
 
-/// Найденный том и его роль (для `log sink` / `log scan`).
-static VOLUME_TARGET: Mutex<Option<Target>> = Mutex::new(None);
-static VOLUME_LABEL_FOUND: Mutex<Option<String>> = Mutex::new(None);
+static ATTACHED: Mutex<Option<Attached>> = Mutex::new(None);
+static LAST_ERROR: Mutex<Option<&'static str>> = Mutex::new(None);
 
-/// Сколько раз пробовали найти раздел. Ограничение — чтобы не сканировать
-/// все диски на каждом checkpoint, если носителя нет.
-static ATTACH_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
 /// Время последней попытки (мс с загрузки) — троттлинг после boot.
 static LAST_ATTACH_MS: AtomicUsize = AtomicUsize::new(0);
-/// Уже сообщили, что носителя нет (чтобы не спамить в лог).
-static REPORTED_MISSING: AtomicBool = AtomicBool::new(false);
-
-/// Во время загрузки попыток немного: диски появляются на шаге 8.5.
-const MAX_BOOT_ATTEMPTS: usize = 6;
 /// Интервал между попытками после загрузки. Приёмник больше не «сдаётся»:
 /// флешку можно воткнуть позже, и лог продолжит писаться.
 const IDLE_RETRY_MS: usize = 10_000;
@@ -115,64 +98,63 @@ const IDLE_RETRY_MS: usize = 10_000;
 ///
 /// Хранится как описание, а не как готовый `DiskIo`: для двух файлов
 /// (boot + shell) нужно два независимых окна на один и тот же том.
-#[derive(Clone)]
 struct Window {
-    shared: Arc<Mutex<Box<dyn DiskIo>>>,
+    shared: SharedDisk,
     offset: u64,
-    /// 0 — весь диск (superfloppy без таблицы разделов).
     sectors: u64,
 }
 
 impl Window {
     fn open(&self) -> Box<dyn DiskIo> {
-        if self.sectors == 0 {
-            Box::new(DiskView(self.shared.clone()))
-        } else {
-            Box::new(PartitionDisk::new(
-                self.shared.clone(),
-                self.offset,
-                self.sectors,
-            ))
+        Box::new(PartitionDisk::new(
+            self.shared.clone(),
+            self.offset,
+            self.sectors,
+        ))
+    }
+
+    fn volume(&self, fs: &Fat32Fs) -> Result<Option<Volume>, FsError> {
+        let mut bpb = [0; 512];
+        self.open().read(0, &mut bpb)?;
+        let volume = Volume::from_bpb(&bpb, fs.device_is_read_only());
+        if volume.is_some_and(|v| v.label != fs.label()) {
+            return Err(FsError::IoError);
+        }
+        Ok(volume)
+    }
+
+    fn probe(&self) -> Result<Option<Volume>, &'static str> {
+        match Fat32Fs::new(self.open()) {
+            Ok(fs) => self.volume(&fs).map_err(|_| "cannot read FAT32 volume ID"),
+            Err(FsError::InvalidPath) => Ok(None), // другая ФС
+            Err(_) => Err("cannot check all log volumes"),
         }
     }
-}
 
-/// Обёртка `Arc<Mutex<Box<dyn DiskIo>>>` в `DiskIo`: нужна `read_partitions`,
-/// которая принимает `&mut dyn DiskIo`.
-struct DiskView(Arc<Mutex<Box<dyn DiskIo>>>);
-
-impl DiskIo for DiskView {
-    fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), FsError> {
-        self.0.lock().read(sector, buf)
-    }
-
-    fn write(&mut self, sector: u64, buf: &[u8]) -> Result<(), FsError> {
-        self.0.lock().write(sector, buf)
-    }
-
-    fn sector_size(&self) -> usize {
-        self.0.lock().sector_size()
-    }
-
-    fn is_read_only(&self) -> bool {
-        self.0.lock().is_read_only()
-    }
-
-    fn read_lba(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), FsError> {
-        self.0.lock().read_lba(lba, buf)
+    fn open_selected(&self, id: FatId) -> Result<Fat32Fs, &'static str> {
+        let fs = Fat32Fs::new_rw(self.open()).map_err(|_| "cannot open VIBRALOG read-write")?;
+        // Перепроверяем метку, идентификатор и доступ перед созданием файлов.
+        let expected = Volume {
+            label: VOLUME_LABEL,
+            id,
+            read_only: false,
+        };
+        if self.volume(&fs) != Ok(Some(expected)) || fs.is_read_only() {
+            return Err("selected VIBRALOG changed or is read-only");
+        }
+        Ok(fs)
     }
 }
 
-/// Записи MBR: `(start_lba, sectors, type)`.
-fn mbr_entries(shared: &Arc<Mutex<Box<dyn DiskIo>>>) -> Vec<(u64, u64, u8)> {
+/// Записи hybrid MBR в тех же 512-байтных единицах, что и `read_partitions`.
+fn mbr_entries(disk: &mut dyn DiskIo) -> Result<Vec<(u64, u64, u8)>, FsError> {
     let mut sector = [0u8; 512];
-    if shared.lock().read(0, &mut sector).is_err() {
-        return Vec::new();
-    }
+    disk.read(0, &mut sector)?;
     if sector[510] != 0x55 || sector[511] != 0xAA {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
+    let ratio = (disk.sector_size() / 512) as u64;
     let mut result = Vec::new();
     for index in 0..4usize {
         let base = 446 + index * 16;
@@ -189,11 +171,11 @@ fn mbr_entries(shared: &Arc<Mutex<Box<dyn DiskIo>>>) -> Vec<(u64, u64, u8)> {
             sector[base + 14],
             sector[base + 15],
         ]) as u64;
-        if count != 0 {
-            result.push((start, count, kind));
+        if count != 0 && start != 0 {
+            result.push((start * ratio, count * ratio, kind));
         }
     }
-    result
+    Ok(result)
 }
 
 fn is_fat_type(kind: u8) -> bool {
@@ -201,18 +183,14 @@ fn is_fat_type(kind: u8) -> bool {
 }
 
 fn overlaps(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
-    a_start < b_start + b_len && b_start < a_start + a_len
+    a_start < b_start.saturating_add(b_len) && b_start < a_start.saturating_add(a_len)
 }
 
-/// Окна-кандидаты на одном диске: разделы GPT/MBR + hybrid-MBR + весь диск.
-fn windows_of(disk: Box<dyn DiskIo>) -> Vec<Window> {
-    let shared = Arc::new(Mutex::new(disk));
-
-    let parts = {
-        let mut view = DiskView(shared.clone());
-        read_partitions(&mut view)
-    };
-    let mbr = mbr_entries(&shared);
+/// Окна-кандидаты на одном диске: разделы GPT/MBR + hybrid-MBR либо весь диск.
+fn windows_of(mut disk: Box<dyn DiskIo>, sectors: u64) -> Result<Vec<Window>, &'static str> {
+    let parts = read_partitions(disk.as_mut());
+    let mbr = mbr_entries(disk.as_mut()).map_err(|_| "cannot read partition table")?;
+    let shared = SharedDisk::new(disk);
 
     let mut windows: Vec<Window> = Vec::new();
     for part in &parts {
@@ -226,8 +204,10 @@ fn windows_of(disk: Box<dyn DiskIo>) -> Vec<Window> {
         if !is_fat_type(kind) {
             continue;
         }
-        // Запись 0xEE — protective MBR, она описывает весь GPT-диск.
-        if kind == 0xEE || parts.iter().any(|p| overlaps(p.start_lba, p.sectors, start, count)) {
+        if parts
+            .iter()
+            .any(|p| overlaps(p.start_lba, p.sectors, start, count))
+        {
             continue;
         }
         windows.push(Window {
@@ -242,55 +222,76 @@ fn windows_of(disk: Box<dyn DiskIo>) -> Vec<Window> {
         windows.push(Window {
             shared,
             offset: 0,
-            sectors: 0,
+            sectors,
         });
+    } else {
+        // Не допускаем выход за диск и пересечение с чужим разделом.
+        for (i, w) in windows.iter().enumerate() {
+            if w.offset == 0
+                || w.sectors == 0
+                || w.sectors > sectors.saturating_sub(w.offset)
+                || windows[..i]
+                    .iter()
+                    .any(|p| overlaps(p.offset, p.sectors, w.offset, w.sectors))
+            {
+                return Err("invalid or overlapping disk partitions");
+            }
+        }
     }
-    windows
+    Ok(windows)
 }
 
-/// Все окна на всех дисках: USB-накопители, NVMe, ATAPI, SATA.
-fn candidate_windows() -> Vec<Window> {
-    let mut disks: Vec<Box<dyn DiskIo>> = Vec::new();
+/// До init_filesystem реестра DiskManager ещё нет. Получаем размеры из
+/// драйверов и переводим логические блоки в 512-байтные единицы ровно раз.
+fn candidate_windows(scan: bool, cancel: bool) -> Result<Vec<Window>, &'static str> {
+    use crate::drivers::{ahci, ide, nvme, usb::storage};
 
-    let usb_count = crate::drivers::usb::storage::disks().len();
-    for index in 0..usb_count {
-        if let Some(disk) = crate::drivers::usb::storage::open(index) {
-            disks.push(disk);
+    let mut disks: Vec<(Box<dyn DiskIo>, u64)> = Vec::new();
+    for (index, info) in storage::disks().iter().enumerate() {
+        let disk = storage::open(index).ok_or("USB disk disappeared")?;
+        disks.push((disk, info.sectors));
+    }
+    if let Some((blocks, size)) = nvme::disk_info() {
+        let disk = nvme::create_disk().ok_or("NVMe disk disappeared")?;
+        disks.push((disk, blocks.saturating_mul(size as u64 / 512)));
+    }
+    for port in ahci::active_ports() {
+        let info = ahci::cached_disk_info(port).ok_or("unknown SATA disk geometry")?;
+        let disk = ahci::AhciDisk::with_sector_size(port, info.sector_size);
+        let sectors = info
+            .total_sectors
+            .saturating_mul(info.sector_size as u64 / 512);
+        disks.push((Box::new(disk), sectors));
+    }
+    // Обе реализации всегда только для чтения, нужны лишь для `log scan`.
+    if scan {
+        for port in ahci::atapi_ports() {
+            if let Some(disk) = ahci::AtapiDisk::new(port) {
+                let sectors = disk.sectors_512();
+                disks.push((Box::new(disk), sectors));
+            }
         }
-    }
-    // NVMe: на современных ноутбуках это единственный внутренний диск.
-    if let Some(disk) = crate::drivers::nvme::create_disk() {
-        disks.push(disk);
-    }
-    // ATAPI CD/DVD: debug ISO держит логи на appended-разделе.
-    for port in crate::drivers::ahci::atapi_ports() {
-        if let Some(disk) = crate::drivers::ahci::AtapiDisk::new(port) {
-            disks.push(Box::new(disk));
-        }
-    }
-    for port in crate::drivers::ahci::active_ports() {
-        disks.push(Box::new(crate::drivers::ahci::AhciDisk::new(port)));
-    }
-    for index in 0..crate::drivers::ide::disk_count() {
-        if let Some(disk) = crate::drivers::ide::open(index) {
-            disks.push(disk);
+        for (index, info) in ide::disks().iter().enumerate() {
+            if let Some(disk) = ide::open(index) {
+                disks.push((disk, info.sectors));
+            }
         }
     }
 
     let mut windows = Vec::new();
-    for disk in disks {
-        windows.extend(windows_of(disk));
+    for (disk, sectors) in disks {
+        if cancel && crate::poll_cancel() {
+            return Err("scan cancelled");
+        }
+        if !scan && disk.is_read_only() {
+            continue;
+        }
+        if sectors == 0 || !matches!(disk.sector_size(), 512 | 2048 | 4096) {
+            return Err("unsupported disk geometry");
+        }
+        windows.extend(windows_of(disk, sectors)?);
     }
-    windows
-}
-
-/// Том подходит как загрузочный? Ищем ядро или загрузчик Limine.
-fn looks_like_boot_volume(fs: &Fat32Fs) -> bool {
-    fs.lookup(KERNEL_FILE).map(|entry| entry.is_some()).unwrap_or(false)
-        || fs
-            .lookup(ESP_MARKER)
-            .map(|entry| entry.is_some())
-            .unwrap_or(false)
+    Ok(windows)
 }
 
 /// Готовит приёмник: находит/создаёт файл и читает его цепочку.
@@ -301,13 +302,17 @@ fn prepare(mut fs: Fat32Fs, file: &str, shell: bool) -> Option<Sink> {
     };
     if entry.is_none() {
         // Файла нет (например, раздел отформатирован вручную) — создаём.
-        let _ = FileSystem::create(&mut fs, file);
+        FileSystem::create(&mut fs, file).ok()?;
         entry = fs.lookup(file).ok().flatten();
     }
     let (start, _size, slot) = entry?;
 
-    let limit = if shell { MAX_SHELL_BYTES } else { MAX_BOOT_BYTES };
-    let clusters = fs.clusters(start).unwrap_or_default();
+    let limit = if shell {
+        MAX_SHELL_BYTES
+    } else {
+        MAX_BOOT_BYTES
+    };
+    let clusters = fs.clusters(start).ok()?;
     let capacity = if clusters.is_empty() {
         // Цепочка пустая — кластеры будут выделяться по мере записи.
         limit
@@ -321,175 +326,149 @@ fn prepare(mut fs: Fat32Fs, file: &str, shell: bool) -> Option<Sink> {
         start_cluster: start,
         capacity,
         written: 0,
-        cursor: 0,
+        cursor: if shell {
+            session_first_cursor()
+        } else {
+            first_cursor()
+        },
         shell,
         write_failures: 0,
     })
 }
 
-/// Ищет том для логов и подключает оба приёмника.
-///
-/// Вызывается явно на шаге 8.5 (после enumeration USB) и лениво из
-/// `checkpoint()`. Если носителей ещё нет (boot только начался), попытка не
-/// расходуется — иначе однократный «not found» на шаге 4 навсегда выключал бы
-/// запись на флешку.
-pub fn attach() -> bool {
-    // Уже на VIBRALOG — искать нечего.
-    let current = *VOLUME_TARGET.lock();
-    if BOOT_SINK.lock().is_some() && current == Some(Target::LogVolume) {
-        return true;
-    }
+/// При hotplug реестр заменяет Arc всех USB-дисков. Снимок позволяет
+/// обнаружить и замену диска с тем же номером, без I/O под локом реестра.
+fn usb_snapshot() -> Vec<SharedDisk> {
+    crate::fs::get_disk_manager()
+        .lock()
+        .entries()
+        .iter()
+        .filter(|e| e.driver == "usb" && e.kind == "disk")
+        .map(|e| e.disk.clone())
+        .collect()
+}
 
-    let after_boot = super::boot_finished();
-    if after_boot {
-        let now = crate::timer::uptime_ms() as usize;
-        let last = LAST_ATTACH_MS.load(Ordering::Relaxed);
-        if last != 0 && now.saturating_sub(last) < IDLE_RETRY_MS {
-            return false;
+pub(super) fn block_devices_registered() {
+    if is_attached() {
+        let disks = usb_snapshot();
+        if let Some(active) = ATTACHED.lock().as_mut() {
+            active.usb_disks = disks;
         }
+    }
+}
+
+fn topology_changed(active: &Attached) -> bool {
+    let Some(manager) = crate::fs::get_disk_manager().try_lock() else {
+        return true;
+    };
+    let mut disks = manager
+        .entries()
+        .iter()
+        .filter(|e| e.driver == "usb" && e.kind == "disk");
+    active
+        .usb_disks
+        .iter()
+        .any(|old| !disks.next().is_some_and(|e| old.same_device(&e.disk)))
+        || disks.next().is_some()
+}
+
+/// Первый вызов — шаг 8.5, после перечисления USB, до инициализации VFS.
+pub fn attach() -> bool {
+    println!("[LOG] policy: {}", policy());
+    try_attach(false)
+}
+
+pub fn force_attach() -> bool {
+    try_attach(true)
+}
+
+fn try_attach(cancel: bool) -> bool {
+    if !policy().enabled() {
+        return false;
+    }
+    if is_attached() {
+        flush(false);
+        return is_attached();
     }
     LAST_ATTACH_MS.store(crate::timer::uptime_ms() as usize, Ordering::Relaxed);
-
-    let attempt = ATTACH_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
-    if !after_boot && attempt >= MAX_BOOT_ATTEMPTS {
-        return false;
-    }
-
-    let windows = candidate_windows();
-    if windows.is_empty() {
-        report_missing("no block devices visible yet");
-        return false;
-    }
-
-    // Сначала всегда VIBRALOG. Загрузочный том — только запасной вариант
-    // и только после входа в shell.
-    //
-    // Раньше порядок был «для каждого тома: VIBRALOG, иначе boot volume».
-    // На машине с диском (KERNEL.ELF) и отдельной флешкой VIBRALOG первый
-    // же checkpoint до USB-enumeration привязывал лог к загрузочному тому,
-    // и найденный позже VIBRALOG игнорировался навсегда.
-    if try_attach(&windows, Target::LogVolume) {
-        return true;
-    }
-    if BOOT_SINK.lock().is_some() {
-        return true;
-    }
-    if !super::boot_finished() {
-        // Диски/USB появляются на шаге 8.5; до shell не фиксируем
-        // загрузочный том, иначе более подходящий VIBRALOG уже не выбрать.
-        report_missing("VIBRALOG not visible yet");
-        return false;
-    }
-    if try_attach(&windows, Target::BootVolume) {
-        return true;
-    }
-
-    report_missing("no FAT32 volume with VIBRALOG or KERNEL.ELF");
-    false
-}
-
-/// Подключить первый подходящий том для указанной цели.
-fn try_attach(windows: &[Window], target: Target) -> bool {
-    {
-        for window in windows {
-            let fs = match Fat32Fs::new_rw(window.open()) {
-                Ok(fs) => fs,
-                Err(_) => continue,
-            };
-            if fs.device_is_read_only() {
-                continue;
-            }
-
-            let label = fs.label();
-            let matches = match target {
-                Target::LogVolume => label == VOLUME_LABEL,
-                Target::BootVolume => looks_like_boot_volume(&fs),
-            };
-            if !matches {
-                continue;
-            }
-
-            let Some(boot_sink) = prepare(fs, LOG_FILE, false) else {
-                println!("[LOG] {} found, but /{} is unusable", target.as_str(), LOG_FILE);
-                continue;
-            };
-
-            // Журнал shell — отдельный экземпляр ФС на том же окне.
-            let shell_sink = match Fat32Fs::new_rw(window.open()) {
-                Ok(fs) => prepare(fs, SHELL_FILE, true),
-                Err(_) => None,
-            };
-
-            let capacity = boot_sink.capacity;
-            let mut sink = boot_sink;
-            // Всё, что накопилось до появления носителя, уходит на диск сразу.
-            sink.cursor = first_cursor();
-            *BOOT_SINK.lock() = Some(sink);
-
-            let shell_ok = if let Some(mut shell_sink) = shell_sink {
-                shell_sink.cursor = session_first_cursor();
-                *SHELL_SINK.lock() = Some(shell_sink);
-                true
-            } else {
-                false
-            };
-
-            *VOLUME_TARGET.lock() = Some(target);
-            *VOLUME_LABEL_FOUND.lock() =
-                Some(String::from_utf8_lossy(&label).trim().to_string());
-
+    match select_volume(cancel) {
+        Ok(active) => {
             println!(
-                "[LOG] writing logs to {} ({}): /{} ({} KiB slot), /{}: {}",
-                target.as_str(),
-                String::from_utf8_lossy(&label).trim(),
+                "[LOG] writing logs to VIBRALOG ({}): /{} ({} KiB slot), /{}: {}",
+                active.id,
                 LOG_FILE,
-                capacity / 1024,
+                active.boot.capacity / 1024,
                 SHELL_FILE,
-                if shell_ok { "on" } else { "unavailable" }
+                if active.shell.is_some() {
+                    "on"
+                } else {
+                    "unavailable"
+                }
             );
-
-            REPORTED_MISSING.store(false, Ordering::Relaxed);
+            *LAST_ERROR.lock() = None;
+            *ATTACHED.lock() = Some(active);
             flush(false);
-            return true;
+            is_attached()
+        }
+        Err(error) => {
+            report_missing(error);
+            false
         }
     }
-
-    false
 }
 
-/// Принудительная попытка подключения (команда `log attach`).
-///
-/// Сбрасывает троттлинг и счётчики: пользователь мог только что воткнуть
-/// флешку, и ждать 10 секунд незачем.
-pub fn force_attach() -> bool {
-    LAST_ATTACH_MS.store(0, Ordering::Relaxed);
-    ATTACH_ATTEMPTS.store(0, Ordering::Relaxed);
-    REPORTED_MISSING.store(false, Ordering::Relaxed);
-    attach()
+fn select_volume(cancel: bool) -> Result<Attached, &'static str> {
+    let windows = candidate_windows(false, cancel)?;
+    let (index, id) = policy().select(windows.iter().map(|window| {
+        if cancel && crate::poll_cancel() {
+            return Err("scan cancelled");
+        }
+        window.probe()
+    }))?;
+    let window = &windows[index];
+    let boot_fs = window.open_selected(id)?;
+    let shell_fs = window.open_selected(id)?;
+    let boot = prepare(boot_fs, LOG_FILE, false).ok_or("cannot prepare /VIBRA.LOG")?;
+    let shell = prepare(shell_fs, SHELL_FILE, true);
+    Ok(Attached {
+        id,
+        boot,
+        shell,
+        usb_disks: usb_snapshot(),
+        buffer: Box::new([0; CHUNK]),
+    })
 }
 
-/// Сообщить об отсутствии приёмника один раз, чтобы не засорять лог.
-fn report_missing(reason: &str) {
-    if REPORTED_MISSING.swap(true, Ordering::Relaxed) {
-        return;
+fn report_missing(error: &'static str) {
+    if LAST_ERROR.lock().replace(error) != Some(error) {
+        println!("[LOG] RAM only: {}", error);
     }
-    // Во время загрузки диски появляются позже (шаг 8.5), поэтому не пугаем
-    // «not found» до входа в shell: сообщение всё равно было бы ложным.
-    if !super::boot_finished() {
-        return;
-    }
-    println!("[LOG] no log volume found: {}", reason);
-    println!("[LOG] create a FAT32 volume labeled VIBRALOG, or boot from media with KERNEL.ELF");
 }
 
-/// Диагностика для `log scan`: что видно и почему не подошло.
+pub(crate) fn reason() -> &'static str {
+    if !policy().enabled() {
+        return "disk logging disabled";
+    }
+    LAST_ERROR.lock().unwrap_or("not attached")
+}
+
+/// `log scan` никогда не создаёт файлы, даже при log=vibralog.
 pub fn scan() -> Vec<String> {
-    let mut lines = Vec::new();
-    let windows = candidate_windows();
+    let mut lines = alloc::vec![format!("policy: {}", policy())];
+    let windows = match candidate_windows(true, true) {
+        Ok(windows) => windows,
+        Err(error) => {
+            lines.push(String::from(error));
+            return lines;
+        }
+    };
     lines.push(format!("candidates: {}", windows.len()));
-
     for (index, window) in windows.iter().enumerate() {
-        let fs = match Fat32Fs::new_rw(window.open()) {
+        if crate::poll_cancel() {
+            lines.push(String::from("scan cancelled"));
+            break;
+        }
+        let fs = match Fat32Fs::new(window.open()) {
             Ok(fs) => fs,
             Err(error) => {
                 lines.push(format!("  [{}] not FAT32 ({:?})", index, error));
@@ -497,124 +476,113 @@ pub fn scan() -> Vec<String> {
             }
         };
         let label = String::from_utf8_lossy(&fs.label()).trim().to_string();
-        let read_only = fs.device_is_read_only();
-        let boot = looks_like_boot_volume(&fs);
-        let is_log = fs.label() == VOLUME_LABEL;
-        let boot_file = fs.lookup(LOG_FILE).ok().flatten().map(|(_, size, _)| size);
-        let shell_file = fs.lookup(SHELL_FILE).ok().flatten().map(|(_, size, _)| size);
-
+        let id = match window.volume(&fs) {
+            Ok(Some(volume)) => volume.id.to_string(),
+            _ => String::from("unavailable"),
+        };
+        let size = |name| match fs.lookup(name) {
+            Ok(Some((_, size, _))) => format!("{} B", size),
+            Ok(None) => String::from("-"),
+            Err(_) => String::from("error"),
+        };
         lines.push(format!(
-            "  [{}] label=\"{}\" {} boot={} log={} VIBRA.LOG={} SHELL.LOG={}",
+            "  [{}] label=\"{}\" {} id={} VIBRA.LOG={} SHELL.LOG={}",
             index,
             label,
-            if read_only { "ro" } else { "rw" },
-            boot,
-            is_log,
-            boot_file.map(|s| format!("{} B", s)).unwrap_or_else(|| "-".to_string()),
-            shell_file.map(|s| format!("{} B", s)).unwrap_or_else(|| "-".to_string()),
+            if fs.device_is_read_only() { "ro" } else { "rw" },
+            id,
+            size(LOG_FILE),
+            size(SHELL_FILE),
         ));
     }
+    lines.push(String::from(
+        "Limine: log=vibralog or log=vibralog:XXXX-XXXX (FAT ID)",
+    ));
     lines
 }
 
-/// Текущее состояние приёмника для `log sink`.
 pub fn describe() -> Vec<String> {
-    let mut lines = Vec::new();
-    match *VOLUME_TARGET.lock() {
-        Some(target) => {
-            let label = VOLUME_LABEL_FOUND
-                .lock()
-                .clone()
-                .unwrap_or_else(|| String::from("?"));
-            lines.push(format!("volume: {} (label \"{}\")", target.as_str(), label));
-        }
-        None => lines.push(String::from("volume: not attached")),
-    }
-
-    if let Some(sink) = BOOT_SINK.lock().as_ref() {
+    let mut lines = alloc::vec![format!("policy: {}", policy())];
+    let guard = ATTACHED.lock();
+    if let Some(active) = guard.as_ref() {
+        lines.push(format!("volume: VIBRALOG (FAT ID {})", active.id));
         lines.push(format!(
             "boot log: {} written, {} KiB capacity",
-            sink.written,
-            sink.capacity / 1024
+            active.boot.written,
+            active.boot.capacity / 1024
         ));
+        if let Some(shell) = &active.shell {
+            lines.push(format!(
+                "shell log: {} written, {} KiB capacity",
+                shell.written,
+                shell.capacity / 1024
+            ));
+        } else {
+            lines.push(String::from("shell log: not attached"));
+        }
     } else {
-        lines.push(String::from("boot log: not attached"));
+        lines.push(format!("volume: not attached ({})", reason()));
     }
-
-    if let Some(sink) = SHELL_SINK.lock().as_ref() {
-        lines.push(format!(
-            "shell log: {} written, {} KiB capacity",
-            sink.written,
-            sink.capacity / 1024
-        ));
-    } else {
-        lines.push(String::from("shell log: not attached"));
-    }
-
     lines
 }
 
-/// Сбросить на диск всё, что ещё не записано.
-///
-/// `panic` = true: без аллокаций и не больше одной порции (обработчик паники
-/// не должен зависнуть на длинной записи).
+/// Одна порция на журнал. Пока выполняется I/O, приёмник принадлежит
+/// вызывающему, а не спинлоку. При панике не ищем новый том.
 pub fn flush(panic: bool) {
-    flush_sink(&BOOT_SINK, panic, false);
-    flush_sink(&SHELL_SINK, panic, true);
-}
-
-fn flush_sink(slot: &Mutex<Option<Sink>>, panic: bool, shell: bool) {
-    let mut guard = match slot.try_lock() {
-        Some(guard) => guard,
-        None => return,
+    let Some(mut guard) = ATTACHED.try_lock() else {
+        return;
     };
-    let Some(sink) = guard.as_mut() else {
-        drop(guard);
-        if !panic && !shell {
-            attach();
+    let active = guard.take();
+    drop(guard);
+    let Some(mut active) = active else {
+        if !panic && super::boot_finished() && policy().enabled() {
+            let now = crate::timer::uptime_ms() as usize;
+            if now.saturating_sub(LAST_ATTACH_MS.load(Ordering::Relaxed)) >= IDLE_RETRY_MS {
+                try_attach(false);
+            }
         }
         return;
     };
-
-    let (ok, more) = write_pending(sink, panic);
-
-    // Неудача — это именно отказ записи, а не «нечего писать»: пустое
-    // кольцо тоже не двигает курсор, и путать их нельзя, иначе приёмник
-    // отключался бы при простое.
-    if !ok {
-        sink.write_failures = sink.write_failures.saturating_add(1);
-        if sink.write_failures >= MAX_WRITE_FAILURES {
-            let what = if shell { "SHELL.LOG" } else { "VIBRA.LOG" };
-            *guard = None;
-            crate::println!(
-                "[LOG] {}: disk writes keep failing, log sink disabled",
-                what
-            );
+    // Во время boot реестр только заполняется, hotplug запускается в shell.
+    if super::boot_finished() && topology_changed(&active) {
+        if !panic {
+            report_missing("USB disks changed; rechecking VIBRALOG");
         }
-    } else {
-        sink.write_failures = 0;
+        return;
     }
-    // `more` намеренно не используется для цикла: следующую порцию заберёт
-    // следующий вызов checkpoint(). Так один вызов ограничен по времени.
-    let _ = more;
+    if !flush_sink(&mut active.boot, &mut active.buffer[..], panic) {
+        if !panic {
+            report_missing("VIBRA.LOG: disk writes keep failing, log sink disabled");
+        }
+        return;
+    }
+    if let Some(shell) = active.shell.as_mut() {
+        if !flush_sink(shell, &mut active.buffer[..], panic) {
+            active.shell = None;
+            if !panic {
+                println!("[LOG] SHELL.LOG: disk writes keep failing, log sink disabled");
+            }
+        }
+    }
+    *ATTACHED.lock() = Some(active);
 }
 
+fn flush_sink(sink: &mut Sink, buffer: &mut [u8], panic: bool) -> bool {
+    if sink.fs.device_is_read_only() {
+        return false;
+    }
+    let (ok, _) = write_pending(sink, buffer, panic);
+    if ok {
+        sink.write_failures = 0;
+    } else {
+        sink.write_failures += 1;
+    }
+    sink.write_failures < MAX_WRITE_FAILURES
+}
 
-/// Записать не больше одной порции.
-///
-/// Возвращает `(ok, more)`: `ok == false` — запись не удалась,
-/// `more == true` — в кольце остались непрочитанные данные.
-///
-/// Ограничение «одна порция за вызов» принципиально: одна порция — это
-/// несколько SCSI-команд, и даже на медленном носителе это сотни
-/// миллисекунд, а не десятки секунд. Путь ввода вызывает этот код, и он
-/// не должен ждать, пока выгрузится всё кольцо.
-fn write_pending(sink: &mut Sink, panic: bool) -> (bool, bool) {
-    let buffer: &mut [u8] = unsafe {
-        core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(CHUNK_BUF) as *mut u8, CHUNK)
-    };
-
-    let (first, read) : (usize, fn(usize, &mut [u8]) -> (usize, usize)) = if sink.shell {
+/// Возвращает (успех, возможен остаток). Остаток заберёт следующий checkpoint.
+fn write_pending(sink: &mut Sink, buffer: &mut [u8], panic: bool) -> (bool, bool) {
+    let (first, read): (usize, fn(usize, &mut [u8]) -> (usize, usize)) = if sink.shell {
         (session_first_cursor(), session_read_chunk)
     } else {
         (first_cursor(), read_chunk)
@@ -688,20 +656,24 @@ fn write_bytes(sink: &mut Sink, data: &[u8]) -> bool {
 
 /// Сколько байт boot-лога записано в файл.
 pub fn written() -> u64 {
-    BOOT_SINK.lock().as_ref().map_or(0, |sink| sink.written)
+    ATTACHED.lock().as_ref().map_or(0, |a| a.boot.written)
 }
 
 /// Сколько байт журнала shell записано в файл.
 pub fn shell_written() -> u64 {
-    SHELL_SINK.lock().as_ref().map_or(0, |sink| sink.written)
+    ATTACHED
+        .lock()
+        .as_ref()
+        .and_then(|a| a.shell.as_ref())
+        .map_or(0, |s| s.written)
 }
 
 /// Подключён ли приёмник.
 pub fn is_attached() -> bool {
-    BOOT_SINK.lock().is_some()
+    ATTACHED.lock().is_some()
 }
 
 /// Подключён ли приёмник журнала shell.
 pub fn is_shell_attached() -> bool {
-    SHELL_SINK.lock().is_some()
+    ATTACHED.lock().as_ref().is_some_and(|a| a.shell.is_some())
 }

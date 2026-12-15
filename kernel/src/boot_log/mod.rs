@@ -3,12 +3,8 @@
 // Все `println!` (serial) попадают в кольцевой буфер через `log_byte`.
 // Оттуда лог:
 //   1. пишется в /var/log/boot.log (ramfs, после init_filesystem);
-//   2. в файл VIBRA.LOG на FAT32-разделе с меткой `VIBRALOG` либо, если
-//      такого нет, на загрузочном томе (там, где лежит KERNEL.ELF). Это
-//      единственный канал диагностики на машине без COM-порта: снял
-//      загрузочный носитель — прочитал лог;
-//   3. при feature `boot-log-to-disk` — legacy raw-запись в LBA 2/3 (опасно
-//      на реальном железе, только для тестового носителя).
+//   2. только при `log=vibralog` — в VIBRA.LOG на однозначно выбранном
+//      доступном для записи FAT32-томе VIBRALOG.
 //
 // Отдельно ведётся журнал shell: всё, что печатается в консоль после старта
 // оболочки (prompt, команды, их вывод), копируется в собственное кольцо и
@@ -17,14 +13,14 @@
 //
 // Кольца нужны потому, что запись на USB появляется не сразу: контроллер
 // инициализируется на шаге 7, перечисление — на шаге 8.5. Всё, что было
-// напечатано раньше, при `attach()` уходит на диск целиком.
+// напечатано раньше, сохраняется с начала доступного окна кольца.
 
 use crate::println;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// Boot-фаза завершена (`mark_boot_finished`). До этого `flush` может
-/// повторно искать приёмник, после — только с троттлингом.
+/// До конца boot-фазы только явный `attach` после перечисления USB может
+/// выбрать том. Иначе ранний checkpoint не увидит возможный дубликат.
 static BOOT_DONE: AtomicBool = AtomicBool::new(false);
 
 /// Размер кольцевого буфера boot-лога.
@@ -51,9 +47,7 @@ static RAMFS_BOOT_WRITTEN: AtomicUsize = AtomicUsize::new(0);
 /// Сколько байт журнала shell уже записано в /var/log/shell.log (ramfs).
 static RAMFS_SHELL_WRITTEN: AtomicUsize = AtomicUsize::new(0);
 
-#[cfg(feature = "boot-log-to-disk")]
-static LOG_WRITTEN: AtomicBool = AtomicBool::new(false);
-
+mod policy;
 pub mod usb;
 
 // ==========================================
@@ -250,37 +244,6 @@ pub fn session_bytes() -> Vec<u8> {
 // Приёмники
 // ==========================================
 
-/// Legacy raw-запись лога в LBA 2/3 первого SATA-порта.
-///
-/// По умолчанию выключено. На ноутбуке первый AHCI-порт — это внутренний
-/// SSD, и LBA 2 попадает в GPT partition entries: загрузка с USB-образа
-/// портила таблицу разделов. Только `boot-log-to-disk` и тестовый носитель.
-#[cfg(feature = "boot-log-to-disk")]
-fn checkpoint_raw_disk() {
-    let log = get_log_bytes();
-    if log.is_empty() {
-        return;
-    }
-    let Some(port) = crate::drivers::ahci::first_port() else {
-        return;
-    };
-
-    let mut head = [0u8; 512];
-    let n = log.len().min(512);
-    head[..n].copy_from_slice(&log[..n]);
-    let _ = crate::drivers::ahci::write_sectors(port, 2, 1, &head);
-
-    let mut tail = [0u8; 512];
-    let start = log.len().saturating_sub(512);
-    let tail_bytes = &log[start..];
-    let dst = 512 - tail_bytes.len();
-    tail[dst..].copy_from_slice(tail_bytes);
-    let _ = crate::drivers::ahci::write_sectors(port, 3, 1, &tail);
-}
-
-#[cfg(not(feature = "boot-log-to-disk"))]
-fn checkpoint_raw_disk() {}
-
 /// Интервал между записями лога на USB-носитель.
 ///
 /// Носитель может быть медленным (флешка отвечает сотнями миллисекунд на
@@ -296,7 +259,6 @@ static USB_FLUSH_INTERVAL_MS: AtomicUsize = AtomicUsize::new(1_000);
 /// и после каждой команды. Запись на USB троттлится: если она оказалась
 /// медленной, следующий сброс откладывается, а не тормозит вызвавшего.
 pub fn checkpoint() {
-    checkpoint_raw_disk();
     usb_flush_throttled();
     refresh_ramfs_logs(false);
 }
@@ -331,7 +293,6 @@ fn usb_flush_throttled() {
 /// Нужен там, где данные обязательно должны попасть на носитель до
 /// выключения: `quit`, `reboot`, `sync`.
 pub fn checkpoint_now() {
-    checkpoint_raw_disk();
     usb::flush(false);
     refresh_ramfs_logs(false);
     NEXT_USB_FLUSH_MS.store(0, Ordering::Relaxed);
@@ -342,31 +303,6 @@ pub fn panic_flush() {
     usb::flush(true);
 }
 
-/// Legacy raw-запись (до init_filesystem). См. `checkpoint_raw_disk`.
-#[cfg(feature = "boot-log-to-disk")]
-pub fn flush_raw() {
-    if LOG_WRITTEN.load(Ordering::Relaxed) {
-        return;
-    }
-    if total_len() == 0 {
-        return;
-    }
-    let Some(port) = crate::drivers::ahci::first_port() else {
-        return;
-    };
-
-    let log = get_log_bytes();
-    let mut sector = [0u8; 512];
-    let copy_len = log.len().min(512);
-    sector[..copy_len].copy_from_slice(&log[..copy_len]);
-    if crate::drivers::ahci::write_sectors(port, 2, 1, &sector) {
-        LOG_WRITTEN.store(true, Ordering::Relaxed);
-    }
-}
-
-#[cfg(not(feature = "boot-log-to-disk"))]
-pub fn flush_raw() {}
-
 /// Сохранить лог в файл ramfs (после init_filesystem).
 pub fn flush_to_file(path: &str) {
     let log = get_log_bytes();
@@ -374,8 +310,8 @@ pub fn flush_to_file(path: &str) {
         return;
     }
 
-    // write_file сам создаёт/перезаписывает файл через VFS.
-    let _ = crate::fs::write_file(path, &log);
+    // /var/log может быть перекрыт физическим томом в VFS.
+    let _ = crate::fs::write_ram_log(path, &log);
 }
 
 /// Сохранить журнал shell в файл ramfs.
@@ -384,14 +320,14 @@ pub fn flush_session_to_file(path: &str) {
     if data.is_empty() {
         return;
     }
-    let _ = crate::fs::write_file(path, &data);
+    let _ = crate::fs::write_ram_log(path, &data);
 }
 
 /// Обновить файлы в ramfs, если лог заметно вырос.
 ///
 /// Перезапись 256 КиБ на каждую секунду простоя бессмысленна, поэтому
-/// ramfs-копии обновляются порциями; диск получает данные инкрементально
-/// через `usb::flush` и всегда актуален.
+/// ramfs-копии обновляются порциями. Если запись на диск включена,
+/// приёмник получает данные инкрементально через `usb::flush`.
 fn refresh_ramfs_logs(force: bool) {
     const STEP: usize = 16 * 1024;
 
@@ -434,13 +370,12 @@ pub fn refresh_files() {
     refresh_ramfs_logs(false);
 }
 
-/// Инициализация: raw-запись + файлы в ramfs + сводка в serial.
+/// Инициализация: файлы в ramfs + сводка в serial.
 ///
 /// Запись на USB запускается раньше, из `boot_log::usb::attach()` —
 /// сразу после того, как найден накопитель.
 pub fn init() {
-    flush_raw();
-
+    usb::block_devices_registered();
     flush_to_file("/var/log/boot.log");
     RAMFS_BOOT_WRITTEN.store(total_len(), Ordering::Relaxed);
 

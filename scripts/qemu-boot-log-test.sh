@@ -26,10 +26,8 @@ log_dir="$repo_root/build"
 log_file="$log_dir/qemu-boot-log-test.log"
 serial_ready="$log_dir/qemu-boot-log-serial.txt"
 disk="$repo_root/build/boot-log-disk.img"
-filler="$repo_root/build/boot-log-filler.bin"
 content="$repo_root/build/boot-log-content.txt"
-kernel_elf="$repo_root/target/x86_64-unknown-none/debug/vibra"
-hdd="$repo_root/build/hdd.img"
+base="$repo_root/build/hdd.img"
 
 for tool in "$qemu" mkfs.fat mcopy mtype dd; do
     if ! command -v "$tool" >/dev/null 2>&1; then
@@ -38,17 +36,17 @@ for tool in "$qemu" mkfs.fat mcopy mtype dd; do
     fi
 done
 
-if [[ ! -f "$repo_root/OVMF.fd" || ! -f "$hdd" ]]; then
+if [[ ! -f "$repo_root/OVMF.fd" || ! -f "$base" ]]; then
     echo "missing boot artifacts; run ./build.sh setup && make build first" >&2
     exit 1
 fi
 
-echo "==> Building kernel with boot-log-to-usb"
-(cd "$repo_root" && cargo +nightly build -p vibra-kernel --features boot-log-to-usb \
-    -Z build-std=core,alloc,compiler_builtins -Z build-std-features)
-
-echo "==> Installing kernel into hdd.img"
-mcopy -o -i "$hdd" "$kernel_elf" ::/kernel.elf
+echo "==> Enabling log=vibralog on a disposable boot disk"
+hdd=$(mktemp "$log_dir/boot-log-XXXXXX.img")
+trap 'rm -f "$hdd"' EXIT
+cp --sparse=always "$base" "$hdd"
+sed -e '/^[[:space:]]*cmdline:/d' -e '/kernel_path:/a\    cmdline: log=vibralog' \
+    "$repo_root/limine.conf" | mcopy -o -i "$hdd" - ::/limine/limine.conf
 
 echo "==> Preparing VIBRALOG disk (64 MiB, superfloppy FAT32)"
 rm -f "$disk"
@@ -66,7 +64,7 @@ qemu_key() {
         '.') echo "dot" ;;
         '/') echo "slash" ;;
         # Верхний регистр требует shift: иначе sendkey молча теряет символ.
-        [A-Z]) printf 'shift-%s\n' "$(printf '%s' "$1" | tr 'A-Z' 'a-z')" ;;
+        [A-Z]) printf 'shift-%s\n' "${1,,}" ;;
         *) echo "$1" ;;
     esac
 }
@@ -106,7 +104,11 @@ rm -f "$log_file" "$serial_ready"
     -device nec-usb-xhci,id=xhci \
     -drive if=none,id=logdisk,file="$disk",format=raw \
     -device usb-storage,drive=logdisk,bus=xhci.0 \
-    >/dev/null 2>"$log_dir/qemu-boot-log-stderr.log" || true
+    >/dev/null 2>"$log_dir/qemu-boot-log-stderr.log" || {
+        cat "$log_dir/qemu-boot-log-stderr.log" >&2
+        echo "boot-log-test: QEMU failed or timed out" >&2
+        exit 1
+    }
 
 if [[ -s "$log_dir/qemu-boot-log-stderr.log" ]]; then
     echo "  qemu stderr:"

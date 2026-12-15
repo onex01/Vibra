@@ -7,12 +7,10 @@
 // Порядок имён: сначала SATA (`sda`...), затем USB продолжает буквы. На
 // ThinkPad T450 внутренний SSD — sda, загрузочная флешка — sdb.
 
-use super::disk::DiskIo;
+use super::disk::{DiskIo, SharedDisk};
 use super::disk_manager::{DiskEntry, DiskManager};
 use super::partition::{detect_fs_type, part_name, read_partitions};
 use alloc::boxed::Box;
-use alloc::sync::Arc;
-use spin::Mutex;
 
 /// Обнаружить блочные устройства и их разделы.
 ///
@@ -60,7 +58,7 @@ fn probe_ide(mgr: &mut DiskManager, first_index: usize) -> (usize, usize) {
             info.model
         );
 
-        let shared: Arc<Mutex<Box<dyn DiskIo>>> = Arc::new(Mutex::new(disk));
+        let shared = SharedDisk::new(disk);
         added += register(
             mgr,
             &disk_name,
@@ -103,7 +101,7 @@ fn probe_atapi(mgr: &mut DiskManager, _first_index: usize) -> (usize, usize) {
         );
 
         let ss = disk.sector_size();
-        let shared: Arc<Mutex<Box<dyn DiskIo>>> = Arc::new(Mutex::new(Box::new(disk)));
+        let shared = SharedDisk::new(Box::new(disk));
         added += register(
             mgr,
             &name,
@@ -152,11 +150,10 @@ fn probe_ahci(mgr: &mut DiskManager) -> (usize, usize) {
             }
         );
 
-        let shared: Arc<Mutex<Box<dyn DiskIo>>> =
-            Arc::new(Mutex::new(Box::new(crate::drivers::ahci::AhciDisk::with_sector_size(
+        let shared = SharedDisk::new(Box::new(crate::drivers::ahci::AhciDisk::with_sector_size(
                 *port,
                 info.as_ref().map(|i| i.sector_size).unwrap_or(512),
-            ))));
+            )));
 
         added += register(
             mgr,
@@ -207,7 +204,7 @@ fn probe_nvme(mgr: &mut DiskManager, first_index: usize) -> (usize, usize) {
 
     let (model, serial) = crate::drivers::nvme::metadata()
         .unwrap_or_else(|| (alloc::string::String::new(), alloc::string::String::new()));
-    let shared: Arc<Mutex<Box<dyn DiskIo>>> = Arc::new(Mutex::new(disk));
+    let shared = SharedDisk::new(disk);
     (
         register(
             mgr,
@@ -250,7 +247,7 @@ fn probe_usb(mgr: &mut DiskManager, first_index: usize) -> usize {
         );
 
         let model = alloc::format!("{} {}", info.vendor, info.product);
-        let shared: Arc<Mutex<Box<dyn DiskIo>>> = Arc::new(Mutex::new(disk));
+        let shared = SharedDisk::new(disk);
         added += register(
             mgr,
             &disk_name,
@@ -325,7 +322,7 @@ struct DiskMeta<'a> {
 fn register(
     mgr: &mut DiskManager,
     disk_name: &str,
-    shared: Arc<Mutex<Box<dyn DiskIo>>>,
+    shared: SharedDisk,
     sectors: u64,
     meta: DiskMeta<'_>,
 ) -> usize {
@@ -333,7 +330,7 @@ fn register(
 
     // Тип ФС самого диска (актуально для «superfloppy» без таблицы).
     let (disk_fs, disk_label) = {
-        let mut view = SharedDisk::new(shared.clone());
+        let mut view = shared.clone();
         let fs = detect_fs_type(&mut view);
         let label = fs_label(&mut view, fs);
         (fs, label)
@@ -355,7 +352,7 @@ fn register(
     added += 1;
 
     let parts = {
-        let mut view = SharedDisk::new(shared.clone());
+        let mut view = shared.clone();
         read_partitions(&mut view)
     };
 
@@ -399,37 +396,4 @@ fn register(
     }
 
     added
-}
-
-/// Тонкая обёртка `Arc<Mutex<Box<dyn DiskIo>>>` в `DiskIo` для проб.
-struct SharedDisk {
-    inner: Arc<Mutex<Box<dyn DiskIo>>>,
-}
-
-impl SharedDisk {
-    fn new(inner: Arc<Mutex<Box<dyn DiskIo>>>) -> Self {
-        Self { inner }
-    }
-}
-
-impl DiskIo for SharedDisk {
-    fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), super::vfs::FsError> {
-        self.inner.lock().read(sector, buf)
-    }
-
-    fn write(&mut self, sector: u64, buf: &[u8]) -> Result<(), super::vfs::FsError> {
-        self.inner.lock().write(sector, buf)
-    }
-
-    fn sector_size(&self) -> usize {
-        self.inner.lock().sector_size()
-    }
-
-    fn is_read_only(&self) -> bool {
-        self.inner.lock().is_read_only()
-    }
-
-    fn read_lba(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), super::vfs::FsError> {
-        self.inner.lock().read_lba(lba, buf)
-    }
 }

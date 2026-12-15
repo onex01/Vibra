@@ -317,6 +317,7 @@ pub fn diag_usb(console: &mut Console) {
     }
 
     console.print_colored("[boot log sink]\n", COLOR_YELLOW);
+    console.print(&format!("  policy: {}\n", crate::boot_log::usb::policy()));
     if crate::boot_log::usb::is_attached() {
         console.print(&format!(
             "  VIBRALOG: attached, {} bytes written, ring {} bytes total\n",
@@ -325,12 +326,8 @@ pub fn diag_usb(console: &mut Console) {
         ));
     } else {
         console.print(&format!(
-            "  VIBRALOG: not attached (feature {}), ring {} bytes total\n",
-            if cfg!(feature = "boot-log-to-usb") {
-                "on"
-            } else {
-                "off"
-            },
+            "  VIBRALOG: not attached ({}), ring {} bytes total\n",
+            crate::boot_log::usb::reason(),
             crate::boot_log::total_len()
         ));
     }

@@ -10,12 +10,8 @@ spin = "0.9.8"
 [features]
 default = ["serial-debug"]
 serial-debug = []
-# Включает raw-запись boot-лога в LBA 2/3 первого SATA-порта.
-# ОПАСНО на реальном железе: на внутреннем SSD это GPT partition entries.
-# Только для тестового носителя.
-boot-log-to-disk = []
-# Запись boot-лога в /VIBRA.LOG на FAT32-раздел с меткой VIBRALOG
-# (USB mass storage или второй SATA-диск). Двойное согласие: feature + метка.
+# Для совместимости со старыми командами сборки. Разрешение на запись
+# во всех сборках задаётся при загрузке через cmdline: log=vibralog.
 boot-log-to-usb = []
 
 [lib]

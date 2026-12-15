@@ -5,15 +5,12 @@
 // PartitionDisk делает именно это: транслирует номера секторов, добавляя
 // смещение раздела, и не даёт выйти за его границы.
 
-use super::disk::DiskIo;
+use super::disk::{DiskIo, SharedDisk};
 use super::vfs::FsError;
-use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use alloc::format;
-use spin::Mutex;
 
 /// Тип раздела (определяется по таблице разделов, а не по содержимому).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -57,13 +54,13 @@ pub struct Partition {
 /// (4096 на 4Kn), из-за чего окно раздела уезжало в 8 раз дальше и ФС
 /// читалась как «unknown».
 pub struct PartitionDisk {
-    inner: Arc<Mutex<Box<dyn DiskIo>>>,
+    inner: SharedDisk,
     offset: u64,
     sectors: u64,
 }
 
 impl PartitionDisk {
-    pub fn new(inner: Arc<Mutex<Box<dyn DiskIo>>>, offset: u64, sectors: u64) -> Self {
+    pub fn new(inner: SharedDisk, offset: u64, sectors: u64) -> Self {
         Self { inner, offset, sectors }
     }
 
@@ -81,37 +78,36 @@ impl PartitionDisk {
 }
 
 impl DiskIo for PartitionDisk {
+    fn volume_id(&self) -> Option<(usize, u64)> {
+        Some((self.inner.id(), self.offset))
+    }
+
     fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), FsError> {
         self.check(sector, buf)?;
         let target = self.offset.checked_add(sector).ok_or(FsError::IoError)?;
-        self.inner.lock().read(target, buf)
+        self.inner.read(target, buf)
     }
 
     fn write(&mut self, sector: u64, buf: &[u8]) -> Result<(), FsError> {
         self.check(sector, buf)?;
         let target = self.offset.checked_add(sector).ok_or(FsError::IoError)?;
-        self.inner.lock().write(target, buf)
+        self.inner.write(target, buf)
     }
 
     fn sector_size(&self) -> usize {
-        self.inner.lock().sector_size()
+        self.inner.sector_size()
     }
 
     fn is_read_only(&self) -> bool {
-        self.inner.lock().is_read_only()
+        self.inner.is_read_only()
     }
 
     fn read_lba(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), FsError> {
         // LBA — в логических секторах устройства, а `offset` — в 512-байтных.
-        let ss = self.inner.lock().sector_size().max(512) as u64;
-        let byte = self.offset
-            .checked_mul(512).ok_or(FsError::IoError)?
-            .checked_add(lba.checked_mul(ss).ok_or(FsError::IoError)?)
-            .ok_or(FsError::IoError)?;
-        if byte % 512 != 0 {
-            return Err(FsError::InvalidPath);
-        }
-        self.inner.lock().read(byte / 512, buf)
+        let ss = self.sector_size() as u64;
+        if ss == 0 || ss % 512 != 0 { return Err(FsError::InvalidPath); }
+        let relative = lba.checked_mul(ss / 512).ok_or(FsError::IoError)?;
+        self.read(relative, buf)
     }
 }
 

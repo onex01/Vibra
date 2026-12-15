@@ -250,14 +250,6 @@ setup:
 		fi; \
 	fi
 
-	@echo "==> Creating limine.conf..."
-	@printf "timeout: 0\n" > limine.conf
-	@printf "graphics: yes\n" >> limine.conf
-	@printf "\n" >> limine.conf
-	@printf "/Vibra\n" >> limine.conf
-	@printf "    protocol: limine\n" >> limine.conf
-	@printf "    kernel_path: boot():/kernel.elf\n" >> limine.conf
-	
 	@echo "==> Creating FAT32 disk image (64MB)..."
 	@dd if=/dev/zero of=$(BUILD_DIR)/hdd.img bs=1M count=64 status=none
 	@mkfs.fat -F 32 -n VIBRA $(BUILD_DIR)/hdd.img
@@ -452,10 +444,10 @@ uefi-usb:
 	@ln -sf $(notdir $(UEFI_IMG)) $(BUILD_DIR)/vibra-uefi.img
 
 
-# === Boot-лог на USB (feature boot-log-to-usb) ===
+# === Boot-лог на выделенном томе VIBRALOG ===
 #
 # Ядро пишет кольцевой boot-лог в /VIBRA.LOG на FAT32-раздел с меткой
-# VIBRALOG. Двойное согласие: feature при сборке + метка тома.
+# VIBRALOG при явном log=vibralog в limine-debug.conf.
 
 # Минимальный FAT32 — 33 МиБ; держим запас, но не раздуваем ISO.
 LOG_PARTITION_MB ?= 48
@@ -464,13 +456,11 @@ USB_DEBUG_SIZE_MB ?= 256
 USB_DEBUG_ESP_MB ?= 64
 USB_DEBUG_KERNEL_MB ?= 64
 
-# Ядро с записью лога на USB (для образов usb-debug / iso-debug).
-boot-log-kernel:
-	$(CARGO) build -p vibra-kernel $(CARGO_FEATURES) $(CARGO_PROFILE) --features boot-log-to-usb \
-		-Z build-std=core,alloc,compiler_builtins -Z build-std-features
+# Совместимость со старыми сценариями. Политику задаёт командная строка Limine.
+boot-log-kernel: kernel
 
 # End-to-end: USB-накопитель с разделом VIBRALOG, проверка содержимого лога.
-boot-log-test:
+boot-log-test: build
 	@QEMU="$(QEMU)" bash scripts/qemu-boot-log-test.sh
 
 # USB-накопитель через VFS: mount fat32, ls, cat, запись (`cp`).
