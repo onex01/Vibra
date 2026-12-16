@@ -1,5 +1,9 @@
-//! Host-image experiments: replace existing data or append a small root file.
-//! No kernel caller. An interrupted create can require offline repair.
+//! Host-image experiments: replace, create or recover an interrupted create.
+//! No kernel caller.
+
+#[path = "exfat_image_recover.rs"]
+mod recovery;
+pub(crate) use recovery::{recover_create, RecoveryError, RecoveryOutcome};
 
 use super::{rd_u16, rd_u32, rd_u64, ExfatBoot, EXFAT_NAME};
 use crate::fs::disk::DiskIo;
@@ -29,6 +33,7 @@ struct Plan {
     boot_sector: Sector,
     allocation_change: bool,
     hidden: Vec<(u64, Sector)>,
+    payload_sectors: usize,
     publish: Vec<(u64, Sector)>,
 }
 
@@ -513,6 +518,7 @@ fn plan_replace(
         boot_sector,
         allocation_change: false,
         hidden: Vec::new(),
+        payload_sectors: 0,
         publish,
     })
 }
@@ -625,6 +631,8 @@ fn plan_create(
         edit_sector(volume.disk, &mut allocation, bitmap.lbas[byte / SECTOR])?[byte % SECTOR] |=
             1 << (bit % 8);
     }
+    let payload_sectors = hidden.len();
+    // Reverse recovery must leave bitmap clear before restoring FAT links.
     hidden.extend(fat);
     hidden.extend(allocation);
 
@@ -649,6 +657,7 @@ fn plan_create(
         boot_sector,
         allocation_change: true,
         hidden,
+        payload_sectors,
         publish: vec![(
             root.lbas[index],
             root.bytes[offset..offset + SECTOR].try_into().unwrap(),

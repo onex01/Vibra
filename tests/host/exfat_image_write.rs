@@ -1,6 +1,8 @@
 use crate::fs::disk::DiskIo;
 use crate::fs::exfat::{
-    image_write::{create, replace, ImageWriteError},
+    image_write::{
+        create, recover_create, replace, ImageWriteError, RecoveryError, RecoveryOutcome,
+    },
     ExfatFs,
 };
 use crate::fs::vfs::{FileSystem, FsError};
@@ -185,11 +187,15 @@ struct ImageDisk {
 
 impl ImageDisk {
     fn open(path: &Path, payload: u64) -> Self {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .unwrap();
+        Self::open_mode(path, payload, false)
+    }
+
+    fn baseline(path: &Path, payload: u64) -> Self {
+        Self::open_mode(path, payload, true)
+    }
+
+    fn open_mode(path: &Path, payload: u64, ro: bool) -> Self {
+        let file = OpenOptions::new().read(true).write(!ro).open(path).unwrap();
         assert!(file.metadata().unwrap().is_file());
         // Private disposable images plus a lock held for the adapter's lifetime.
         // The lock only excludes cooperating openers, not a mounted filesystem.
@@ -201,7 +207,7 @@ impl ImageDisk {
             fault: None,
             payload,
             skip_flush: false,
-            ro: false,
+            ro,
             sector_size: 512,
             fail_read: None,
         }
@@ -248,7 +254,10 @@ impl DiskIo for ImageDisk {
             self.actions.is_empty(),
             "all preflight reads must precede the first barrier"
         );
-        if self.fail_read == Some(lba) {
+        if self
+            .fail_read
+            .is_some_and(|bad| (lba..lba + dest.len() as u64 / 512).contains(&bad))
+        {
             return Err(FsError::IoError);
         }
         self.file
@@ -257,6 +266,7 @@ impl DiskIo for ImageDisk {
     }
 
     fn write(&mut self, lba: u64, data: &[u8]) -> Result<(), FsError> {
+        assert!(!self.ro);
         assert!(self.pending.is_none());
         assert_eq!(data.len(), 512);
         self.actions.push(if lba == self.payload {
@@ -269,6 +279,7 @@ impl DiskIo for ImageDisk {
     }
 
     fn flush(&mut self) -> Result<(), FsError> {
+        assert!(!self.ro);
         self.actions.push(Action::Flush);
         if self.skip_flush {
             return Err(FsError::NotSupported);
@@ -295,6 +306,18 @@ impl Drop for ImageDisk {
 fn replaced(disk: &mut ImageDisk) -> Result<(), ImageWriteError> {
     let capacity = disk.capacity();
     replace(disk, capacity, MountAccess::ReadWrite, "NOTE.TXT", &NEW)
+}
+
+fn recover(
+    disk: &mut ImageDisk,
+    baseline: &Path,
+    name: &str,
+    data: &[u8],
+) -> Result<RecoveryOutcome, RecoveryError> {
+    let mut source = ImageDisk::baseline(baseline, disk.payload);
+    let cap = disk.capacity();
+    assert_eq!(source.capacity(), cap);
+    recover_create(disk, &mut source, cap, MountAccess::ReadWrite, name, data)
 }
 
 fn content(path: &Path, payload: u64) -> [u8; OLD.len()] {
@@ -469,6 +492,7 @@ fn create_fragmented_file_and_inject_every_barrier_failure() {
         .collect();
     let mut orphans = 0;
     let mut failures = 0;
+    let mut recovered = 0;
     for cut in std::iter::once(None).chain((1..=order.len()).flat_map(|step| {
         [
             Persist::None,
@@ -554,9 +578,298 @@ fn create_fragmented_file_and_inject_every_barrier_failure() {
             fs::read(&path).unwrap() == expected_image,
             "unexpected bytes: {cut:?}"
         );
+
+        let mut repaired = expected_image.clone();
+        let dirty = repaired[106] == 2;
+        let mut undo = Vec::new();
+        if dirty && !visible {
+            for lba in [geo.root + 1, geo.root, geo.bitmap, geo.fat] {
+                let offset = lba as usize * 512;
+                let range = offset..offset + 512;
+                if repaired[range.clone()] != baseline[range.clone()] {
+                    repaired[range.clone()].copy_from_slice(&baseline[range]);
+                    undo.push(lba);
+                }
+            }
+        }
+        let mut recovery_order = Vec::new();
+        if dirty {
+            repaired[106] = 0;
+            recovery_order.push(Action::Flush);
+            for lba in undo.into_iter().chain([0]) {
+                recovery_order.extend([Action::Write(lba), Action::Flush]);
+            }
+        }
+
+        // The fullest unpublished state exercises every undo and clean
+        // write and barrier. Each failure has its own exact byte oracle.
+        if cut.is_some_and(|(step, mode)| step == publish_step && matches!(mode, Persist::None)) {
+            exercise_recovery_faults(
+                &temp,
+                &base,
+                geo,
+                NAME,
+                &data,
+                &old,
+                &expected_image,
+                &repaired,
+                &recovery_order,
+            );
+        }
+        let mut disk = ImageDisk::open(&path, geo.payload);
+        assert_eq!(
+            recover(&mut disk, &base, NAME, &data),
+            Ok(if !dirty {
+                RecoveryOutcome::AlreadyClean
+            } else if visible {
+                RecoveryOutcome::KeptPublished
+            } else {
+                RecoveryOutcome::RolledBack
+            }),
+            "recover {cut:?}"
+        );
+        assert_eq!(disk.actions, recovery_order, "recover {cut:?}");
+        drop(disk);
+        assert!(fs::read(&path).unwrap() == repaired, "recover {cut:?}");
+        if dirty {
+            recovered += 1;
+            check(&path);
+            check_reopened(&path, geo, NAME, &data, &old, visible);
+        }
     }
     assert!(orphans > 0);
     println!("create: fsck.exfat -n passed on success and {failures} fault images ({orphans} orphaned allocations detected by the byte oracle)");
+    println!("recover: {recovered} dirty images recovered, checked and reopened");
+}
+
+fn check_reopened(path: &Path, geo: Geometry, name: &str, data: &[u8], old: &[u8], visible: bool) {
+    let mut ro = ExfatFs::new(Box::new(ImageDisk::open(path, geo.payload))).unwrap();
+    ro.mount().unwrap();
+    assert_eq!(read_file(&ro, "/note.txt", old.len()), old);
+    let path_name = format!("/{name}");
+    if visible {
+        assert_eq!(read_file(&ro, &path_name, data.len()), data);
+    } else {
+        assert!(matches!(ro.open(&path_name), Err(FsError::NotFound)));
+    }
+}
+
+fn exercise_recovery_faults(
+    temp: &Temp,
+    base: &Path,
+    geo: Geometry,
+    name: &str,
+    data: &[u8],
+    old: &[u8],
+    damaged: &[u8],
+    repaired: &[u8],
+    order: &[Action],
+) {
+    assert_eq!(
+        order,
+        &[
+            Action::Flush,
+            Action::Write(geo.root + 1),
+            Action::Flush,
+            Action::Write(geo.root),
+            Action::Flush,
+            Action::Write(geo.bitmap),
+            Action::Flush,
+            Action::Write(geo.fat),
+            Action::Flush,
+            Action::Write(0),
+            Action::Flush,
+        ]
+    );
+    let path = temp.path("recovery-copy.img");
+    for step in 1..=order.len() {
+        for mode in [
+            Persist::None,
+            Persist::Prefix(1),
+            Persist::Prefix(256),
+            Persist::Prefix(500),
+            Persist::All,
+        ] {
+            fs::write(&path, damaged).unwrap();
+            let mut disk = ImageDisk::open(&path, geo.payload);
+            disk.fault = Some((step, mode));
+            assert_eq!(
+                recover(&mut disk, base, name, data),
+                Err(if step == 1 {
+                    RecoveryError::Rejected(FsError::IoError)
+                } else {
+                    RecoveryError::Interrupted(FsError::IoError)
+                }),
+                "{step} {mode:?}"
+            );
+            assert_eq!(disk.actions, order[..step]);
+            drop(disk);
+
+            let mut expected = damaged.to_vec();
+            for (i, action) in order[..step].iter().enumerate() {
+                if let Action::Write(lba) = action {
+                    let offset = *lba as usize * 512;
+                    let n = if i + 2 < step {
+                        512
+                    } else {
+                        match mode {
+                            Persist::None => 0,
+                            Persist::Prefix(n) => n,
+                            Persist::All => 512,
+                        }
+                    };
+                    let range = offset..offset + n;
+                    expected[range.clone()].copy_from_slice(&repaired[range]);
+                }
+            }
+            assert!(fs::read(&path).unwrap() == expected, "{step} {mode:?}");
+            check_reopened(&path, geo, name, data, old, false);
+
+            let mut disk = ImageDisk::open(&path, geo.payload);
+            assert_eq!(
+                recover(&mut disk, base, name, data),
+                Ok(if expected[106] == 2 {
+                    RecoveryOutcome::RolledBack
+                } else {
+                    RecoveryOutcome::AlreadyClean
+                }),
+                "retry {step} {mode:?}"
+            );
+            drop(disk);
+            assert!(
+                fs::read(&path).unwrap() == repaired,
+                "retry {step} {mode:?}"
+            );
+            check(&path);
+            check_reopened(&path, geo, name, data, old, false);
+        }
+    }
+    println!(
+        "recover: {} interrupted rollbacks, all revalidated after reopening",
+        order.len() * 5
+    );
+
+    // Strict admission excludes any remaining orphan; this also proves the
+    // reclaimed clusters can be allocated again and their slack overwritten.
+    let mut disk = ImageDisk::open(&path, geo.payload);
+    let cap = disk.capacity();
+    create(&mut disk, cap, MountAccess::ReadWrite, name, data).unwrap();
+    drop(disk);
+    check(&path);
+    check_reopened(&path, geo, name, data, old, true);
+}
+
+#[test]
+#[ignore = "requires mkfs.exfat and fsck.exfat; run make exfat-image-write-test"]
+fn recovery_rejects_unproven_ownership_without_writes() {
+    const NAME: &str = "NEW.TXT";
+    let temp = Temp::new();
+    let base = temp.path("baseline.img");
+    let source = temp.path("interrupted.img");
+    let candidate = temp.path("candidate.img");
+    let geo = fixture(&base);
+    fs::copy(&base, &source).unwrap();
+    let mut disk = ImageDisk::open(&source, geo.payload);
+    // Obtain a fully staged create with only its primary EntryType hidden.
+    // 1 probe, then boot, 8 payload, FAT, bitmap, and one directory sector.
+    disk.fault = Some((26, Persist::None));
+    let cap = disk.capacity();
+    assert_eq!(
+        create(&mut disk, cap, MountAccess::ReadWrite, NAME, &NEW),
+        Err(ImageWriteError::Publication(PublishFailure::Unknown(
+            FsError::IoError
+        )))
+    );
+    drop(disk);
+    let baseline = fs::read(&base).unwrap();
+    let interrupted = fs::read(&source).unwrap();
+    let root = geo.root as usize * 512;
+    let end = baseline[root..root + 512]
+        .chunks_exact(32)
+        .position(|s| s[0] == 0)
+        .unwrap()
+        * 32;
+    let live = ((geo.payload - geo.heap) / 8) as usize;
+    let file_offset = geo.payload as usize * 512;
+    let new_offset = file_offset + 4096;
+    let bitmap = geo.bitmap as usize * 512;
+    let fat = geo.fat as usize * 512;
+
+    for case in [
+        "live-data",
+        "live-slack",
+        "live-bit-clear",
+        "foreign-orphan",
+        "foreign-fat",
+        "wrong-dir-shape",
+        "published-with-free-chain",
+        "allocation-out-of-order",
+        "dirty-with-media-error",
+        "differing-backup",
+        "clean-with-orphans",
+        "wrong-name",
+        "wrong-payload",
+        "unreadable",
+        "ro",
+        "cancel",
+        "no-barrier",
+    ] {
+        let mut before = interrupted.clone();
+        let mut name = NAME;
+        let mut data = &NEW;
+        let mut err = FsError::NotSupported;
+        match case {
+            "live-data" => before[file_offset] ^= 1,
+            "live-slack" => before[file_offset + OLD.len()] ^= 1,
+            "live-bit-clear" => before[bitmap + live / 8] &= !(1 << (live % 8)),
+            "foreign-orphan" => before[bitmap + (live + 2) / 8] |= 1 << ((live + 2) % 8),
+            "foreign-fat" => before[fat + (live + 4) * 4] = 2,
+            "wrong-dir-shape" => before[root + end + 1] = 3,
+            "published-with-free-chain" => {
+                before[root + end] = 0x85;
+                before[bitmap..bitmap + 512].copy_from_slice(&baseline[bitmap..bitmap + 512]);
+            }
+            "allocation-out-of-order" => {
+                before[new_offset] = baseline[new_offset];
+            }
+            "dirty-with-media-error" => before[106] |= 4,
+            "differing-backup" => before[12 * 512 + 112] = 0xff,
+            "clean-with-orphans" => before[106] = 0,
+            "wrong-name" => name = "BAD.TXT",
+            "wrong-payload" => data = &OLD,
+            "unreadable" => err = FsError::IoError,
+            "ro" => err = FsError::ReadOnly,
+            "cancel" => err = FsError::Cancelled,
+            "no-barrier" => {}
+            _ => unreachable!(),
+        }
+        fs::write(&candidate, &before).unwrap();
+        let mut disk = ImageDisk::open(&candidate, geo.payload);
+        match case {
+            "no-barrier" => disk.skip_flush = true,
+            "unreadable" => disk.fail_read = Some(geo.payload),
+            "ro" => disk.ro = true,
+            "cancel" => crate::CANCEL_AFTER.set(Some(30)),
+            _ => {}
+        }
+        assert_eq!(
+            recover(&mut disk, &base, name, data),
+            Err(RecoveryError::Rejected(err)),
+            "{case}"
+        );
+        assert_eq!(
+            disk.actions.as_slice(),
+            if disk.skip_flush {
+                &[Action::Flush][..]
+            } else {
+                &[]
+            },
+            "{case}"
+        );
+        drop(disk);
+        assert!(fs::read(&candidate).unwrap() == before, "{case}");
+    }
+    assert!(fs::read(&base).unwrap() == baseline);
 }
 
 #[test]
