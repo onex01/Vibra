@@ -201,6 +201,10 @@ shell-test: build
 host-test:
 	@bash scripts/host-test.sh
 
+.PHONY: exfat-image-write-test
+exfat-image-write-test:
+	@bash scripts/host-test.sh --lib exfat_image_write:: -- --ignored --nocapture
+
 file-operations-test:
 	@bash scripts/host-test.sh --lib file_operations::
 

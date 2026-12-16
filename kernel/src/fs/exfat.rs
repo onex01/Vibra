@@ -26,6 +26,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 use spin::Mutex;
 
+#[cfg(test)] // No kernel mount or block device can opt into the image experiment.
+#[path = "exfat_image_write.rs"]
+pub(crate) mod image_write;
+
 const EXFAT_NAME: &[u8; 8] = b"EXFAT   ";
 
 /// Максимум, который готовы прочитать из одного каталога.

@@ -1,7 +1,9 @@
 //! Lifecycle of one staged create or replacement. This model owns no file,
 //! invokes no I/O itself, and does nothing on drop.
 //!
-//! Future adapter: apply `open` after `fs::resolve_fs` and before
+//! The first consumer is the host-only exFAT one-sector replacement. Its
+//! staging is in RAM; durability and volume admission belong to the backend.
+//! For a future VFS adapter: apply `open` after `fs::resolve_fs` and before
 //! `FileSystem::stage`. Keep the session alongside `PendingWrite` and drive it
 //! from `operations::publish` and the staged branch of `operations::transfer_file`.
 //! A backend must stage out of sight and revalidate the destination at publish
@@ -47,11 +49,14 @@ pub(crate) enum StepError<E> {
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum PublishFailure<E> {
     /// Destination is unchanged and the private staging area can still be aborted.
+    /// This does not promise unchanged volume bookkeeping (e.g. a dirty bit).
     Unpublished(E),
-    /// Publication succeeded, but a subsequent step failed (e.g. reclamation).
+    /// Publication succeeded, but a subsequent step failed (e.g. reclamation
+    /// or recording that the volume is clean).
     /// Report the error without aborting or treating the destination as unchanged.
     Published(E),
-    /// Backend cannot rule out publication. Do not retry or abort: recovery
+    /// Backend cannot rule out publication (including after a lost write or
+    /// barrier acknowledgement). Do not retry or abort: recovery
     /// must inspect the actual destination before modifying it.
     Unknown(E),
 }

@@ -2,8 +2,8 @@ pub(crate) mod slot;
 mod operations;
 pub use operations::*;
 mod transfer;
-#[allow(dead_code)] // Isolated contract model; backend integration is pending.
-mod write_contract;
+#[cfg_attr(not(test), allow(dead_code))] // No production backend uses the contract yet.
+pub(crate) mod write_contract;
 pub use transfer::*;
 pub mod vfs;
 pub mod mount;

@@ -5,6 +5,7 @@ extern crate alloc;
 use std::cell::Cell;
 pub use std::println;
 
+mod exfat_image_write;
 mod file_operations;
 #[path = "../../kernel/src/boot_log/append.rs"]
 mod log_append;
