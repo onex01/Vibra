@@ -1,4 +1,4 @@
-//! Read-only, single-device Btrfs top-level tree. Disk format: Btrfs on-disk
+//! Read-only, single-device Btrfs. Disk format: Btrfs on-disk
 //! format specification; no kernel code from other projects is used here.
 //! See docs/btrfs.md for admission rules and coverage.
 use super::disk::DiskIo;
@@ -18,8 +18,13 @@ const MAX_BLOCKS: usize = 8192;
 const MAX_EXTENTS: usize = 8192;
 const CHUNK: u8 = 228;
 const ROOT: u8 = 132;
+const ROOT_BACKREF: u8 = 144;
+const ROOT_REF: u8 = 156;
 const INODE: u8 = 1;
 const DIR_INDEX: u8 = 96;
+const DIR_TYPE: u8 = 2;
+const FIRST_FREE_OBJECTID: u64 = 256;
+const LAST_FREE_OBJECTID: u64 = u64::MAX - 255;
 const FILE_EXTENT: u8 = 108;
 const CSUM: u8 = 128;
 const CSUM_OBJECT: u64 = u64::MAX - 9;
@@ -322,6 +327,23 @@ impl Volume {
             .filter(|(block, i)| block.key(*i) == key)
             .ok_or(FsError::NotFound)
     }
+
+    fn read_root(&self, roots: Tree, id: u64) -> Result<(Tree, u64), FsError> {
+        let (block, idx) = self.exact(roots, Key(id, ROOT, 0)).map_err(missing_is_corrupt)?;
+        let item = block.item(idx);
+        if item.len() < 239 || u64_at(item, 160) > roots.generation || u32_at(item, 216) == 0 {
+            return Err(CORRUPT);
+        }
+        Ok((
+            Tree {
+                generation: u64_at(item, 160),
+                logical: u64_at(item, 176),
+                owner: id,
+                level: item[238],
+            },
+            u64_at(item, 168),
+        ))
+    }
 }
 
 struct Block {
@@ -365,6 +387,7 @@ impl Block {
 
 pub struct BtrfsFs {
     vol: Arc<Volume>,
+    roots: Tree,
     files: Tree,
     csums: Tree,
     root: u64,
@@ -484,35 +507,17 @@ impl BtrfsFs {
             return Err(CORRUPT);
         }
         vol.chunks = chunks;
-        let rt = Tree {
+        let roots = Tree {
             logical: u64_at(&sb, 80),
             generation: u64_at(&sb, 72),
             owner: 1,
             level: sb[198],
         };
-        let read_root = |id| {
-            let (block, idx) = vol
-                .exact(rt, Key(id, ROOT, 0))
-                .map_err(missing_is_corrupt)?;
-            let item = block.item(idx);
-            if item.len() < 239 || u64_at(item, 160) > rt.generation || u32_at(item, 216) == 0 {
-                return Err(CORRUPT);
-            }
-            Ok((
-                Tree {
-                    generation: u64_at(item, 160),
-                    logical: u64_at(item, 176),
-                    owner: id,
-                    level: item[238],
-                },
-                u64_at(item, 168),
-            ))
-        };
-        let (files, root) = read_root(5)?;
-        if root != 256 {
+        let (files, root) = vol.read_root(roots, 5)?;
+        if root != FIRST_FREE_OBJECTID {
             return Err(CORRUPT);
         }
-        let (csums, _) = read_root(7)?;
+        let (csums, _) = vol.read_root(roots, 7)?;
         // Validate checksum ranges in key order, including at leaf boundaries.
         // A floor lookup or its cached item is unambiguous only after this pass.
         let mut previous_end = 0;
@@ -525,20 +530,21 @@ impl BtrfsFs {
         })?;
         let fs = Self {
             vol: Arc::new(vol),
+            roots,
             files,
             root,
             csums,
             no_holes: incompat & NO_HOLES != 0,
             identity,
         };
-        if fs.inode(root).map_err(missing_is_corrupt)?.kind != FileType::Directory {
+        if fs.inode(files, root).map_err(missing_is_corrupt)?.kind != FileType::Directory {
             return Err(CORRUPT);
         }
         Ok(fs)
     }
 
-    fn inode(&self, oid: u64) -> Result<Inode, FsError> {
-        let (block, i) = self.vol.exact(self.files, Key(oid, INODE, 0))?;
+    fn inode(&self, tree: Tree, oid: u64) -> Result<Inode, FsError> {
+        let (block, i) = self.vol.exact(tree, Key(oid, INODE, 0))?;
         let b = block.item(i);
         if b.len() != 160 {
             return Err(CORRUPT);
@@ -551,6 +557,7 @@ impl BtrfsFs {
             _ => FileType::Device,
         };
         Ok(Inode {
+            tree,
             oid,
             kind,
             permissions: Permissions::new(mode as u16),
@@ -565,17 +572,17 @@ impl BtrfsFs {
     fn directory(
         &self,
         dir: Inode,
-        mut visit: impl FnMut(&str, Key) -> Result<(), FsError>,
+        mut visit: impl FnMut(DirIndex<'_>) -> Result<(), FsError>,
     ) -> Result<(), FsError> {
         if dir.kind != FileType::Directory {
             return Err(FsError::NotADirectory);
         }
         let mut count = 0;
         self.vol.scan(
-            self.files,
+            dir.tree,
             Key(dir.oid, DIR_INDEX, 0),
             Key(dir.oid, DIR_INDEX, u64::MAX),
-            |_, b| {
+            |index, b| {
                 count += 1;
                 if count > MAX_ENTRIES {
                     return Err(FsError::ResourceLimit);
@@ -592,38 +599,76 @@ impl BtrfsFs {
                 if name == "." || name == ".." || name.contains(['/', '\0']) {
                     return Err(CORRUPT);
                 }
-                visit(name, key)
+                visit(DirIndex { name, target: key, sequence: index.2, kind: b[29] })
             },
         )
     }
     fn resolve(&self, path: &str) -> Result<Inode, FsError> {
-        let mut cur = self.inode(self.root)?;
+        let mut cur = self.inode(self.files, self.root)?;
         for part in path.split('/').filter(|p| !p.is_empty() && *p != ".") {
             if part == ".." {
                 return Err(FsError::InvalidPath);
             }
             let mut found = None;
-            self.directory(cur, |name, target| {
-                if name != part {
+            self.directory(cur, |entry| {
+                if entry.name != part {
                     return Ok(());
                 }
-                if found.replace(target).is_some() {
+                if found.replace((entry.target, entry.sequence, entry.kind)).is_some() {
                     return Err(CORRUPT);
                 }
                 Ok(())
             })?;
-            cur = self.dir_target(found.ok_or(FsError::NotFound)?)?;
+            let (target, sequence, kind) = found.ok_or(FsError::NotFound)?;
+            cur = self.dir_target(cur, DirIndex { name: part, target, sequence, kind })?;
         }
         Ok(cur)
     }
-    fn dir_target(&self, target: Key) -> Result<Inode, FsError> {
+    fn dir_target(&self, parent: Inode, entry: DirIndex<'_>) -> Result<Inode, FsError> {
+        let DirIndex { name, target, sequence, kind } = entry;
         if target.1 == ROOT {
-            return Err(FsError::NotSupported);
+            // A directory entry pointing at ROOT_ITEM denotes a subvolume,
+            // not an inode in the current filesystem tree. Linux follows it
+            // only after validating the matching ROOT_REF (including name
+            // and containing directory inode).
+            if kind != DIR_TYPE
+                || !(FIRST_FREE_OBJECTID..=LAST_FREE_OBJECTID).contains(&target.0)
+                || target.0 == parent.tree.owner
+            {
+                return Err(CORRUPT);
+            }
+            // Snapshot roots can have nonzero offsets and shared blocks
+            // stamped with another tree's owner. Keep strict block ownership.
+            if target.2 != 0 {
+                return Err(FsError::NotSupported);
+            }
+            let owner = parent.tree.owner;
+            for key in [Key(owner, ROOT_REF, target.0), Key(target.0, ROOT_BACKREF, owner)] {
+                let (block, i) = self.vol.exact(self.roots, key).map_err(missing_is_corrupt)?;
+                let item = block.item(i);
+                if item.len() != 18 + name.len()
+                    || u64_at(item, 0) != parent.oid
+                    || u64_at(item, 8) != sequence
+                    || u16_at(item, 16) as usize != name.len()
+                    || &item[18..] != name.as_bytes()
+                {
+                    return Err(CORRUPT);
+                }
+            }
+            let (tree, root) = self.vol.read_root(self.roots, target.0)?;
+            if root != FIRST_FREE_OBJECTID {
+                return Err(CORRUPT);
+            }
+            let inode = self.inode(tree, root).map_err(missing_is_corrupt)?;
+            if inode.kind != FileType::Directory {
+                return Err(CORRUPT);
+            }
+            return Ok(inode);
         }
         if target.1 != INODE || target.2 != 0 {
             return Err(CORRUPT);
         }
-        self.inode(target.0).map_err(missing_is_corrupt)
+        self.inode(parent.tree, target.0).map_err(missing_is_corrupt)
     }
 }
 
@@ -646,6 +691,7 @@ fn add_chunk(chunks: &mut Vec<Chunk>, new: Chunk) -> Result<(), FsError> {
 
 #[derive(Clone, Copy)]
 struct Inode {
+    tree: Tree,
     oid: u64,
     kind: FileType,
     permissions: Permissions,
@@ -655,6 +701,12 @@ struct Inode {
     flags: u64,
     created: u64,
     modified: u64,
+}
+struct DirIndex<'a> {
+    name: &'a str,
+    target: Key,
+    sequence: u64,
+    kind: u8,
 }
 enum Payload {
     Inline(Vec<u8>),
@@ -863,7 +915,7 @@ impl FileSystem for BtrfsFs {
         let mut extents: Vec<Extent> = Vec::new();
         let mut end = 0;
         self.vol.scan(
-            self.files,
+            inode.tree,
             Key(inode.oid, FILE_EXTENT, 0),
             Key(inode.oid, FILE_EXTENT, u64::MAX),
             |key, b| {
@@ -889,8 +941,9 @@ impl FileSystem for BtrfsFs {
     fn readdir(&mut self, path: &str) -> Result<Vec<DirEntry>, FsError> {
         let dir = self.resolve(path)?;
         let mut entries = Vec::new();
-        self.directory(dir, |name, key| {
-            let i = self.dir_target(key)?;
+        self.directory(dir, |entry| {
+            let name = entry.name;
+            let i = self.dir_target(dir, entry)?;
             let mut entry_name = String::new();
             entry_name
                 .try_reserve_exact(name.len())

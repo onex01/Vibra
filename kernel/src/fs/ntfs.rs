@@ -16,7 +16,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use alloc::sync::Arc;
-use spin::Mutex;
+use super::slot::IoSlot;
 
 const ATTR_DATA: u32 = 0x80;
 const ATTR_INDEX_ROOT: u32 = 0x90;
@@ -241,7 +241,7 @@ fn apply_fixup(rec: &mut [u8], bytes_per_sector: u16) {
 /// а не копируется в память при `open` (иначе `cat` файла больше
 /// `MAX_INDEX_BYTES` падал с `NotSupported`).
 fn read_runs_into(
-    disk: &Mutex<Box<dyn DiskIo>>,
+    disk: &IoSlot<Box<dyn DiskIo>>,
     cs: u64,
     runs: &[Run],
     offset: u64,
@@ -252,7 +252,6 @@ fn read_runs_into(
     }
     let sectors_per_cluster = (cs / 512).max(1) as u64;
     let mut done = 0usize;
-    let mut disk = disk.lock();
 
     while done < out.len() {
         let abs = offset + done as u64;
@@ -269,7 +268,7 @@ fn read_runs_into(
         let need = start + take;
         let nsectors = (need + 511) / 512;
         let mut tmp = vec![0u8; nsectors * 512];
-        disk.read(sector, &mut tmp).map_err(|_| FsError::IoError)?;
+        disk.with(|disk| disk.read(sector, &mut tmp))?;
         out[done..done + take].copy_from_slice(&tmp[start..start + take]);
 
         done += take;
@@ -324,7 +323,7 @@ fn parse_name_key(key: &[u8]) -> Option<NameInfo> {
 pub struct NtfsFs {
     /// Диск разделяется с открытыми файлами: `cat` читает потоково, а не
     /// копирует файл в память при открытии.
-    disk: Arc<Mutex<Box<dyn DiskIo>>>,
+    disk: Arc<IoSlot<Box<dyn DiskIo>>>,
     boot: NtfsBoot,
     /// Размещение $MFT ($DATA записи 0).
     mft_runs: Vec<Run>,
@@ -371,7 +370,7 @@ impl NtfsFs {
         if mft_runs.is_empty() { return Err(FsError::InvalidPath); }
 
         Ok(Self {
-            disk: Arc::new(Mutex::new(disk)),
+            disk: Arc::new(IoSlot::new(disk)),
             boot,
             mft_runs,
             mft_size,
@@ -555,7 +554,7 @@ impl NtfsFs {
 /// файл любого размера не занимает кучу целиком. Мелкие resident-файлы
 /// (атрибут $DATA внутри записи MFT) по-прежнему держатся в памяти.
 pub struct NtfsFile {
-    disk: Arc<Mutex<Box<dyn DiskIo>>>,
+    disk: Arc<IoSlot<Box<dyn DiskIo>>>,
     cluster_size: u64,
     storage: FileStorage,
     position: u64,

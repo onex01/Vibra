@@ -308,21 +308,15 @@ fn inserts_are_indivisible_at_limit() {
 #[test]
 fn linux_mount_and_fat_failures() {
     let disk = MemDisk::fat32();
-    fs::get_disk_manager()
-        .lock()
-        .add_entry(fs::disk_manager::DiskEntry {
-            name: "sdb1".into(),
-            kind: "partition",
-            sectors: 128,
-            offset: 0,
-            fs_type: "fat32",
-            driver: "ram",
-            model: String::new(),
-            serial: String::new(),
-            sector_size: 512,
-            label: "TEST".into(),
-            disk: fs::disk::SharedDisk::new(Box::new(disk.clone())),
+    {
+        let mut manager = fs::get_disk_manager().lock();
+        let shared = manager.register_disk(0xED17, 128, false, Box::new(disk.clone())).unwrap();
+        manager.add_entry(fs::disk_manager::DiskEntry {
+            name: "sdb1".into(), kind: "partition", sectors: 128, offset: 0,
+            fs_type: "fat32", driver: "ram", model: String::new(), serial: String::new(),
+            sector_size: 512, label: "TEST".into(), disk: shared,
         });
+    }
     let mut console = Console::default();
     mount::run(&[], &mut console);
     assert!(console.0.contains("sdb1"));
@@ -341,6 +335,11 @@ fn linux_mount_and_fat_failures() {
         Err(fs::FsError::ReadOnly)
     );
     mount::run(&["/dev/sdb1", "/rw", "rw"], &mut console);
+    assert!(!fs::is_mounted("/rw") && console.0.contains("Resource busy"));
+    fs::vfs_unmount("/ro").unwrap();
+    fs::vfs_unmount("/bylabel").unwrap();
+    mount::run(&["/dev/sdb1", "/rw", "rw"], &mut console);
+    assert!(fs::is_mounted("/rw"));
     let path = "/rw/note";
     fs::write_file(path, b"hello").unwrap();
     let before = disk.snapshot();
@@ -355,11 +354,8 @@ fn linux_mount_and_fat_failures() {
     disk.0.lock().unwrap().fail_write = Some(4);
     let out = run(path, &[Char('a'), SAVE, EXIT, EXIT]);
     assert!(out.contains("save failed") && out.contains("unsaved changes"));
-    assert_eq!(fs::read_file(path).unwrap(), b"hello");
-    // Пустая замена не требует новой цепочки, запись FAT происходит только
-    // при освобождении старой, уже после обновления записи каталога.
-    disk.0.lock().unwrap().fail_write = Some(1);
-    let out = run(path, &[Char('\x0b'), SAVE, EXIT]);
-    assert!(out.contains("warning: Directory updated"));
-    assert!(fs::read_file(path).unwrap().is_empty());
+    assert_eq!(fs::read_file(path), Err(fs::FsError::IoError));
+    // A staged allocation may have reached FAT before the failed data write.
+    // The old directory entry must not be republished on that registration.
+    assert!(disk.snapshot()[1024..1536] == before[1024..1536]);
 }

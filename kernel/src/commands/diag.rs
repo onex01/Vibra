@@ -808,21 +808,24 @@ fn diag_disk(console: &mut Console) {
         );
     }
 
-    let mgr = crate::fs::get_disk_manager().lock();
-    if mgr.count() == 0 {
+    let entries = crate::fs::get_disk_manager().lock().entries().to_vec();
+    if entries.is_empty() {
         console.print_colored("  no registered block devices\n", crate::framebuffer::COLOR_YELLOW);
         return;
     }
 
-    for (index, entry) in mgr.entries().iter().enumerate() {
+    for (index, entry) in entries.iter().enumerate() {
         console.print(&alloc::format!(
             "  [{}] {} ({}) {} sectors, fs={}\n",
             index, entry.name, entry.kind, entry.sectors, entry.fs_type
         ));
 
-        let Some(mut disk) = mgr.open(index) else {
-            console.print_colored("      open failed\n", crate::framebuffer::COLOR_RED);
-            continue;
+        let mut disk = match entry.open(false) {
+            Ok(disk) => disk,
+            Err(error) => {
+                console.print_colored(&alloc::format!("      open failed: {error}\n"), crate::framebuffer::COLOR_RED);
+                continue;
+            }
         };
 
         let mut sector = [0u8; 512];

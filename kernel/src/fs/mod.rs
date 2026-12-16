@@ -4,7 +4,6 @@ pub use operations::*;
 mod transfer;
 #[cfg_attr(not(test), allow(dead_code))] // No production backend uses the contract yet.
 pub(crate) mod write_contract;
-#[allow(dead_code)] // Admission model; disk and mount adapters are not wired yet.
 mod volume_lease;
 pub use transfer::*;
 pub mod vfs;
@@ -138,7 +137,10 @@ pub fn init_filesystem() {
 /// the boot-log sink or mounting filesystems on those registrations.
 #[cfg(not(test))]
 pub(crate) fn init_block_devices() {
-    let mut mgr = DiskManager::new();
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static INITIALIZED: AtomicBool = AtomicBool::new(false);
+    if INITIALIZED.swap(true, Ordering::AcqRel) { return; }
+    let mut mgr = get_disk_manager().lock().staging();
     let found = blockdev::probe(&mut mgr);
     *DISK_MANAGER.lock() = mgr;
     if found > 0 {
@@ -294,6 +296,7 @@ pub fn mount_point_of(path: &str) -> Option<String> {
 }
 
 /// Монтировать FAT32 диск (только чтение — запись на носитель пока запрещена)
+#[cfg(test)]
 pub fn mount_fat32(path: &str, disk: Box<dyn DiskIo>) -> Result<(), FsError> {
     let mut fatfs = Fat32Fs::new(disk)?;
     fatfs.mount()?;
@@ -301,6 +304,7 @@ pub fn mount_fat32(path: &str, disk: Box<dyn DiskIo>) -> Result<(), FsError> {
 }
 
 /// Монтировать FAT32 диск с записью (используется log-приёмником и тестами).
+#[cfg(test)]
 pub fn mount_fat32_rw(path: &str, disk: Box<dyn DiskIo>) -> Result<(), FsError> {
     let mut fatfs = Fat32Fs::new_rw(disk)?;
     fatfs.mount()?;
@@ -348,42 +352,24 @@ pub fn mount_exfat(path: &str, disk: Box<dyn DiskIo>) -> Result<(), FsError> {
     mount_fs(path, Box::new(exfat), true)
 }
 
-/// Смонтировать раздел/диск из реестра, определив ФС автоматически.
-///
-/// Возвращает имя смонтированной ФС (`"fat32"`, `"ext2"`, `"ntfs"`).
-/// По умолчанию — только чтение; для FAT32 запись включается
-/// `mount_auto_rw`.
-pub fn mount_auto(path: &str, disk_id: usize) -> Result<&'static str, FsError> {
-    mount_auto_mode(path, disk_id, false)
-}
-
-/// Автомонтирование FAT32 с записью (явный `rw` в команде mount).
-pub fn mount_auto_rw(path: &str, disk_id: usize) -> Result<&'static str, FsError> {
-    mount_auto_mode(path, disk_id, true)
-}
-
-fn mount_auto_mode(path: &str, disk_id: usize, write: bool) -> Result<&'static str, FsError> {
-    // Тип ФС уже определён при probe, но если запись добавлена вручную
-    // (`test-disk ram`), определяем на месте.
-    let fs_type = {
-        let mgr = get_disk_manager().lock();
-        match mgr.info(disk_id) {
-            Some((_, _, _, t)) => t,
-            None => return Err(FsError::NotFound),
-        }
-    };
-
-    let fs_type = if fs_type == "unknown" {
-        let mut probe_disk = get_disk_manager().lock().open(disk_id).ok_or(FsError::NotFound)?;
-        partition::detect_fs_type(probe_disk.as_mut())
-    } else {
+/// Open once, before probing, and retain the same admission through mount.
+pub(crate) fn mount_entry(path: &str, entry: &disk_manager::DiskEntry, write: bool, fs_type: &str) -> Result<&'static str, FsError> {
+    if write && !matches!(fs_type, "auto" | "fat32" | "vfat") {
+        return Err(FsError::ReadOnly);
+    }
+    // Explicit FAT32 RW cannot alias a partition table as a superfloppy.
+    if write && matches!(entry.fs_type, "mbr" | "gpt" | "partitioned" | "iso9660") { return Err(FsError::NotFound); }
+    let mut disk = entry.open(write)?;
+    let fs_type = if fs_type != "auto" {
         fs_type
+    } else if entry.fs_type == "unknown" {
+        partition::probe_fs_type(disk.as_mut())?
+    } else {
+        entry.fs_type
     };
-
-    let disk = get_disk_manager().lock().open(disk_id).ok_or(FsError::NotFound)?;
 
     match fs_type {
-        "fat32" => {
+        "fat32" | "vfat" => {
             // Запись на физический носитель включается только явным `rw`.
             let mut fs = if write {
                 Fat32Fs::new_rw(disk)?
@@ -394,7 +380,7 @@ fn mount_auto_mode(path: &str, disk_id: usize, write: bool) -> Result<&'static s
             mount_fs(path, Box::new(fs), !write)?;
             Ok("fat32")
         }
-        "ext2" | "ext3" | "ext4" => {
+        "ext" | "ext2" | "ext3" | "ext4" => {
             if write {
                 return Err(FsError::ReadOnly);
             }

@@ -5,7 +5,7 @@
 // PartitionDisk делает именно это: транслирует номера секторов, добавляя
 // смещение раздела, и не даёт выйти за его границы.
 
-use super::disk::{DiskIo, SharedDisk};
+use super::disk::DiskIo;
 use super::vfs::FsError;
 use alloc::string::String;
 use alloc::vec;
@@ -52,73 +52,6 @@ impl Partition {
         self.index != 0 && self.start_lba != 0 && self.sectors != 0
             && self.start_lba.checked_add(self.sectors)
                 .is_some_and(|end| end <= capacity && end <= u64::MAX / 512)
-    }
-}
-
-/// Окно в родительский диск: сектор 0 окна = `offset` родительского диска.
-///
-/// ЕДИНИЦА ИЗМЕРЕНИЯ: `offset` и `sectors` всегда в 512-байтных секторах,
-/// независимо от размера логического сектора устройства. Раньше здесь
-/// смешивались 512-байтные сектора таблицы разделов и `sector_size()`
-/// (4096 на 4Kn), из-за чего окно раздела уезжало в 8 раз дальше и ФС
-/// читалась как «unknown».
-pub struct PartitionDisk {
-    inner: SharedDisk,
-    offset: u64,
-    sectors: u64,
-}
-
-impl PartitionDisk {
-    pub fn new(inner: SharedDisk, offset: u64, sectors: u64) -> Self {
-        Self { inner, offset, sectors }
-    }
-
-    pub fn sectors(&self) -> u64 { self.sectors }
-
-    fn check(&self, sector: u64, buf: &[u8]) -> Result<(), FsError> {
-        if buf.is_empty() || buf.len() % 512 != 0 { return Err(FsError::InvalidPath); }
-        let len_sectors = (buf.len() / 512) as u64;
-        let end = sector.checked_add(len_sectors).ok_or(FsError::IoError)?;
-        if end > self.sectors {
-            return Err(FsError::IoError);
-        }
-        Ok(())
-    }
-}
-
-impl DiskIo for PartitionDisk {
-    fn flush(&mut self) -> Result<(), FsError> { self.inner.flush() }
-    fn is_unavailable_usb(&self) -> bool { self.inner.is_unavailable_usb() }
-    fn volume_id(&self) -> Option<(usize, u64)> {
-        Some((self.inner.id(), self.offset))
-    }
-
-    fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), FsError> {
-        self.check(sector, buf)?;
-        let target = self.offset.checked_add(sector).ok_or(FsError::IoError)?;
-        self.inner.read(target, buf)
-    }
-
-    fn write(&mut self, sector: u64, buf: &[u8]) -> Result<(), FsError> {
-        self.check(sector, buf)?;
-        let target = self.offset.checked_add(sector).ok_or(FsError::IoError)?;
-        self.inner.write(target, buf)
-    }
-
-    fn sector_size(&self) -> usize {
-        self.inner.sector_size()
-    }
-
-    fn is_read_only(&self) -> bool {
-        self.inner.is_read_only()
-    }
-
-    fn read_lba(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), FsError> {
-        // LBA — в логических секторах устройства, а `offset` — в 512-байтных.
-        let ss = self.sector_size() as u64;
-        if ss == 0 || ss % 512 != 0 { return Err(FsError::InvalidPath); }
-        let relative = lba.checked_mul(ss / 512).ok_or(FsError::IoError)?;
-        self.read(relative, buf)
     }
 }
 
@@ -268,7 +201,12 @@ fn parse_mbr(disk: &mut dyn DiskIo, sector0: &[u8], capacity: u64) -> Result<Vec
         let mut visited = Vec::new();
         // Ограничение от зацикливания на повреждённой цепочке.
         for _ in 0..128 {
-            if ebr_lba >= limit || visited.contains(&ebr_lba) { return Err(FsError::InvalidPath); }
+            let ebr_sector = ebr_lba.checked_mul(ratio).ok_or(FsError::InvalidPath)?;
+            if ebr_lba >= limit || visited.contains(&ebr_lba) || parts.iter().any(|p| {
+                ebr_sector.checked_sub(p.start_lba).is_some_and(|off| off < p.sectors)
+            }) {
+                return Err(FsError::InvalidPath);
+            }
             visited.push(ebr_lba);
             let ebr = read_mbr_sector(disk, ebr_lba)?;
 
@@ -276,7 +214,11 @@ fn parse_mbr(disk: &mut dyn DiskIo, sector0: &[u8], capacity: u64) -> Result<Vec
             let (ptype, rel_start, sectors) = mbr_entry(&ebr, 0);
             if ptype != 0 {
                 let start = ebr_lba.checked_add(rel_start).ok_or(FsError::InvalidPath)?;
-                if rel_start == 0 || sectors == 0 || start.checked_add(sectors).is_none_or(|end| end > limit) {
+                let end = start.checked_add(sectors).ok_or(FsError::InvalidPath)?;
+                // Цепочка может идти назад: новый раздел тоже не должен накрывать уже прочитанный EBR.
+                if rel_start == 0 || sectors == 0 || end > limit
+                    || visited.iter().any(|&lba| (start..end).contains(&lba))
+                {
                     return Err(FsError::InvalidPath);
                 }
                 parts.push(Partition {
@@ -327,30 +269,84 @@ const GUID_LINUX_DATA: [u8; 16] = [
     0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4,
 ];
 
-/// Читает GPT-заголовок (LBA 1) и массив записей разделов.
-fn parse_gpt(disk: &mut dyn DiskIo) -> Result<Option<Vec<Partition>>, FsError> {
+struct GptHeader {
+    current_lba: u64,
+    alternate_lba: u64,
+    first_usable: u64,
+    last_usable: u64,
+    entries_lba: u64,
+    num_entries: usize,
+    entry_size: usize,
+    entries_crc: u32,
+}
+
+impl GptHeader {
+    fn parse(hdr: &mut [u8]) -> Result<Self, FsError> {
+        let header_size = u32_at(hdr, 12) as usize;
+        if &hdr[..8] != GPT_SIG || !(92..=hdr.len()).contains(&header_size) {
+            return Err(FsError::InvalidPath);
+        }
+
+        // CRC заголовка считается при обнулённом поле CRC (offset 16..20).
+        let stored_crc = u32_at(hdr, 16);
+        hdr[16..20].fill(0);
+        if crc32(&hdr[..header_size]) != stored_crc { return Err(FsError::InvalidPath); }
+
+        Ok(Self {
+            current_lba: u64_at(hdr, 24),
+            alternate_lba: u64_at(hdr, 32),
+            first_usable: u64_at(hdr, 40),
+            last_usable: u64_at(hdr, 48),
+            entries_lba: u64_at(hdr, 72),
+            num_entries: u32_at(hdr, 80) as usize,
+            entry_size: u32_at(hdr, 84) as usize,
+            entries_crc: u32_at(hdr, 88),
+        })
+    }
+}
+
+/// Читает GPT и проверяет, что ни один раздел не накрывает её метаданные.
+fn parse_gpt(disk: &mut dyn DiskIo, capacity: u64) -> Result<Option<Vec<Partition>>, FsError> {
     let ss = disk.sector_size().max(512);
-    let mut hdr = [0u8; 512];
+    let ratio = (ss / 512) as u64;
+    let blocks = capacity / ratio;
+    if blocks <= 1 { return Err(FsError::InvalidPath); }
+
+    let mut hdr = vec![0u8; ss];
     disk.read_lba(1, &mut hdr)?;
-    if &hdr[0..8] != GPT_SIG { return Ok(None); }
-
-    let header_size = u32_at(&hdr, 12) as usize;
-    if !(92..=512).contains(&header_size) { return Err(FsError::InvalidPath); }
-
-    // CRC заголовка считается при обнулённом поле CRC (offset 16..20).
-    let mut copy = [0u8; 512];
-    copy[..header_size].copy_from_slice(&hdr[..header_size]);
-    let stored_crc = u32_at(&hdr, 16);
-    copy[16..20].fill(0);
-    if crc32(&copy[..header_size]) != stored_crc { return Err(FsError::InvalidPath); }
-
-    let entries_lba = u64_at(&hdr, 72);
-    let num_entries = u32_at(&hdr, 80) as usize;
-    let entry_size = u32_at(&hdr, 84) as usize;
-    if !(128..=4096).contains(&entry_size) || num_entries == 0 || num_entries > 1024 {
+    if &hdr[..8] != GPT_SIG { return Ok(None); }
+    let primary = GptHeader::parse(&mut hdr)?;
+    let (num_entries, entry_size) = (primary.num_entries, primary.entry_size);
+    if !(128..=4096).contains(&entry_size) || num_entries == 0 || num_entries > 1024
+        || entry_size > ss
+    {
         return Err(FsError::NotSupported);
     }
-    if entry_size > ss { return Err(FsError::NotSupported); }
+
+    // Массивы занимают целые логические блоки, включая последний неполный блок.
+    // Концы массивов исключающие; last_usable, напротив, включающий.
+    let table_blocks = (num_entries * entry_size).div_ceil(ss) as u64;
+    let backup_lba = primary.alternate_lba;
+    if primary.current_lba != 1 || backup_lba >= blocks
+        || primary.first_usable > primary.last_usable || primary.last_usable >= backup_lba
+        || primary.entries_lba <= 1
+        || primary.entries_lba.checked_add(table_blocks).is_none_or(|end| end > primary.first_usable)
+    {
+        return Err(FsError::InvalidPath);
+    }
+
+    // Резервный массив может не примыкать к заголовку: проверяем адрес из него,
+    // а не предполагаем, что массив лежит прямо перед backup_lba.
+    disk.read_lba(backup_lba, &mut hdr)?;
+    let backup = GptHeader::parse(&mut hdr)?;
+    if backup.current_lba != backup_lba || backup.alternate_lba != 1
+        || backup.first_usable != primary.first_usable || backup.last_usable != primary.last_usable
+        || backup.num_entries != num_entries || backup.entry_size != entry_size
+        || backup.entries_crc != primary.entries_crc || backup.entries_lba <= primary.last_usable
+        || backup.entries_lba.checked_add(table_blocks).is_none_or(|end| end > backup_lba)
+    {
+        return Err(FsError::InvalidPath);
+    }
 
     let mut part = [0u8; 4096];
     let mut parts = Vec::new();
@@ -361,7 +357,7 @@ fn parse_gpt(disk: &mut dyn DiskIo) -> Result<Option<Vec<Partition>>, FsError> {
     // по Logical Block Address, а не байтовым смещением/512.
     for i in 0..num_entries {
         let byte_offset = i * entry_size;
-        let lba = entries_lba.checked_add((byte_offset / ss) as u64).ok_or(FsError::InvalidPath)?;
+        let lba = primary.entries_lba.checked_add((byte_offset / ss) as u64).ok_or(FsError::InvalidPath)?;
         let in_sector = byte_offset % ss;
         if in_sector + entry_size > ss {
             // Запись на границе секторов — читаем два сектора подряд.
@@ -384,10 +380,12 @@ fn parse_gpt(disk: &mut dyn DiskIo) -> Result<Option<Vec<Partition>>, FsError> {
 
         let first = u64_at(entry, 32);
         let last = u64_at(entry, 40);
+        if first < primary.first_usable || first > last || last > primary.last_usable {
+            return Err(FsError::InvalidPath);
+        }
 
         // GPT хранит LBA в логических секторах устройства. Внутри ядра все
         // разделы живут в 512-байтных единицах, поэтому на 4Kn умножаем на 8.
-        let ratio = (ss / 512).max(1) as u64;
         let start_lba = first.checked_mul(ratio).ok_or(FsError::InvalidPath)?;
         let sectors = last.checked_sub(first).and_then(|v| v.checked_add(1))
             .and_then(|v| v.checked_mul(ratio)).ok_or(FsError::InvalidPath)?;
@@ -412,7 +410,7 @@ fn parse_gpt(disk: &mut dyn DiskIo) -> Result<Option<Vec<Partition>>, FsError> {
     }
 
     let actual_crc = !entries_crc;
-    if actual_crc != u32_at(&hdr, 88) { return Err(FsError::InvalidPath); }
+    if actual_crc != primary.entries_crc { return Err(FsError::InvalidPath); }
     Ok(Some(parts))
 }
 
@@ -433,11 +431,11 @@ pub fn read_partitions(disk: &mut dyn DiskIo, capacity: u64) -> Result<Vec<Parti
     // Сначала GPT: пробуем всегда, если есть protective MBR или валидный
     // заголовок "EFI PART" в LBA 1.
     let parts = if has_protective {
-        parse_gpt(disk)?.ok_or(FsError::InvalidPath)?
+        parse_gpt(disk, capacity)?.ok_or(FsError::InvalidPath)?
     } else {
         let parts = parse_mbr(disk, &sector0, capacity)?;
         if parts.is_empty() && capacity > (disk.sector_size().max(512) / 512) as u64 {
-            parse_gpt(disk)?.unwrap_or_default()
+            parse_gpt(disk, capacity)?.unwrap_or_default()
         } else {
             parts
         }
@@ -510,30 +508,32 @@ fn fat_family(s: &[u8]) -> Option<&'static str> {
 
 /// Определить тип ФС по первым секторам раздела.
 pub fn detect_fs_type(disk: &mut dyn DiskIo) -> &'static str {
+    probe_fs_type(disk).unwrap_or_else(|error| {
+        crate::println!("[FS] detect: reading sector 0 failed: {:?}", error);
+        "unknown"
+    })
+}
+
+pub(super) fn probe_fs_type(disk: &mut dyn DiskIo) -> Result<&'static str, FsError> {
     // Читаем 2 КиБ: NTFS/FAT/exFAT signature находятся в первом секторе,
     // ext2 superblock — по байтовому смещению 1024. На 4Kn-диске это
     // внутри первого 4096-байтного блока, поэтому нельзя просто читать
     // "сектор 2" как 512-байтный.
     let mut s = [0u8; 2048];
-    // Ошибку чтения печатаем: иначе «ФС unknown» на реальной машине не
-    // отличить от «сигнатуры нет» — и оба случая выглядят как молчание.
-    if let Err(error) = disk.read(0, &mut s) {
-        crate::println!("[FS] detect: reading sector 0 failed: {:?}", error);
-        return "unknown";
-    }
+    disk.read(0, &mut s)?;
 
     // NTFS: OEM ID "NTFS    " по смещению 3.
-    if &s[3..11] == b"NTFS    " { return "ntfs"; }
+    if &s[3..11] == b"NTFS    " { return Ok("ntfs"); }
 
     // exFAT: "EXFAT   " по смещению 3.
-    if &s[3..11] == b"EXFAT   " { return "exfat"; }
+    if &s[3..11] == b"EXFAT   " { return Ok("exfat"); }
 
     // FAT: определяем семейство по BPB, а не по строке "FAT32" в поле
     // типа ФС. Некоторые тома объявляют её неверно, а FAT12/16 раньше
     // выглядели как `unknown`, и было непонятно, почему `mount` не работает.
     if s[510] == 0x55 && s[511] == 0xAA {
         if let Some(family) = fat_family(&s) {
-            return family;
+            return Ok(family);
         }
     }
 
@@ -541,7 +541,7 @@ pub fn detect_fs_type(disk: &mut dyn DiskIo) -> &'static str {
     // "CD001" по смещению 1. Первых 2 КиБ для этого мало — читаем отдельно.
     let mut pvd = [0u8; 2048];
     if disk.read(64, &mut pvd).is_ok() && &pvd[1..6] == b"CD001" {
-        return "iso9660";
+        return Ok("iso9660");
     }
 
     // Раздел-таблица без ФС: показываем её тип, а не "unknown". Раньше
@@ -550,11 +550,11 @@ pub fn detect_fs_type(disk: &mut dyn DiskIo) -> &'static str {
     if s[510] == 0x55 && s[511] == 0xAA {
         let protective = (0..4).any(|i| s[446 + i * 16 + 4] == 0xEE);
         if protective {
-            return "gpt";
+            return Ok("gpt");
         }
         let has_partition = (0..4).any(|i| s[446 + i * 16 + 4] != 0);
         if has_partition {
-            return "mbr";
+            return Ok("mbr");
         }
     }
 
@@ -567,17 +567,17 @@ pub fn detect_fs_type(disk: &mut dyn DiskIo) -> &'static str {
         let is_ext4 = incompat & (0x40 | 0x80 | 0x200) != 0 // EXTENTS|64BIT|FLEX_BG
             || ro_compat & 0x200 != 0; // METADATA_CSUM
         if is_ext4 {
-            return "ext4";
+            return Ok("ext4");
         }
         if compat & 0x4 != 0 {
             // HAS_JOURNAL
-            return "ext3";
+            return Ok("ext3");
         }
-        return "ext2";
+        return Ok("ext2");
     }
 
-    if super::btrfs::has_magic(disk) { return "btrfs"; }
-    "unknown"
+    if super::btrfs::has_magic(disk) { return Ok("btrfs"); }
+    Ok("unknown")
 }
 
 /// Имя раздела: `sda` + `1` → `sda1`, `sr0` + `2` → `sr0p2`.
@@ -598,65 +598,6 @@ pub fn part_name(disk_name: &str, index: u16) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::memdisk::MemDisk;
-
-    #[test]
-    fn malformed_mbr_never_becomes_a_usable_window_or_superfloppy() {
-        let mut disk = MemDisk::fat32();
-        let set_entry = |index: usize, start: u32, count: u32| {
-            let mut s = disk.0.lock().unwrap();
-            let off = 446 + index * 16;
-            s.image[off + 4] = 0x0c;
-            s.image[off + 8..off + 12].copy_from_slice(&start.to_le_bytes());
-            s.image[off + 12..off + 16].copy_from_slice(&count.to_le_bytes());
-        };
-        set_entry(0, 120, 8);
-        assert_eq!(read_partitions(&mut disk.clone(), 128).unwrap()[0].start_lba, 120);
-        set_entry(1, 125, 3);
-        assert!(read_partitions(&mut disk.clone(), 128).is_err()); // overlaps
-        set_entry(1, 129, 1);
-        assert!(read_partitions(&mut disk.clone(), 128).is_err()); // outside disk
-        set_entry(1, 0, 1);
-        assert!(read_partitions(&mut disk.clone(), 128).is_err());
-        disk.0.lock().unwrap().fail_read = Some(0);
-        assert!(matches!(read_partitions(&mut disk, 128), Err(FsError::IoError)));
-    }
-
-    #[test]
-    fn gpt_indices_do_not_alias_after_255_and_crc_is_checked() {
-        let mut disk = MemDisk::fat32();
-        {
-            let mut s = disk.0.lock().unwrap();
-            s.image.resize(1024 * 512, 0);
-            s.image[..128 * 512].fill(0);
-            s.image[450] = 0xee;
-            s.image[510..512].copy_from_slice(&[0x55, 0xaa]);
-            let (prefix, rest) = s.image.split_at_mut(1024);
-            let entries = &mut rest[..257 * 128];
-            for (i, start) in [(0, 500u64), (255, 510), (256, 520)] {
-                let entry = &mut entries[i * 128..][..128];
-                entry[0] = 1;
-                entry[32..40].copy_from_slice(&start.to_le_bytes());
-                entry[40..48].copy_from_slice(&start.to_le_bytes());
-            }
-            let hdr = &mut prefix[512..][..92];
-            hdr[..8].copy_from_slice(GPT_SIG);
-            hdr[12..16].copy_from_slice(&92u32.to_le_bytes());
-            hdr[72..80].copy_from_slice(&2u64.to_le_bytes());
-            hdr[80..84].copy_from_slice(&257u32.to_le_bytes());
-            hdr[84..88].copy_from_slice(&128u32.to_le_bytes());
-            hdr[88..92].copy_from_slice(&crc32(entries).to_le_bytes());
-            let crc = crc32(hdr);
-            hdr[16..20].copy_from_slice(&crc.to_le_bytes());
-        }
-        let parts = read_partitions(&mut disk, 1024).unwrap();
-        let names: Vec<_> = parts.iter().map(|p| part_name("sdaa", p.index)).collect();
-        assert_eq!(names, ["sdaa1", "sdaa256", "sdaa257"]);
-        assert!(read_partitions(&mut disk, 520).is_err());
-        disk.0.lock().unwrap().image[1024 + 128] ^= 0x80;
-        assert!(read_partitions(&mut disk, 1024).is_err());
-    }
-}
+#[path = "../../../tests/host/partition.rs"]
+mod tests;
 

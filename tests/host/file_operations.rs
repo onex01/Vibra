@@ -193,9 +193,7 @@ fn umount_flushes_reclaim_and_touch_and_retains_mount_on_error() {
 #[test]
 fn umount_force_warns_and_only_detaches_unavailable_usb() {
     let disk = MemDisk::fat32();
-    let shared = disk::SharedDisk::new(Box::new(disk.clone()));
-    let partition = partition::PartitionDisk::new(shared, 0, 128);
-    mount_fat32_rw("/dead-usb", Box::new(disk::CountingDisk::new(Box::new(partition)))).unwrap();
+    mount_fat32_rw("/dead-usb", Box::new(disk::CountingDisk::new(Box::new(disk.clone())))).unwrap();
     {
         let mut state = disk.0.lock().unwrap();
         state.fail_flush = Some(state.flushes + 1);
@@ -482,9 +480,18 @@ fn glob_matches_components_without_dotfiles_and_snapshots_sources() {
 #[test]
 fn directory_copy_rejects_alias_descendants_and_mount_boundaries() {
     let disk = MemDisk::fat32();
-    let shared = disk::SharedDisk::new(Box::new(disk.clone()));
+    // This test isolates VFS alias detection. Production overlapping RW
+    // opens are covered by the leased-adapter tests.
+    #[derive(Clone)]
+    struct Alias(MemDisk);
+    impl DiskIo for Alias {
+        fn volume_id(&self) -> Option<(usize, u64)> { Some((std::sync::Arc::as_ptr(&self.0.0) as usize, 0)) }
+        fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), FsError> { self.0.read(sector, buf) }
+        fn write(&mut self, sector: u64, buf: &[u8]) -> Result<(), FsError> { self.0.write(sector, buf) }
+        fn flush(&mut self) -> Result<(), FsError> { self.0.flush() }
+    }
     for path in ["/tree-main", "/tree-alias"] {
-        mount_fat32_rw(path, Box::new(shared.clone())).unwrap();
+        mount_fat32_rw(path, Box::new(Alias(disk.clone()))).unwrap();
     }
     create_dir("/tree-main/SRC").unwrap();
     create_dir("/tree-main/SRC/SUB").unwrap();
@@ -857,74 +864,6 @@ fn failed_directory_write_keeps_both_files() {
     move_file("/src/file", "/dst/file").unwrap();
     assert_eq!(read_file("/src/file"), Err(FsError::NotFound));
     assert_eq!(read_file("/dst/file").unwrap(), b"new");
-}
-
-#[test]
-fn two_windows_on_one_partition() {
-    let disk = MemDisk::fat32();
-    let shared = disk::SharedDisk::new(Box::new(disk.clone()));
-    for path in ["/first", "/second"] {
-        let window = partition::PartitionDisk::new(shared.clone(), 0, 128);
-        mount_fat32_rw(path, Box::new(window)).unwrap();
-    }
-    write_file("/first/note", b"vibra").unwrap();
-    let before = disk.snapshot();
-    assert_eq!(
-        copy_file("/first/note", "/second/NOTE"),
-        Err(FsError::SameFile)
-    );
-    assert_eq!(
-        move_file("/first/note", "/second/NOTE"),
-        Err(FsError::SameFile)
-    );
-    assert!(disk.snapshot() == before);
-    move_file("/first/note", "/second/new").unwrap();
-    assert_eq!(read_file("/first/new").unwrap(), b"vibra");
-}
-
-#[test]
-fn partition_lba_keeps_4kn_units_and_window_bounds() {
-    let disk = MemDisk::fat32();
-    {
-        let mut state = disk.0.lock().unwrap();
-        state.sector_size = 4096;
-        state.image[16 * 512] = 0x42;
-        state.read_only = true;
-    }
-    let shared = disk::SharedDisk::new(Box::new(disk.clone()));
-    let mut window = partition::PartitionDisk::new(shared, 8, 16);
-    let mut buf = [0; 4096];
-    window.read_lba(1, &mut buf).unwrap();
-    assert_eq!(buf[0], 0x42);
-    assert_eq!(window.read_lba(2, &mut buf), Err(FsError::IoError));
-    assert_eq!(window.read_lba(u64::MAX, &mut buf), Err(FsError::IoError));
-    assert_eq!(window.write(0, &buf), Err(FsError::ReadOnly));
-    assert_eq!(mount_fat32_rw("/protected", Box::new(window)), Err(FsError::ReadOnly));
-    let state = disk.0.lock().unwrap();
-    assert_eq!((state.reads, state.writes), (1, 0));
-}
-
-#[test]
-fn reentrant_disk_access_returns_busy_then_recovers() {
-    use std::sync::{Arc, Mutex};
-    struct Reentrant(Arc<Mutex<Option<disk::SharedDisk>>>);
-    impl DiskIo for Reentrant {
-        fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), FsError> {
-            let nested = self.0.lock().unwrap().take();
-            if let Some(mut other) = nested {
-                return other.read(sector, buf);
-            }
-            buf.fill(42);
-            Ok(())
-        }
-    }
-    let nested = Arc::new(Mutex::new(None));
-    let mut disk = disk::SharedDisk::new(Box::new(Reentrant(nested.clone())));
-    *nested.lock().unwrap() = Some(disk.clone());
-    let mut buf = [0; 512];
-    assert_eq!(disk.read(0, &mut buf), Err(FsError::Busy));
-    disk.read(0, &mut buf).unwrap();
-    assert_eq!(buf[0], 42);
 }
 
 #[test]

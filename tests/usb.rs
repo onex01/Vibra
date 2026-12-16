@@ -98,18 +98,5 @@ mod memory {
 #[path = "usb_host.rs"]
 mod drivers;
 
-mod fs {
-    pub mod vfs {
-        #[derive(Debug, PartialEq)]
-        pub enum FsError { IoError, NotSupported, InvalidPath, ReadOnly, UsbCacheRejected(u8) }
-    }
-    pub mod disk {
-        use super::vfs::FsError;
-        pub trait DiskIo {
-            fn is_unavailable_usb(&self) -> bool;
-            fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), FsError>;
-            fn write(&mut self, sector: u64, buf: &[u8]) -> Result<(), FsError>;
-            fn flush(&mut self) -> Result<(), FsError>;
-        }
-    }
-}
+#[path = "usb_host/shared_disk.rs"]
+mod fs;

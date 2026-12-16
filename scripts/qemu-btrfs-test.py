@@ -9,7 +9,7 @@ import subprocess as sp
 import tempfile
 import time
 
-BUILD = Path('build')
+BUILD = Path(os.getenv('BTRFS_TEST_BUILD', 'build'))
 PROMPT = b'vibra:/>'
 SIZE = 128 * 1024 * 1024
 SUPER = 65536
@@ -183,6 +183,55 @@ def prepare_legacy(tmp):
     return clean
 
 
+def prepare_subvolumes(tmp, data):
+    source = tmp / 'fedora'
+    nested = source / 'root' / 'etc' / 'nested'
+    nested.mkdir(parents=True)
+    (source / 'home').mkdir()
+    (source / 'root' / 'etc' / 'release').write_bytes(b'root subvolume\n')
+    (source / 'home' / 'release').write_bytes(b'home subvolume\n')
+    (nested / 'big.txt').write_bytes(data)
+    (source / 'top').write_bytes(b'top-level tree\n')
+    fedora = tmp / 'fedora.img'
+    with fedora.open('wb') as image:
+        image.truncate(SIZE)
+    sp.run(['mkfs.btrfs', '-q', '-s', str(SECTOR), '-n', '16384', '-d', 'single',
+            '-m', 'dup', '-r', source, '--subvol', 'rw:root', '--subvol', 'ro:home',
+            '--subvol', 'rw:root/etc/nested', fedora], check=True)
+    check(fedora)
+    roots = sp.check_output(['btrfs', 'inspect-internal', 'dump-tree', '-t', 'root', fedora])
+    leaf = int(re.search(rb'^leaf (\d+) items ', roots, re.M)[1])
+    broken = tmp / 'bad-subvol-ref.img'
+    sp.run(['cp', '--sparse=always', fedora, broken], check=True)
+
+    def change_backref(node):
+        for i in range(struct.unpack_from('<I', node, 96)[0]):
+            _, kind, parent, offset, size = struct.unpack_from('<QBQII', node, HEADER + i * 25)
+            at = HEADER + offset
+            if kind == 144 and parent == 5 and node[at + 18:at + size] == b'root':
+                node[at + 18] = ord('x')
+                return
+        raise AssertionError('missing root subvolume backref')
+
+    edit_leaf(broken, leaf, change_backref)
+    return fedora, broken
+
+
+def prepare_compressed(tmp, data):
+    source = tmp / 'compressed'
+    source.mkdir()
+    (source / 'big.txt').write_bytes(data)
+    path = tmp / 'compressed.img'
+    with path.open('wb') as image:
+        image.truncate(SIZE)
+    sp.run(['mkfs.btrfs', '-q', '-s', str(SECTOR), '-r', source, '--compress', 'zstd', path],
+           check=True)
+    check(path)
+    tree = sp.check_output(['btrfs', 'inspect-internal', 'dump-tree', '-t', 'fs', path])
+    assert re.search(rb'compression 3\b', tree), tree
+    return path
+
+
 def guest(boot, disks, commands, log_name):
     log = BUILD / log_name
     log.write_bytes(b'')
@@ -237,7 +286,10 @@ def main():
         clean, disks, data = prepare(Path(d))
         (partitioned, bad_super, bad_data, fat, bad_csum) = disks
         legacy = prepare_legacy(Path(d))
-        read_only = (partitioned, bad_super, bad_data, bad_csum, legacy)
+        mkfs_help = sp.run(['mkfs.btrfs', '--help'], stdout=sp.PIPE, stderr=sp.STDOUT).stdout
+        subvolumes = prepare_subvolumes(Path(d), data) if b'--subvol' in mkfs_help else ()
+        compressed = (prepare_compressed(Path(d), data),) if b'--compress' in mkfs_help else ()
+        read_only = (partitioned, bad_super, bad_data, bad_csum, legacy, *subvolumes, *compressed)
         before = list(map(digest, read_only))
         guest(boot, disks, [
             ('mount /mnt auto sdb1 rw', b'FAILED: Read-only file system'),
@@ -262,6 +314,34 @@ def main():
             ('cat /mnt/trailing', b'cat: /mnt/trailing: I/O error'),
             ('cat /mnt/prealloc', b'cat: /mnt/prealloc: Operation not supported'),
         ], 'qemu-btrfs-legacy-test.log')
+        if subvolumes:
+            guest(boot, (*subvolumes, fat), [
+                ('mount /mnt auto sdb', b'OK (btrfs, ro)'),
+                ('ls /mnt', b'home', b'root', b'top'),
+                ('ls /mnt/root/etc', b'nested', b'release'),
+                ('cat /mnt/top', b'\ntop-level tree\n'),
+                ('cat /mnt/root/etc/release', b'\nroot subvolume\n'),
+                ('cat /mnt/home/release', b'\nhome subvolume\n'),
+                ('touch /mnt/home/new', b'Read-only file system'),
+                ('mount /dst fat32 sdd rw', b'OK (fat32, rw)'),
+                ('cp /mnt/root/etc/nested/big.txt /dst/nested.txt', b'Copied:'),
+                ('mount /bad btrfs sdc', b'OK (btrfs, ro)'),
+                ('cat /bad/root/etc/release', b'cat: /bad/root/etc/release: I/O error'),
+                ('cat /bad/home/release', b'\nhome subvolume\n'),
+                ('sync', b'sync: done'),
+                ('umount /dst', b'/dst'),
+            ], 'qemu-btrfs-subvol-test.log')
+            assert sp.check_output(['mtype', '-i', fat, '::nested.txt']) == data
+        else:
+            print('SKIP Btrfs subvolumes: mkfs.btrfs lacks --subvol')
+        if compressed:
+            guest(boot, compressed, [
+                ('mount /mnt btrfs sdb', b'OK (btrfs, ro)'),
+                ('ls /mnt', b'big.txt'),
+                ('cat /mnt/big.txt', b'cat: /mnt/big.txt: Operation not supported'),
+            ], 'qemu-btrfs-compressed-test.log')
+        else:
+            print('SKIP Btrfs compression: mkfs.btrfs lacks --compress')
         assert before == list(map(digest, read_only)), 'Btrfs input changed'
         check(clean)
         sp.run(['fsck.fat', '-n', fat], check=True)

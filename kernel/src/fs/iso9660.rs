@@ -26,7 +26,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use spin::Mutex;
+use super::slot::IoSlot;
 
 /// Первый сектор тома, где лежат volume descriptors (в 2048-байтных блоках).
 const VD_LBA: u64 = 16;
@@ -57,7 +57,7 @@ struct Record {
 /// `DiskIo::read` работает 512-байтными единицами, поэтому смещение и размер
 /// приводятся к ним, а лишнее отбрасывается.
 fn read_abs(
-    disk: &Mutex<Box<dyn DiskIo>>,
+    disk: &IoSlot<Box<dyn DiskIo>>,
     byte_offset: u64,
     out: &mut [u8],
 ) -> Result<(), FsError> {
@@ -69,9 +69,7 @@ fn read_abs(
     let need = start + out.len();
     let sectors = (need + 511) / 512;
     let mut tmp = vec![0u8; sectors * 512];
-    disk.lock()
-        .read(sector, &mut tmp)
-        .map_err(|_| FsError::IoError)?;
+    disk.with(|disk| disk.read(sector, &mut tmp))?;
     out.copy_from_slice(&tmp[start..start + out.len()]);
     Ok(())
 }
@@ -241,7 +239,7 @@ pub fn volume_label(disk: &mut dyn DiskIo) -> Option<String> {
 // ==========================================
 
 pub struct IsoFs {
-    disk: Arc<Mutex<Box<dyn DiskIo>>>,
+    disk: Arc<IoSlot<Box<dyn DiskIo>>>,
     block_size: u32,
     root_lba: u32,
     root_size: u32,
@@ -251,7 +249,7 @@ pub struct IsoFs {
 
 impl IsoFs {
     pub fn new(disk: Box<dyn DiskIo>) -> Result<Self, FsError> {
-        let disk: Arc<Mutex<Box<dyn DiskIo>>> = Arc::new(Mutex::new(disk));
+        let disk: Arc<IoSlot<Box<dyn DiskIo>>> = Arc::new(IoSlot::new(disk));
         let mut primary: Option<(u32, u32, u32)> = None; // block, root_lba, root_size
         let mut supplementary: Option<(u32, u32)> = None; // root_lba, root_size
 
@@ -372,7 +370,7 @@ impl IsoFs {
 
 /// Открытый файл ISO9660: extent непрерывен, читаем по требованию.
 pub struct IsoFile {
-    disk: Arc<Mutex<Box<dyn DiskIo>>>,
+    disk: Arc<IoSlot<Box<dyn DiskIo>>>,
     base: u64,
     size: u64,
     position: u64,

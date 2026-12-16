@@ -8,8 +8,8 @@
 // bulk IN). Сбой BOT требует Reset + ClearFeature(HALT); ненулевой
 // SCSI-статус в корректном CSW обрабатывается отдельно.
 //
-// Драйвер не знает о VFS: `UsbDisk` реализует `DiskIo`, а регистрацией в
-// `DiskManager` занимается `fs::blockdev`.
+// `UsbDisk` реализует `DiskIo`; после обнаружения transport получает
+// только реестр через `fs::blockdev`. `DiskInfo` служит и для диагностики.
 
 use super::xhci::{StorageInfo, UsbError};
 use super::UsbHost;
@@ -65,7 +65,7 @@ impl DiskInfo {
         }
     }
 
-    pub fn open(&self) -> Box<dyn DiskIo> {
+    fn transport(&self) -> Box<dyn DiskIo> {
         Box::new(UsbDisk {
             connection: self.connection,
             host: self.host,
@@ -78,6 +78,21 @@ impl DiskInfo {
             cache_16: self.cache_16.clone(),
             tag: 0,
         })
+    }
+
+    #[cfg(not(test))]
+    pub(crate) fn register_disk(
+        &self, registration: &crate::fs::blockdev::TransportRegistration<'_>,
+    ) -> Result<crate::fs::disk::SharedDisk, FsError> {
+        if !self.is_live() { return Err(FsError::IoError); }
+        let slot = self.connection.checked_add(0x1000).ok_or(FsError::ResourceLimit)?;
+        registration.register(slot, self.sectors, true, self.transport())
+    }
+
+    // The BOT harness exercises the transport and failure latches directly.
+    #[cfg(test)]
+    pub(crate) fn open(&self) -> Box<dyn DiskIo> {
+        self.transport()
     }
 
     /// Last command outcome, retained across VIBRALOG and FAT mount opens.
@@ -98,7 +113,7 @@ impl DiskInfo {
 }
 
 /// USB-накопитель, доступный через `DiskIo`.
-pub struct UsbDisk {
+pub(crate) struct UsbDisk {
     connection: u64,
     host: UsbHost,
     controller: usize,
@@ -114,8 +129,13 @@ pub struct UsbDisk {
 }
 
 impl UsbDisk {
+    #[cfg(test)]
+    pub(crate) fn new(info: &StorageInfo) -> Result<(Self, DiskInfo), FsError> {
+        Self::discover(info)
+    }
+
     /// Открывает накопитель и проверяет его SCSI-командами.
-    pub fn new(info: &StorageInfo) -> Result<(Self, DiskInfo), FsError> {
+    fn discover(info: &StorageInfo) -> Result<(Self, DiskInfo), FsError> {
         let mut disk = UsbDisk {
             connection: info.connection,
             host: info.host,
@@ -235,8 +255,8 @@ impl UsbDisk {
                     if !probing && matches!(sense, Ok(Sense { codes: (0x06, _, _) | (0x02, 0x3a, _), .. }) | Err(_)) {
                         // Includes 06/28/00 (medium may have changed). If
                         // sense is unavailable, the old geometry is not safe
-                        // either. Every open on this connection shares this
-                        // flag, including the independent boot log handle.
+                        // either. The registration and discovery metadata
+                        // share this flag.
                         self.quarantine();
                         return Err(FsError::IoError);
                     }
@@ -583,7 +603,7 @@ pub fn probe() -> usize {
         {
             continue;
         }
-        match UsbDisk::new(&info) {
+        match UsbDisk::discover(&info) {
             Ok((_, disk_info)) => {
                 println!(
                     "[USB-STORAGE] {:?} ctrl{} slot{}: {} {} ({} sectors, {} MiB)",

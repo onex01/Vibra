@@ -17,7 +17,7 @@ use super::append::Progress;
 use super::{first_cursor, read_chunk, session_first_cursor, session_read_chunk, session_total, total_len};
 use crate::fs::disk::{DiskIo, SharedDisk};
 use crate::fs::fat32::Fat32Fs;
-use crate::fs::partition::{read_partitions, PartitionDisk};
+use crate::fs::partition::read_partitions;
 use crate::fs::vfs::{FileSystem, FsError};
 use crate::println;
 use alloc::boxed::Box;
@@ -130,44 +130,35 @@ struct Window {
 }
 
 impl Window {
-    fn open(&self) -> Box<dyn DiskIo> {
-        Box::new(PartitionDisk::new(
-            self.shared.clone(),
-            self.offset,
-            self.sectors,
-        ))
+    fn open(&self) -> Result<Box<dyn DiskIo>, FsError> {
+        Ok(Box::new(self.shared.open_ro(self.offset, self.sectors)?))
     }
 
-    fn volume(&self, fs: &Fat32Fs) -> Result<Option<Volume>, FsError> {
+    fn volume(&self, disk: &mut dyn DiskIo) -> Result<Option<Volume>, FsError> {
         let mut bpb = [0; 512];
-        self.open().read(0, &mut bpb)?;
-        let volume = Volume::from_bpb(&bpb, fs.device_is_read_only());
-        if volume.is_some_and(|v| v.label != fs.label()) {
-            return Err(FsError::IoError);
-        }
-        Ok(volume)
+        disk.read(0, &mut bpb)?;
+        Ok(Volume::from_bpb(&bpb, self.shared.is_read_only()))
     }
 
     fn probe(&self) -> Result<Option<Volume>, &'static str> {
-        match Fat32Fs::new(self.open()) {
-            Ok(fs) => self.volume(&fs).map_err(|_| "cannot read FAT32 volume ID"),
-            Err(FsError::InvalidPath) => Ok(None), // другая ФС
+        let mut disk = self.open().map_err(|_| "cannot check all log volumes")?;
+        let volume = self.volume(disk.as_mut()).map_err(|_| "cannot read FAT32 volume ID")?;
+        match Fat32Fs::new(disk) {
+            Ok(fs) if volume.is_some_and(|v| v.label != fs.label()) => Err("FAT32 volume label changed"),
+            Ok(_) => Ok(volume),
+            Err(FsError::InvalidPath) => Ok(None),
             Err(_) => Err("cannot check all log volumes"),
         }
     }
 
     fn open_selected(&self, id: FatId) -> Result<Fat32Fs, &'static str> {
-        let fs = Fat32Fs::new_log_writer(self.open()).map_err(|_| "cannot open VIBRALOG read-write")?;
-        // Перепроверяем метку, идентификатор и доступ перед созданием файлов.
-        let expected = Volume {
-            label: VOLUME_LABEL,
-            id,
-            read_only: false,
-        };
-        if self.volume(&fs) != Ok(Some(expected)) || fs.is_read_only() {
+        let mut disk = self.shared.open_rw(self.offset, self.sectors)
+            .map_err(|_| "cannot open VIBRALOG read-write")?;
+        let expected = Volume { label: VOLUME_LABEL, id, read_only: false };
+        if self.volume(&mut disk) != Ok(Some(expected)) {
             return Err("selected VIBRALOG changed or is read-only");
         }
-        Ok(fs)
+        Fat32Fs::new_log_writer(Box::new(disk)).map_err(|_| "cannot open VIBRALOG read-write")
     }
 }
 
@@ -212,8 +203,48 @@ fn overlaps(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
 }
 
 /// Окна-кандидаты на одном диске: разделы GPT/MBR + hybrid-MBR либо весь диск.
+/// Partition discovery reads only the requested sectors. A whole-disk RO
+/// lease would conflict with unrelated mounted RW windows. Never bypass the
+/// registry: an overlapping request still fails closed.
+struct PartitionProbe {
+    disk: SharedDisk,
+    sectors: u64,
+}
+
+impl DiskIo for PartitionProbe {
+    fn sector_size(&self) -> usize { self.disk.sector_size() }
+    fn is_read_only(&self) -> bool { true }
+    fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), FsError> {
+        if buf.is_empty() { return Ok(()); }
+        let count = (buf.len() as u64).div_ceil(512);
+        if sector.checked_add(count).is_none_or(|end| end > self.sectors) {
+            return Err(FsError::InvalidPath);
+        }
+        // Partition readers operate in 512-byte units. Round up to the
+        // device block boundary for 4Kn, then copy only the requested bytes.
+        let ratio = (self.sector_size() / 512) as u64;
+        let start = sector / ratio * ratio;
+        let end = (sector + count).div_ceil(ratio).checked_mul(ratio).ok_or(FsError::InvalidPath)?;
+        if end > self.sectors { return Err(FsError::InvalidPath); }
+        let mut view = self.disk.open_ro(start, end - start)?;
+        let len = usize::try_from((end - start).checked_mul(512).ok_or(FsError::InvalidPath)?)
+            .map_err(|_| FsError::InvalidPath)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(len).map_err(|_| FsError::ResourceLimit)?;
+        data.resize(len, 0);
+        view.read(0, &mut data)?;
+        let offset = ((sector - start) * 512) as usize;
+        buf.copy_from_slice(&data[offset..offset + buf.len()]);
+        Ok(())
+    }
+    fn read_lba(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), FsError> {
+        let sector = lba.checked_mul((self.sector_size() / 512) as u64).ok_or(FsError::InvalidPath)?;
+        self.read(sector, buf)
+    }
+}
+
 fn windows_of(shared: SharedDisk, sectors: u64) -> Result<Vec<Window>, &'static str> {
-    let mut view = PartitionDisk::new(shared.clone(), 0, sectors);
+    let mut view = PartitionProbe { disk: shared.clone(), sectors };
     let parts = read_partitions(&mut view, sectors).map_err(|_| "invalid or unreadable partition table")?;
     let mbr = mbr_entries(&mut view).map_err(|_| "cannot read partition table")?;
 
@@ -499,18 +530,25 @@ pub fn scan() -> Vec<String> {
             lines.push(String::from("scan cancelled"));
             break;
         }
-        let fs = match Fat32Fs::new(window.open()) {
+        let mut disk = match window.open() {
+            Ok(disk) => disk,
+            Err(error) => {
+                lines.push(format!("  [{index}] cannot open volume ({error:?})"));
+                continue;
+            }
+        };
+        let id = match window.volume(disk.as_mut()) {
+            Ok(Some(volume)) => volume.id.to_string(),
+            _ => String::from("unavailable"),
+        };
+        let fs = match Fat32Fs::new(disk) {
             Ok(fs) => fs,
             Err(error) => {
-                lines.push(format!("  [{}] not FAT32 ({:?})", index, error));
+                lines.push(format!("  [{index}] not FAT32 ({error:?})"));
                 continue;
             }
         };
         let label = String::from_utf8_lossy(&fs.label()).trim().to_string();
-        let id = match window.volume(&fs) {
-            Ok(Some(volume)) => volume.id.to_string(),
-            _ => String::from("unavailable"),
-        };
         let size = |name| match fs.lookup(name) {
             Ok(Some((_, size, _))) => format!("{} B", size),
             Ok(None) => String::from("-"),
@@ -520,7 +558,7 @@ pub fn scan() -> Vec<String> {
             "  [{}] label=\"{}\" {} id={} VIBRA.LOG={} SHELL.LOG={}",
             index,
             label,
-            if fs.device_is_read_only() { "ro" } else { "rw" },
+            if window.shared.is_read_only() { "ro" } else { "rw" },
             id,
             size(LOG_FILE),
             size(SHELL_FILE),

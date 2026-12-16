@@ -720,10 +720,10 @@ impl DiskIo for AtapiDisk {
     }
 }
 
-pub struct AhciDisk(BlockDevice);
+struct AhciDisk(BlockDevice);
 
 impl AhciDisk {
-    pub fn from_info(info: &DiskInfo) -> Self {
+    fn from_info(info: &DiskInfo) -> Self {
         Self(BlockDevice {
             port: info.port,
             blocks: info.logical_blocks,
@@ -731,6 +731,16 @@ impl AhciDisk {
             packet: false,
         })
     }
+}
+
+pub(crate) fn register_disk(
+    registration: &crate::fs::blockdev::TransportRegistration<'_>,
+    info: &DiskInfo,
+) -> Result<crate::fs::disk::SharedDisk, FsError> {
+    registration.register(
+        u64::from(info.port), info.total_sectors, false,
+        alloc::boxed::Box::new(AhciDisk::from_info(info)),
+    )
 }
 
 impl DiskIo for AhciDisk {

@@ -18,6 +18,7 @@
 
 use super::vfs::*;
 use super::disk::DiskIo;
+use super::slot::IoSlot;
 use alloc::vec::Vec;
 use alloc::string::{String, ToString};
 use alloc::boxed::Box;
@@ -207,7 +208,7 @@ impl ExtSuperblock {
 }
 
 pub struct Ext2Fs {
-    disk: spin::Mutex<Box<dyn DiskIo>>,
+    disk: IoSlot<Box<dyn DiskIo>>,
     superblock: ExtSuperblock,
     block_size: u32,
     /// Размер group descriptor: 32 для ext2, 64 при 64bit.
@@ -248,7 +249,7 @@ impl Ext2Fs {
         let fs_name = superblock.fs_name();
 
         let fs = Self {
-            disk: spin::Mutex::new(disk),
+            disk: IoSlot::new(disk),
             superblock,
             block_size,
             desc_size,
@@ -287,7 +288,7 @@ impl Ext2Fs {
             return Err(FsError::IoError);
         }
         let sector = block * (self.block_size as u64 / SECTOR_SIZE as u64);
-        self.disk.lock().read(sector, buf).map_err(|_| FsError::IoError)
+        self.disk.with(|disk| disk.read(sector, buf))
     }
 
     /// Блок таблицы inode для группы `group`.

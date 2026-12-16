@@ -8,19 +8,6 @@ use alloc::format;
 #[path = "mount/args.rs"]
 mod args;
 
-/// Разобрать аргумент-идентификатор диска: `sda1` или `2`.
-fn parse_disk_id(arg: &str) -> Option<usize> {
-    if let Ok(id) = arg.parse::<usize>() {
-        return Some(id);
-    }
-    let mgr = fs::get_disk_manager().lock();
-    // `LABEL=VIBRALOG` — поиск по метке тома/раздела.
-    if let Some(label) = arg.strip_prefix("LABEL=") {
-        return mgr.find_by_label(label);
-    }
-    mgr.find_by_name(arg)
-}
-
 /// Команда mount - список или монтирование файловых систем
 pub fn run(args: &[&str], console: &mut Console) -> CmdResult {
     if args.is_empty() {
@@ -111,7 +98,15 @@ pub fn run(args: &[&str], console: &mut Console) -> CmdResult {
         return CmdResult::Ok;
     };
 
-    let Some(disk_id) = parse_disk_id(dev) else {
+    let entry = {
+        let mgr = fs::get_disk_manager().lock();
+        let index = dev.parse::<usize>().ok().or_else(|| match dev.strip_prefix("LABEL=") {
+            Some(label) => mgr.find_by_label(label),
+            None => mgr.find_by_name(dev),
+        });
+        index.and_then(|index| mgr.entries().get(index)).cloned()
+    };
+    let Some(entry) = entry else {
         console.print_colored(&format!("Unknown disk: {}\n", dev), COLOR_RED);
         return CmdResult::Ok;
     };
@@ -121,10 +116,7 @@ pub fn run(args: &[&str], console: &mut Console) -> CmdResult {
         fs_type, path, dev
     ));
 
-    let detected = {
-        let mgr = fs::get_disk_manager().lock();
-        mgr.info(disk_id).map(|(_, _, _, t)| t)
-    };
+    let detected = Some(entry.fs_type);
     if matches!(detected, Some("gpt") | Some("mbr")) && fs_type == "auto" {
         console.print_colored("SKIPPED (partition table, not a filesystem)\n", COLOR_RED);
         console.print_colored(
@@ -147,49 +139,8 @@ pub fn run(args: &[&str], console: &mut Console) -> CmdResult {
         console.print_colored("FAILED: only FAT32 supports rw\n", COLOR_RED);
         return CmdResult::Ok;
     }
-    // Guard должен быть отпущен до чтения суперблока драйвером.
-    let open_disk = || fs::get_disk_manager().lock().open(disk_id);
-
-    let result = match fs_type {
-        "auto" => {
-            if write {
-                fs::mount_auto_rw(path, disk_id).map(|s| format!("OK ({}, rw)", s))
-            } else {
-                fs::mount_auto(path, disk_id).map(|s| format!("OK ({}, ro)", s))
-            }
-        }
-        "fat32" | "vfat" => match open_disk() {
-            Some(disk) if write => {
-                fs::mount_fat32_rw(path, disk).map(|_| format!("OK (fat32, rw)"))
-            }
-            Some(disk) => fs::mount_fat32(path, disk).map(|_| format!("OK (fat32, ro)")),
-            None => Err(fs::FsError::NotFound),
-        },
-        "ext" | "ext2" | "ext3" | "ext4" => match open_disk() {
-            Some(disk) => fs::mount_ext(path, disk, true).map(|name| format!("OK ({}, ro)", name)),
-            None => Err(fs::FsError::NotFound),
-        },
-        "ntfs" => match open_disk() {
-            Some(disk) => fs::mount_ntfs(path, disk).map(|_| format!("OK (ntfs, ro)")),
-            None => Err(fs::FsError::NotFound),
-        },
-        "iso9660" => match open_disk() {
-            Some(disk) => fs::mount_iso(path, disk).map(|_| format!("OK (iso9660, ro)")),
-            None => Err(fs::FsError::NotFound),
-        },
-        "btrfs" => match open_disk() {
-            Some(disk) => fs::mount_btrfs(path, disk).map(|_| format!("OK (btrfs, ro)")),
-            None => Err(fs::FsError::NotFound),
-        },
-        "exfat" => match open_disk() {
-            Some(disk) => fs::mount_exfat(path, disk).map(|_| format!("OK (exfat, ro)")),
-            None => Err(fs::FsError::NotFound),
-        },
-        _ => {
-            console.print_colored(&format!("unknown type '{}'\n", fs_type), COLOR_RED);
-            return CmdResult::Ok;
-        }
-    };
+    let result = fs::mount_entry(path, &entry, write, fs_type)
+        .map(|name| format!("OK ({}, {})", name, if write { "rw" } else { "ro" }));
 
     match result {
         Ok(msg) => console.print_colored(&format!("{}\n", msg), COLOR_GREEN),

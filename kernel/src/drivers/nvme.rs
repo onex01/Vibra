@@ -138,7 +138,7 @@ fn dma_phys(virt: u64) -> Option<u64> {
 
 /// NVMe контроллер
 #[cfg_attr(test, derive(Default))]
-pub struct NvmeController {
+struct NvmeController {
     retired: bool,
     mmio_base: u64,
     doorbell_stride: u64,
@@ -882,7 +882,7 @@ impl NvmeController {
 ///
 /// IoSlot отдаёт контроллер на весь запрос (включая read-modify-write),
 /// не удерживая спинлок. Повторный вход получает Busy, геометрия неизменна.
-pub struct NvmeDisk;
+struct NvmeDisk;
 
 impl crate::fs::disk::DiskIo for NvmeDisk {
     fn flush(&mut self) -> Result<(), crate::fs::vfs::FsError> {
@@ -905,7 +905,7 @@ impl crate::fs::disk::DiskIo for NvmeDisk {
     }
 }
 
-/// Реализация DiskIo для NVMe (оставлена для прямого доступа к контроллеру).
+/// Внутренние операции контроллера, вызываемые через IoSlot.
 impl crate::fs::disk::DiskIo for NvmeController {
     fn flush(&mut self) -> Result<(), crate::fs::vfs::FsError> {
         unsafe { self.submit_io(NVME_IO_FLUSH, 12, 0, 0, 0) }
@@ -932,17 +932,17 @@ impl crate::fs::disk::DiskIo for NvmeController {
     }
 }
 
-/// Создать NVMe DiskIo объект для подключения к файловой системе.
-pub fn create_disk() -> Option<crate::alloc::boxed::Box<dyn crate::fs::disk::DiskIo>> {
-    if is_available() {
-        Some(crate::alloc::boxed::Box::new(NvmeDisk))
-    } else {
-        None
-    }
+#[cfg(not(test))]
+pub(crate) fn register_disk(
+    registration: &crate::fs::blockdev::TransportRegistration<'_>,
+    sectors: u64,
+) -> Result<crate::fs::disk::SharedDisk, FsError> {
+    NVME.get().ok_or(FsError::NotFound)?;
+    registration.register(0x200, sectors, false, alloc::boxed::Box::new(NvmeDisk))
 }
 
 /// Проверить, доступен ли NVMe контроллер
-pub fn is_available() -> bool {
+fn is_available() -> bool {
     NVME.get().is_some()
 }
 
@@ -966,7 +966,7 @@ fn reentrant_io_returns_busy_without_hiding_the_namespace() {
         controller: IoSlot::new(controller),
     });
     let result: Result<(), FsError> = with_controller(|_| {
-        let mut disk = create_disk().unwrap();
+        let mut disk = NvmeDisk;
         assert_eq!(disk_info(), Some((32, 4096)));
         assert_eq!(metadata(), Some(("test model".into(), "test serial".into())));
         assert_eq!(disk.sector_size(), 4096);
@@ -979,7 +979,7 @@ fn reentrant_io_returns_busy_without_hiding_the_namespace() {
     assert_eq!(result, Err(FsError::IoError));
     // No MMIO needed to validate empty requests; ownership was returned
     // even though the outer operation failed.
-    let mut disk = create_disk().unwrap();
+    let mut disk = NvmeDisk;
     assert_eq!(disk.read(0, &mut []), Ok(()));
     assert_eq!(disk.write(0, &[]), Ok(()));
 }

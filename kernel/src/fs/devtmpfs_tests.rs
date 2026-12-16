@@ -51,7 +51,7 @@ fn dynamic_block_nodes_are_bounded_read_only_and_never_rebind() {
     assert!(matches!(fs.open(PART), Err(FsError::NotFound)));
 
     let reads = Arc::new(AtomicUsize::new(0));
-    let old = SharedDisk::new(Box::new(TestDisk { marker: 0, reads: reads.clone() }));
+    let old = crate::fs::get_disk_manager().lock().register_disk(0xF000, 16, false, Box::new(TestDisk { marker: 0, reads: reads.clone() })).unwrap();
     register(DISK, "disk", 16, 0, &old);
     register(PART, "partition", 8, 8, &old);
     let listing = fs.readdir("/").unwrap();
@@ -98,7 +98,7 @@ fn dynamic_block_nodes_are_bounded_read_only_and_never_rebind() {
     assert_eq!(part.read(&mut buf), Err(FsError::IoError));
 
     let replacement_reads = Arc::new(AtomicUsize::new(0));
-    let new = SharedDisk::new(Box::new(TestDisk { marker: 32, reads: replacement_reads.clone() }));
+    let new = crate::fs::get_disk_manager().lock().register_disk(0xF000, 16, false, Box::new(TestDisk { marker: 32, reads: replacement_reads.clone() })).unwrap();
     register(DISK, "disk", 16, 0, &new);
     register(PART, "partition", 8, 8, &new);
     assert_eq!(part.read(&mut buf), Err(FsError::IoError));

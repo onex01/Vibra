@@ -82,7 +82,8 @@ if [[ "$mode" == normal ]]; then
         for (i = 1; i <= 256; i++) printf "flush record %04d: abcdefghijklmnopqrstuvwxyz\n", i
         print "vibra-payload-end"
     }' > "$payload"
-    mcopy -i "$disk" "$payload" ::/PAYLOAD.TXT
+    # Keep the read source separate from the exclusively leased log sink.
+    mcopy -o -i "$hdd" "$payload" ::/PAYLOAD.TXT
 fi
 if [[ "$mode" == ro-boot ]]; then
     cp --sparse=always "$disk" "$disk.before"
@@ -186,6 +187,7 @@ rm -f "$log_file" "$serial_ready"
         send_text 'echo vibra-after-usb-replug'; send_text $'\n'; sleep 1
     fi
     if [[ "$action" == reboot ]]; then
+        send_text 'mount /dev/sda /mnt ro'; send_text $'\n'; sleep 1
         send_text 'cat /mnt/payload.txt'
         send_text $'\n'
         # Type reboot before the idle checkpoint can run after cat.
@@ -257,8 +259,12 @@ if [[ -n "$protected" ]]; then
     [[ "$(mattrib -i "$disk" "::/$protected")" == "$attrs_before" ]]
 fi
 cmp <(printf 'unrelated FAT canary\n') <(mtype -i "$disk" ::/KEEP.TXT)
-grep -Fq 'FAILED: Read-only file system' "$log_file"
-grep -Fq 'OK (fat32, ro)' "$log_file"
+if [[ "$mode" == ro-boot ]]; then
+    grep -Fq 'FAILED: Read-only file system' "$log_file"
+    grep -Fq 'OK (fat32, ro)' "$log_file"
+else
+    [[ $(grep -Fc 'FAILED: Resource busy' "$log_file") == 2 ]]
+fi
 grep -Fq 'Shutting down...' "$log_file"
 ! grep -Eq 'KERNEL PANIC|\[FATAL\]' "$log_file" || exit 1
 

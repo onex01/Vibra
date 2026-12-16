@@ -24,7 +24,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use spin::Mutex;
+use super::slot::IoSlot;
 
 #[cfg(test)] // No kernel mount or block device can opt into the image experiment.
 #[path = "exfat_image_write.rs"]
@@ -144,7 +144,7 @@ fn rd_u64(s: &[u8], off: usize) -> u64 {
 }
 
 /// Значение записи FAT для кластера: номер следующего либо признак конца.
-fn fat_entry(disk: &Mutex<Box<dyn DiskIo>>, boot: &ExfatBoot, cluster: u32) -> Result<u32, FsError> {
+fn fat_entry(disk: &IoSlot<Box<dyn DiskIo>>, boot: &ExfatBoot, cluster: u32) -> Result<u32, FsError> {
     if cluster >= boot.cluster_count + 2 {
         return Err(FsError::IoError);
     }
@@ -155,12 +155,12 @@ fn fat_entry(disk: &Mutex<Box<dyn DiskIo>>, boot: &ExfatBoot, cluster: u32) -> R
     let offset = (byte % 512) as usize;
 
     let mut buf = [0u8; 512];
-    disk.lock().read(sector, &mut buf).map_err(|_| FsError::IoError)?;
+    disk.with(|disk| disk.read(sector, &mut buf))?;
     Ok(rd_u32(&buf, offset))
 }
 
 fn next_cluster(
-    disk: &Mutex<Box<dyn DiskIo>>,
+    disk: &IoSlot<Box<dyn DiskIo>>,
     boot: &ExfatBoot,
     cluster: u32,
 ) -> Result<Option<u32>, FsError> {
@@ -176,7 +176,7 @@ fn next_cluster(
 
 /// Список кластеров цепочки, но не больше `max_clusters`.
 fn chain(
-    disk: &Mutex<Box<dyn DiskIo>>,
+    disk: &IoSlot<Box<dyn DiskIo>>,
     boot: &ExfatBoot,
     first: u32,
     max_clusters: u32,
@@ -201,7 +201,7 @@ fn chain(
 
 /// Прочитать содержимое цепочки каталога (не больше `max_bytes`).
 fn read_chain(
-    disk: &Mutex<Box<dyn DiskIo>>,
+    disk: &IoSlot<Box<dyn DiskIo>>,
     boot: &ExfatBoot,
     first: u32,
     max_bytes: usize,
@@ -214,13 +214,12 @@ fn read_chain(
     let clusters = chain(disk, boot, first, max_clusters)?;
 
     let mut out = vec![0u8; clusters.len() * cluster_size];
-    let mut disk = disk.lock();
     for (i, &cluster) in clusters.iter().enumerate() {
         let lba = boot.cluster_lba(cluster);
         let mut buf = vec![0u8; cluster_size];
         // `read` работает 512-байтными единицами, поэтому кластер любого
         // размера читается одним вызовом по LBA из cluster heap.
-        disk.read(lba, &mut buf).map_err(|_| FsError::IoError)?;
+        disk.with(|disk| disk.read(lba, &mut buf))?;
         out[i * cluster_size..(i + 1) * cluster_size].copy_from_slice(&buf);
     }
     Ok(out)
@@ -260,7 +259,7 @@ fn utf16_to_string(units: &[u16], len: usize) -> String {
 
 /// Разобрать каталог в список записей.
 fn list_entries(
-    disk: &Mutex<Box<dyn DiskIo>>,
+    disk: &IoSlot<Box<dyn DiskIo>>,
     boot: &ExfatBoot,
     dir_cluster: u32,
 ) -> Result<Vec<EntryInfo>, FsError> {
@@ -386,7 +385,7 @@ fn name_matches(a: &str, b: &str) -> bool {
 
 /// Найти запись по пути. `/` и пустой путь — корень.
 fn find_entry(
-    disk: &Mutex<Box<dyn DiskIo>>,
+    disk: &IoSlot<Box<dyn DiskIo>>,
     boot: &ExfatBoot,
     path: &str,
 ) -> Result<Option<EntryInfo>, FsError> {
@@ -413,7 +412,7 @@ fn find_entry(
 }
 
 fn resolve_dir(
-    disk: &Mutex<Box<dyn DiskIo>>,
+    disk: &IoSlot<Box<dyn DiskIo>>,
     boot: &ExfatBoot,
     path: &str,
 ) -> Result<u32, FsError> {
@@ -448,7 +447,7 @@ fn ro_permissions() -> Permissions {
 
 pub struct ExfatFs {
     /// Диск общий с открытыми файлами: они читают по требованию.
-    disk: Arc<Mutex<Box<dyn DiskIo>>>,
+    disk: Arc<IoSlot<Box<dyn DiskIo>>>,
     boot: ExfatBoot,
     mounted: bool,
 }
@@ -460,7 +459,7 @@ impl ExfatFs {
         let boot = ExfatBoot::parse(&bs)?;
 
         Ok(Self {
-            disk: Arc::new(Mutex::new(disk)),
+            disk: Arc::new(IoSlot::new(disk)),
             boot,
             mounted: false,
         })
@@ -469,7 +468,7 @@ impl ExfatFs {
 
 /// Открытый файл exFAT: читает кластеры по требованию.
 pub struct ExfatFile {
-    disk: Arc<Mutex<Box<dyn DiskIo>>>,
+    disk: Arc<IoSlot<Box<dyn DiskIo>>>,
     boot: ExfatBoot,
     first_cluster: u32,
     size: u64,
@@ -526,10 +525,7 @@ impl ExfatFile {
 
             let mut tmp = vec![0u8; sectors * 512];
             let lba = self.boot.cluster_lba(cluster) + (in_cluster / 512) as u64;
-            self.disk
-                .lock()
-                .read(lba, &mut tmp)
-                .map_err(|_| FsError::IoError)?;
+            self.disk.with(|disk| disk.read(lba, &mut tmp))?;
             out[done..done + take].copy_from_slice(&tmp[start..start + take]);
             done += take;
         }

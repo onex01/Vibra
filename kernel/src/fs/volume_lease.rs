@@ -85,6 +85,10 @@ pub enum Outcome {
     /// Success, or an error known not to leave write state uncertain. The
     /// caller separately retains and returns the real I/O result.
     Known,
+    /// The device explicitly rejected its cache barrier, or a write was
+    /// blocked before submission because of that rejection. No data changed
+    /// in this request, but no earlier write has been made durable by it.
+    CacheBarrierRejected,
     /// A write may have changed media, or a flush left durability unknown.
     /// Also use this if an operation discovers an existing unknown write.
     /// A generic backend write/flush error alone is not proof of no change.
@@ -106,6 +110,7 @@ pub enum Error {
     Busy,
     Quarantined,
     IdExhausted,
+    UnverifiedReconnect,
 }
 
 struct Grant {
@@ -114,6 +119,7 @@ struct Grant {
     end: u64,
     writable: bool,
     exclusive: bool,
+    dirty: bool,
 }
 
 impl Grant {
@@ -134,6 +140,7 @@ impl Grant {
 enum State {
     Live,
     Revoked,
+    RevokedUncertain,
     Quarantined,
     RetiredQuarantined,
 }
@@ -141,12 +148,13 @@ enum State {
 struct Pending {
     lease: u64,
     abandoned: Arc<AtomicBool>,
+    request: Request,
     fallback: Outcome,
 }
 
 struct Disk {
     registration: Registration,
-    media: MediaId,
+    media: Option<MediaId>,
     sectors: u64,
     writable: bool,
     state: State,
@@ -158,7 +166,7 @@ impl Disk {
     fn check_live(&self) -> Result<(), Error> {
         match self.state {
             State::Live => Ok(()),
-            State::Revoked | State::RetiredQuarantined => Err(Error::StaleRegistration),
+            State::Revoked | State::RevokedUncertain | State::RetiredQuarantined => Err(Error::StaleRegistration),
             State::Quarantined => Err(Error::Quarantined),
         }
     }
@@ -168,6 +176,7 @@ pub struct LeaseTable {
     identity: Arc<()>,
     last_id: u64,
     disks: Vec<Disk>,
+    unverified_reconnect_blocked: bool,
 }
 
 impl Default for LeaseTable {
@@ -182,6 +191,7 @@ impl LeaseTable {
             identity: Arc::new(()),
             last_id: 0,
             disks: Vec::new(),
+            unverified_reconnect_blocked: false,
         }
     }
 
@@ -205,34 +215,45 @@ impl LeaseTable {
             .ok_or(Error::StaleRegistration)
     }
 
-    /// Register a physical device with verified identity and nonzero capacity.
-    /// The caller must retire the old driver before reconnecting and keep media
-    /// with unverified identity outside the table. A quarantined identity can
-    /// reconnect but remains quarantined, even in a new slot. This model has
-    /// no recovery operation and remembers quarantine only in this table.
+    /// Register a device whose physical identity has been independently verified.
+    #[allow(dead_code)] // Drivers currently do not provide that proof.
     pub fn register(
-        &mut self,
-        slot: u64,
-        media: MediaId,
-        sectors: u64,
-        writable: bool,
+        &mut self, slot: u64, media: MediaId, sectors: u64, writable: bool,
+    ) -> Result<Registration, Error> {
+        self.register_inner(slot, Some(media), sectors, writable)
+    }
+
+    /// Admit an attachment, without asserting identity across attachments.
+    /// The owner must ensure one registration per live device, and must
+    /// revoke when the transport can no longer prove attachment continuity.
+    pub fn register_unverified(
+        &mut self, slot: u64, sectors: u64, writable: bool,
+    ) -> Result<Registration, Error> {
+        self.register_inner(slot, None, sectors, writable)
+    }
+
+    fn register_inner(
+        &mut self, slot: u64, media: Option<MediaId>, sectors: u64, writable: bool,
     ) -> Result<Registration, Error> {
         if sectors == 0 {
             return Err(Error::InvalidCapacity);
         }
         self.reap_abandoned();
+        if media.is_none() && self.unverified_reconnect_blocked {
+            return Err(Error::UnverifiedReconnect);
+        }
         let mut retired = None;
         for (index, disk) in self.disks.iter().enumerate() {
             if disk.state == State::RetiredQuarantined {
-                if disk.media == media {
+                if media.is_some() && disk.media == media {
                     retired = Some(index);
                 }
                 continue;
             }
-            if disk.registration.slot != slot && disk.media != media {
+            if disk.registration.slot != slot && (media.is_none() || disk.media != media) {
                 continue;
             }
-            return Err(if disk.state == State::Revoked {
+            return Err(if matches!(disk.state, State::Revoked | State::RevokedUncertain) {
                 Error::Busy
             } else {
                 Error::AlreadyRegistered
@@ -295,6 +316,7 @@ impl LeaseTable {
             end,
             writable,
             exclusive,
+            dirty: false,
         });
         Ok(Lease {
             registration: registration.clone(),
@@ -303,7 +325,8 @@ impl LeaseTable {
     }
 
     /// Release after a clean unmount or failed setup. All copies of the lease
-    /// become stale. The caller is responsible for any required flush first.
+    /// become stale. A successful write recorded by finish_success must have
+    /// been followed by a successful device flush, or release quarantines.
     pub fn release(&mut self, lease: &Lease) -> Result<(), Error> {
         let index = self.disk_index(&lease.registration)?;
         let disk = &mut self.disks[index];
@@ -320,6 +343,9 @@ impl LeaseTable {
             .iter()
             .position(|grant| grant.id == lease.id)
             .ok_or(Error::StaleLease)?;
+        if disk.grants[grant].dirty {
+            return self.quarantine(index);
+        }
         disk.grants.swap_remove(grant);
         Ok(())
     }
@@ -352,6 +378,7 @@ impl LeaseTable {
         let abandoned = Arc::new(AtomicBool::new(false));
         self.disks[index].pending = Some(Pending {
             lease: lease.id,
+            request,
             abandoned: abandoned.clone(),
             fallback: match request {
                 Request::Read { .. } => Outcome::Known,
@@ -393,17 +420,57 @@ impl LeaseTable {
         }
     }
 
+    /// Record a known success separately from definite rejection. Only a
+    /// successful flush certifies that prior data commands are durable.
+    pub fn finish_success(&mut self, ticket: Ticket) -> Result<(), Error> {
+        let index = self.disk_index(&ticket.registration)?;
+        let disk = &mut self.disks[index];
+        let pending = disk.pending.as_ref()
+            .filter(|pending| Arc::ptr_eq(&pending.abandoned, &ticket.abandoned))
+            .ok_or(Error::StaleTicket)?;
+        match pending.request {
+            Request::Write { .. } => {
+                if let Some(grant) = disk.grants.iter_mut().find(|g| g.id == pending.lease) {
+                    grant.dirty = true;
+                }
+            }
+            Request::Flush => disk.grants.iter_mut().for_each(|grant| grant.dirty = false),
+            Request::Read { .. } => (),
+        }
+        self.complete(index, Outcome::Known)
+    }
+
+    fn quarantine(&mut self, index: usize) -> Result<(), Error> {
+        let disk = &mut self.disks[index];
+        if disk.media.is_none() {
+            // The next connection could be this medium in *any* slot.
+            self.unverified_reconnect_blocked = true;
+        }
+        disk.state = if matches!(disk.state, State::Revoked | State::RevokedUncertain) {
+            State::RetiredQuarantined
+        } else {
+            State::Quarantined
+        };
+        disk.grants.clear();
+        Err(Error::Quarantined)
+    }
+
+    pub fn check_registration(&mut self, registration: &Registration) -> Result<(), Error> {
+        let index = self.disk_index(registration)?;
+        self.disks[index].check_live()
+    }
+
     fn complete(&mut self, index: usize, outcome: Outcome) -> Result<(), Error> {
         let disk = &mut self.disks[index];
         disk.pending = None;
-        if outcome == Outcome::UnknownWrite {
-            disk.state = if disk.state == State::Revoked {
-                State::RetiredQuarantined
-            } else {
-                State::Quarantined
-            };
-            disk.grants.clear();
-            return Err(Error::Quarantined);
+        // The barrier covers the whole disk, including dirty grants other
+        // than the one that requested it. A rejection cannot clear them.
+        let rejected_with_dirty_writes = outcome == Outcome::CacheBarrierRejected
+            && disk.grants.iter().any(|grant| grant.dirty);
+        if outcome == Outcome::UnknownWrite || rejected_with_dirty_writes
+            || disk.state == State::RevokedUncertain
+        {
+            return self.quarantine(index);
         }
         if disk.state == State::Revoked {
             self.disks.swap_remove(index);
@@ -418,13 +485,19 @@ impl LeaseTable {
     pub fn revoke(&mut self, registration: &Registration) -> Result<(), Error> {
         let index = self.disk_index(registration)?;
         let disk = &mut self.disks[index];
-        if disk.state == State::Revoked {
+        if matches!(disk.state, State::Revoked | State::RevokedUncertain) {
             return Err(Error::StaleRegistration);
         }
+        let dirty = disk.grants.iter().any(|grant| grant.dirty);
+        let unverified_mutation = disk.media.is_none() && disk.pending.as_ref()
+            .is_some_and(|pending| pending.fallback == Outcome::UnknownWrite);
+        if (dirty || unverified_mutation) && disk.media.is_none() {
+            self.unverified_reconnect_blocked = true;
+        }
         if disk.pending.is_some() {
-            disk.state = State::Revoked;
+            disk.state = if dirty || unverified_mutation { State::RevokedUncertain } else { State::Revoked };
             disk.grants.clear();
-        } else if disk.state == State::Quarantined {
+        } else if dirty || disk.state == State::Quarantined {
             disk.state = State::RetiredQuarantined;
         } else {
             self.disks.swap_remove(index);

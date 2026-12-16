@@ -12,10 +12,22 @@ use super::disk_manager::{DiskEntry, DiskManager};
 use super::partition::{detect_fs_type, part_name, read_partitions};
 use alloc::boxed::Box;
 
+/// Only blockdev can hand a physical transport to the live registry (or its
+/// staging view). Driver metadata does not grant this authority.
+pub(crate) struct TransportRegistration<'a>(&'a DiskManager);
+
+impl TransportRegistration<'_> {
+    pub(crate) fn register(
+        &self, slot: u64, sectors: u64, usb: bool, transport: Box<dyn DiskIo>,
+    ) -> Result<SharedDisk, super::vfs::FsError> {
+        self.0.register_disk(slot, sectors, usb, transport)
+    }
+}
+
 /// Обнаружить блочные устройства и их разделы.
 ///
 /// Возвращает количество добавленных записей (диски + разделы).
-pub fn probe(mgr: &mut DiskManager) -> usize {
+pub(super) fn probe(mgr: &mut DiskManager) -> usize {
     probe_ahci(mgr) + probe_ide(mgr) + probe_nvme(mgr) + probe_atapi(mgr) + probe_usb(mgr)
 }
 
@@ -46,7 +58,7 @@ fn probe_ide(mgr: &mut DiskManager) -> usize {
             info.model
         );
 
-        let shared = SharedDisk::new(disk);
+        let Ok(shared) = mgr.register_disk(0x100 + offset as u64, info.sectors, false, disk) else { continue };
         added += register(
             mgr,
             &disk_name,
@@ -87,7 +99,7 @@ fn probe_atapi(mgr: &mut DiskManager) -> usize {
         );
 
         let ss = disk.sector_size();
-        let shared = SharedDisk::new(Box::new(disk));
+        let Ok(shared) = mgr.register_disk(u64::from(*port), sectors, false, Box::new(disk)) else { continue };
         added += register(
             mgr,
             &name,
@@ -129,7 +141,7 @@ fn probe_ahci(mgr: &mut DiskManager) -> usize {
             }
         );
 
-        let shared = SharedDisk::new(Box::new(crate::drivers::ahci::AhciDisk::from_info(&info)));
+        let Ok(shared) = crate::drivers::ahci::register_disk(&TransportRegistration(mgr), &info) else { continue };
 
         added += register(
             mgr,
@@ -151,9 +163,6 @@ fn probe_ahci(mgr: &mut DiskManager) -> usize {
 /// NVMe-накопитель: один namespace, 512-байтные сектора для FS.
 fn probe_nvme(mgr: &mut DiskManager) -> usize {
     let Some((blocks, block_size)) = crate::drivers::nvme::disk_info() else {
-        return 0;
-    };
-    let Some(disk) = crate::drivers::nvme::create_disk() else {
         return 0;
     };
     if blocks == 0 || block_size == 0 {
@@ -182,7 +191,7 @@ fn probe_nvme(mgr: &mut DiskManager) -> usize {
 
     let (model, serial) = crate::drivers::nvme::metadata()
         .unwrap_or_else(|| (alloc::string::String::new(), alloc::string::String::new()));
-    let shared = SharedDisk::new(disk);
+    let Ok(shared) = crate::drivers::nvme::register_disk(&TransportRegistration(mgr), sectors) else { return 0 };
     register(
             mgr,
             &disk_name,
@@ -216,7 +225,13 @@ fn probe_usb(mgr: &mut DiskManager) -> usize {
 
 fn register_usb(mgr: &mut DiskManager, name: &str, info: &crate::drivers::usb::storage::DiskInfo) -> usize {
     crate::println!("[BLK] {}: {} секторов ({} МиБ) [USB {}]", name, info.sectors, info.size_mb(), info.model());
-    let shared = SharedDisk::new(info.open());
+    let shared = match info.register_disk(&TransportRegistration(mgr)) {
+        Ok(disk) => disk,
+        Err(error) => {
+            crate::println!("[BLK] {name}: USB registration refused ({error:?})");
+            return 0;
+        }
+    };
     let added = register(mgr, name, shared.clone(), info.sectors, DiskMeta {
         driver: "usb",
         model: &info.model(),
@@ -240,7 +255,15 @@ pub fn refresh_usb() -> Option<(usize, usize)> {
     let manager = super::get_disk_manager();
     // Hotplug runs on the BSP. Keep the registry unlocked for SCSI and
     // partition I/O, and defer if a caller already holds it.
-    drop(manager.try_lock()?);
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static REFRESH: AtomicBool = AtomicBool::new(false);
+    struct Permit;
+    impl Drop for Permit {
+        fn drop(&mut self) { REFRESH.store(false, Ordering::Release); }
+    }
+    REFRESH.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).ok()?;
+    let _permit = Permit;
+    let mut pending = manager.try_lock()?.staging();
     // Сначала синхронизируем список накопителей драйвера: иначе открытие
     // пойдёт по слоту, которого уже нет, и ФС определится как unknown.
     crate::drivers::usb::storage::refresh();
@@ -256,7 +279,6 @@ pub fn refresh_usb() -> Option<(usize, usize)> {
             mgr.free_sd_name()
         };
         let Some(name) = name else { break };
-        let mut pending = DiskManager::new();
         added += register_usb(&mut pending, &name, info);
         manager.lock().append_usb(&mut pending);
     }
@@ -316,7 +338,7 @@ fn register(
         crate::println!("[BLK] {disk_name}: invalid disk capacity");
         return 0;
     }
-    let mut view = super::partition::PartitionDisk::new(shared.clone(), 0, sectors);
+    let Ok(mut view) = shared.open_ro(0, sectors) else { return 0; };
     let parts = match read_partitions(&mut view, sectors) {
         Ok(parts) => parts,
         Err(error) => {
@@ -328,6 +350,9 @@ fn register(
     // Тип ФС самого диска (актуально для «superfloppy» без таблицы).
     let (disk_fs, disk_label) = {
         let fs = detect_fs_type(&mut view);
+        // A valid table owns sector zero even if a crafted BPB there also
+        // passes filesystem detection. Never expose such a disk as FAT RW.
+        let fs = if !parts.is_empty() && !matches!(fs, "mbr" | "gpt" | "iso9660") { "partitioned" } else { fs };
         let label = fs_label(&mut view, fs);
         (fs, label)
     };
@@ -352,8 +377,7 @@ fn register(
         let (fs_type, win_label) = {
             // detect_fs_type читает сектор 0 окна, поэтому нужен сдвиг —
             // делаем отдельное окно через PartitionDisk.
-            let mut win =
-                super::partition::PartitionDisk::new(shared.clone(), p.start_lba, p.sectors);
+            let Ok(mut win) = shared.open_ro(p.start_lba, p.sectors) else { continue };
             let fs = detect_fs_type(&mut win);
             let label = fs_label(&mut win, fs);
             (fs, label)

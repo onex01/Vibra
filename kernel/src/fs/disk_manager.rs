@@ -7,13 +7,16 @@
 // Устройство хранится как `SharedDisk`: так можно выдать
 // файловой системе независимое окно, не отбирая диск у менеджера.
 
-use super::disk::{DiskIo, SharedDisk};
-use super::partition::PartitionDisk;
+use super::disk::{CountingDisk, DiskIo, Registry, SharedDisk};
+use super::vfs::FsError;
+use alloc::sync::Arc;
+use spin::Mutex;
 use alloc::string::String;
 use alloc::vec::Vec;
 use alloc::boxed::Box;
 
 /// Запись реестра: диск или раздел.
+#[derive(Clone)]
 pub struct DiskEntry {
     /// Имя вида `sda`, `sda1`, `ram0`.
     pub name: String,
@@ -41,6 +44,15 @@ pub struct DiskEntry {
 }
 
 impl DiskEntry {
+    pub(crate) fn open(&self, write: bool) -> Result<Box<dyn DiskIo>, FsError> {
+        let window = if write {
+            self.disk.open_rw(self.offset, self.sectors)?
+        } else {
+            self.disk.open_ro(self.offset, self.sectors)?
+        };
+        Ok(Box::new(CountingDisk::new(Box::new(window))))
+    }
+
     /// Смещение в байтах (для вывода в `df`/`lsblk`).
     pub fn offset_bytes(&self) -> u64 { self.offset * 512 }
 
@@ -51,34 +63,31 @@ impl DiskEntry {
 /// Менеджер дисков для монтирования
 pub struct DiskManager {
     disks: Vec<DiskEntry>,
-    usb_connections: Vec<(u64, usize)>,
+    usb_connections: Vec<(u64, SharedDisk)>,
+    registry: Registry,
 }
 
 impl DiskManager {
     pub fn new() -> Self {
-        Self { disks: Vec::new(), usb_connections: Vec::new() }
+        Self { disks: Vec::new(), usb_connections: Vec::new(), registry: Arc::new(Mutex::new(Default::default())) }
     }
 
-    /// Зарегистрировать устройство с известными параметрами.
-    pub fn add_entry(&mut self, entry: DiskEntry) -> usize {
+    /// Staging area for probes, using the live registry's admission table.
+    pub(super) fn staging(&self) -> Self {
+        Self { disks: Vec::new(), usb_connections: Vec::new(), registry: self.registry.clone() }
+    }
+
+    pub(crate) fn register_disk(&self, slot: u64, sectors: u64, usb: bool, device: Box<dyn DiskIo>) -> Result<SharedDisk, FsError> {
+        SharedDisk::register(self.registry.clone(), slot, sectors, usb, device)
+    }
+
+    pub(crate) fn add_entry(&mut self, entry: DiskEntry) -> usize {
         self.disks.push(entry);
         self.disks.len() - 1
     }
 
-    /// Открыть окно на устройство/раздел по индексу.
-    ///
-    /// Возвращает `Box<dyn DiskIo>`, который можно передать в `Fat32Fs::new` и
-    /// т.п. Для «безымянных» дисков (sectors == 0) границы не проверяются.
-    pub fn open(&self, index: usize) -> Option<Box<dyn DiskIo>> {
-        let e = self.disks.get(index)?;
-        if e.sectors == 0 {
-            return Some(Box::new(super::disk::CountingDisk::new(Box::new(
-                e.disk.clone(),
-            ))));
-        }
-        Some(Box::new(super::disk::CountingDisk::new(Box::new(
-            PartitionDisk::new(e.disk.clone(), e.offset, e.sectors),
-        ))))
+    pub fn open(&self, index: usize) -> Result<Box<dyn DiskIo>, FsError> {
+        self.disks.get(index).ok_or(FsError::NotFound)?.open(false)
     }
 
     /// Информация для `mount`/`df`: (имя, вид, сектора, тип ФС).
@@ -105,36 +114,39 @@ impl DiskManager {
     /// трогаются: размонтировать их должен пользователь (`umount`).
     pub(super) fn remove_disconnected_usb(&mut self, mut connected: impl FnMut(u64) -> bool) -> usize {
         let before = self.disks.len();
-        self.usb_connections.retain(|&(connection, disk)| {
-            if connected(connection) {
+        self.usb_connections.retain(|(connection, disk)| {
+            if connected(*connection) {
                 return true;
             }
-            self.disks.retain(|entry| entry.disk.id() != disk);
+            disk.revoke();
+            self.disks.retain(|entry| !entry.disk.same_device(disk));
             false
         });
         before - self.disks.len()
     }
 
     pub(super) fn track_usb(&mut self, connection: u64, disk: &SharedDisk) {
-        self.usb_connections.push((connection, disk.id()));
+        self.usb_connections.push((connection, disk.clone()));
     }
 
     pub(super) fn remove_device(&mut self, disk: &SharedDisk) {
+        disk.revoke();
         self.disks.retain(|entry| !entry.disk.same_device(disk));
     }
 
     pub(super) fn has_usb(&self, connection: u64) -> bool {
-        self.usb_connections.iter().any(|&(id, _)| id == connection)
+        self.usb_connections.iter().any(|(id, _)| *id == connection)
     }
 
     /// Diagnose a physical USB disk, never a partition or recycled slot.
     pub(crate) fn usb_disk_name(&self, connection: u64) -> Option<&str> {
-        let (_, disk) = self.usb_connections.iter().find(|&&(id, _)| id == connection)?;
-        self.disks.iter().find(|entry| entry.kind == "disk" && entry.disk.id() == *disk)
+        let (_, disk) = self.usb_connections.iter().find(|(id, _)| *id == connection)?;
+        self.disks.iter().find(|entry| entry.kind == "disk" && entry.disk.same_device(disk))
             .map(|entry| entry.name.as_str())
     }
 
     pub(super) fn append_usb(&mut self, pending: &mut Self) {
+        assert!(Arc::ptr_eq(&self.registry, &pending.registry));
         self.usb_connections.append(&mut pending.usb_connections);
         self.disks.append(&mut pending.disks);
     }
@@ -172,7 +184,7 @@ impl DiskManager {
 #[test]
 fn sd_names_continue_after_z_without_aliases() {
     let mut mgr = DiskManager::new();
-    let disk = SharedDisk::new(Box::new(crate::memdisk::MemDisk::fat32()));
+    let disk = mgr.register_disk(0, 128, false, Box::new(crate::memdisk::MemDisk::fat32())).unwrap();
     for i in 0..28 {
         let name = mgr.free_sd_name().unwrap();
         match i {
@@ -193,3 +205,7 @@ impl Default for DiskManager {
         Self::new()
     }
 }
+
+#[cfg(test)]
+#[path = "lease_integration_tests.rs"]
+mod lease_integration_tests;

@@ -124,6 +124,9 @@ def main():
                 names(b'sda', b'sdb', b'sdb1', b'sdb2')
                 shell('mount /mnt auto sdb1 rw', b'OK (fat32, rw)')
                 shell('cat /mnt/probe.txt', disks['first'][1])
+                shell('mount /alias fat32 sdb1 rw', b'FAILED: Resource busy')
+                shell('mount /alias auto sdb1 ro', b'FAILED: Resource busy')
+                shell('cat /dev/sdb1', b'cat: /dev/sdb1: Resource busy')
 
                 start = serial.stat().st_size
                 monitor('device_add usb-storage,bus=xhci.0,port=2,drive=stable,id=stableusb')
@@ -173,6 +176,8 @@ def main():
                 shell('cat /mnt/probe.txt', disks['back'][1])
                 shell('cat /stable/probe.txt', disks['stable'][1])
                 shell('umount /stable', b'Unmounted /stable')
+                shell('mount /stable fat32 sdc1 ro', b'OK (fat32, ro)')
+                shell('cat /stable/canary.txt', disks['stable'][1])
                 monitor('quit')
                 if qemu.wait(timeout=10) != 0:
                     raise RuntimeError(f'QEMU exit {qemu.returncode}')

@@ -976,6 +976,7 @@ impl Fat32Fs {
     }
 
     fn with_mode(disk: Box<dyn DiskIo>, read_only: bool) -> Result<Self, FsError> {
+        let capacity = disk.sectors_512();
         let id = disk.volume_id();
         let device_ro = disk.is_read_only();
         let shared = Arc::new(IoSlot::new(disk));
@@ -1039,6 +1040,7 @@ impl Fat32Fs {
         }
         .checked_mul(sector_shift)
         .ok_or(FsError::InvalidPath)?;
+        if capacity.is_some_and(|limit| total_sectors > limit) { return Err(FsError::InvalidPath); }
         let data_sectors = total_sectors.saturating_sub(data_start);
         let total_clusters = u32::try_from(data_sectors / spc_512).map_err(|_| FsError::InvalidPath)?;
         if total_clusters < 2 || total_clusters > 0x0fff_ffed
@@ -1391,7 +1393,14 @@ impl FileSystem for Fat32Fs {
     }
 
     fn unmount(&mut self) -> Result<(), FsError> {
-        self.sync("/")?;
+        self.disk.with(|disk| {
+            if !self.read_only { disk.flush()?; }
+            match disk.close() {
+                // No flush is owed by an RO mount, including a stale one.
+                Err(FsError::IoError) if self.read_only => Ok(()),
+                result => result,
+            }
+        })?;
         self.mounted = false;
         Ok(())
     }

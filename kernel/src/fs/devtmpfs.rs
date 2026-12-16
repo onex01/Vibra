@@ -63,7 +63,7 @@ impl FileSystem for DevTmpFs {
                 let index = manager.find_by_name(name).ok_or(FsError::NotFound)?;
                 let entry = &manager.entries()[index];
                 let size = block_size(entry).ok_or(FsError::NotFound)?;
-                let disk = manager.open(index).ok_or(FsError::NotFound)?;
+                let disk = manager.open(index)?;
                 Ok(Box::new(BlockDev {
                     name: entry.name.clone(),
                     disk,
