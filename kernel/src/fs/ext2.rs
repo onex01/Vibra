@@ -23,6 +23,10 @@ use alloc::string::{String, ToString};
 use alloc::boxed::Box;
 use alloc::vec;
 
+#[cfg(test)]
+#[path = "ext2_image_write.rs"]
+pub(crate) mod image_write;
+
 const EXT_MAGIC: u16 = 0xEF53;
 const SECTOR_SIZE: usize = 512;
 

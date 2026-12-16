@@ -26,6 +26,7 @@ make host-test
 |---|---|---|
 | `make check` | два варианта dev с бюджетом предупреждений, release без COM1, таблица команд и хостовые тесты | rustup/nightly, python3 |
 | `make host-test` | хостовые регрессии без загрузки QEMU и без образов | cargo, rustc |
+| `make ext2-image-write-test` | замена содержимого существующего файла, отказы и `e2fsck -fn` на одноразовых чистых ext2-образах, вне VFS | cargo, rustc, e2fsprogs |
 | `make edit-test` | редактор: лимиты, UTF-8, отмена, ошибки чтения и сохранения на FAT32 | cargo, rustc |
 | `make file-operations-test` | VFS, RamFS и FAT32 в памяти. Glob, границы каталогов и монтирований, отмена до и после публикации, сбои чтения, записи и удаления | cargo, rustc |
 | `make usb-move-cancel-test` | Ctrl+C/Z через USB HID во время FAT preflight на общем xHCI, без изменений исходного образа и без публикации назначения | qemu, python3, mtools, dosfstools |
