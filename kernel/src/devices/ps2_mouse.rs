@@ -28,6 +28,7 @@ static MOUSE_DY: AtomicI16 = AtomicI16::new(0);
 static MOUSE_LEFT: AtomicBool = AtomicBool::new(false);
 static MOUSE_RIGHT: AtomicBool = AtomicBool::new(false);
 static MOUSE_MIDDLE: AtomicBool = AtomicBool::new(false);
+static READY: AtomicBool = AtomicBool::new(false);
 
 // Состояние парсера 3-байтного пакета
 static PKT_INDEX: AtomicU8 = AtomicU8::new(0);
@@ -97,19 +98,23 @@ pub fn init() -> bool {
             return false;
         }
 
-        // 5. Размаскируем IRQ12 на PIC2 (IRQ4 на ведомом PIC)
-        // PIC2_DATA = 0xA1, бит 4 = IRQ12
-        let mask = inb(0xA1) & !0x04;
-        outb(0xA1, mask);
-
-        crate::println!("[MOUSE] PS/2 mouse initialized (IRQ12 enabled)");
+        // PIC ещё не перенастроен. IRQ12 и каскад включит pic::init().
+        READY.store(true, Ordering::Relaxed);
+        crate::println!("[MOUSE] PS/2 mouse initialized");
         true
     }
 }
 
-/// Обработчик прерывания IRQ12 — вызывается из ISR
-pub fn handle_interrupt() {
-    let byte = unsafe { inb(0x60) };
+pub(crate) fn is_ready() -> bool {
+    READY.load(Ordering::Relaxed)
+}
+
+/// Принимает только AUX-байты, уже прочитанные общим драйвером i8042.
+/// Вызывается с выключенными IRQ, в том числе из polling fallback.
+pub(crate) fn receive_byte(byte: u8) {
+    if !is_ready() {
+        return;
+    }
     let idx = PKT_INDEX.load(Ordering::Relaxed);
 
     match idx {

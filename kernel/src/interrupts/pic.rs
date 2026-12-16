@@ -67,8 +67,11 @@ pub fn init() {
         const PIC1_MASK: u8 = 0b1110_1100;
         #[cfg(not(feature = "serial-debug"))]
         const PIC1_MASK: u8 = 0b1111_1100;
-        outb(PIC1_DATA, PIC1_MASK);
-        outb(PIC2_DATA, 0xFF);
+        let mouse = crate::devices::ps2_mouse::is_ready();
+        let master_mask = if mouse { PIC1_MASK & !(1 << 2) } else { PIC1_MASK };
+        let slave_mask = if mouse { !(1u8 << (12 - 8)) } else { 0xFF };
+        outb(PIC1_DATA, master_mask);
+        outb(PIC2_DATA, slave_mask);
 
         #[cfg(feature = "serial-debug")]
         println!("[PIC] PIC initialized. IRQ0 (timer) + IRQ1 (keyboard) + IRQ4 (serial) unmasked.");

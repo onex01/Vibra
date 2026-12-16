@@ -47,6 +47,8 @@ pub enum Key {
 const PS2_DATA: u16 = 0x60;
 const PS2_STATUS: u16 = 0x64;
 const PS2_COMMAND: u16 = 0x64;
+const OUTPUT_FULL: u8 = 0x01;
+const AUX_DATA: u8 = 0x20;
 
 /// Ответы/служебные байты клавиатуры, которые не являются сканкодами.
 const KBD_ACK: u8 = 0xFA;
@@ -57,6 +59,7 @@ const KBD_OVERRUN: u8 = 0xFF;
 const KBD_ERROR: u8 = 0x00;
 
 const QUEUE_LEN: usize = 64;
+const DRAIN_BUDGET: usize = 32;
 const IO_SPIN_LIMIT: u32 = 200_000;
 const BACKSPACE_DELAY_MS: u64 = 400;
 const BACKSPACE_PERIOD_MS: u64 = 50;
@@ -639,36 +642,46 @@ pub fn post_init() {
     }
 }
 
-/// Вызывается из IRQ1. Читает данные контроллера и складывает их в очередь.
-pub fn handle_interrupt() {
-    // Вычитываем ВСЁ, что контроллер успел положить в буфер: IRQ1 — фронтовый,
-    // и если прочитать один байт из двух, второй останется в буфере без нового
-    // фронта. При следующем нажатии он будет перезаписан (overrun) — так теряются
-    // break-коды модификаторов и «залипает» Shift, а также пропадает Enter.
-    unsafe {
-        for _ in 0..32 {
-            let status = inb(PS2_STATUS);
-            // bit 0 = data available, bit 5 = данные от AUX (мышь) — не наши.
-            if status & 0x01 == 0 || status & 0x20 != 0 {
-                break;
-            }
-            let scancode = inb(PS2_DATA);
-            let mut state = KEYBOARD_STATE.lock();
+/// Вызывается из IRQ1 или IRQ12 с выключенными прерываниями.
+pub(crate) fn handle_interrupt(irq: u8) {
+    let mut state = KEYBOARD_STATE.lock();
+    if state.present {
+        if irq == 1 {
             state.irq_count = state.irq_count.wrapping_add(1);
-            state.push_scancode(scancode);
         }
+        drain_controller(&mut state);
     }
 }
 
-/// Polling fallback: забирает байты из контроллера без участия IRQ1.
+/// Общий runtime-приёмник для обоих IRQ и polling fallback. Status и data
+/// читаются парой, с выключенными IRQ и под одним локом в обоих путях.
 fn drain_controller(state: &mut KeyboardState) {
-    unsafe {
-        for _ in 0..QUEUE_LEN {
-            let status = inb(PS2_STATUS);
-            if status == 0xFF || status & 0x01 == 0 || status & 0x20 != 0 {
-                break;
-            }
-            state.push_scancode(inb(PS2_DATA));
+    drain_output(
+        state,
+        || unsafe { inb(PS2_STATUS) },
+        || unsafe { inb(PS2_DATA) },
+        crate::devices::ps2_mouse::receive_byte,
+    );
+}
+
+fn drain_output(
+    state: &mut KeyboardState,
+    mut read_status: impl FnMut() -> u8,
+    mut read_data: impl FnMut() -> u8,
+    mut receive_aux: impl FnMut(u8),
+) {
+    // Не останавливаемся на AUX: пока этот байт в OBF, за ним могут ждать
+    // сканкоды, а IRQ12 не обязательно доставляется.
+    for _ in 0..DRAIN_BUDGET {
+        let status = read_status();
+        if status == 0xFF || status & OUTPUT_FULL == 0 {
+            break;
+        }
+        let data = read_data();
+        if status & AUX_DATA == 0 {
+            state.push_scancode(data);
+        } else {
+            receive_aux(data);
         }
     }
 }

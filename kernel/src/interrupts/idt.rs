@@ -151,10 +151,10 @@ pub fn ticks() -> u64 {
 // ============ Hardware IRQ handlers (APIC mode) ============
 
 extern "x86-interrupt" fn isr_keyboard(_frame: InterruptStackFrame) {
-    // Драйвер сам читает status/data и отбрасывает AUX-байты (мышь).
+    // IRQ1 и IRQ12 делят один буфер i8042; источник байта определяет status.
     // Никакого println! из ISR: spin-локи serial/framebuffer могут быть
     // заняты основным потоком — печать из прерывания вешает машину.
-    crate::keyboard::handle_interrupt();
+    crate::keyboard::handle_interrupt(1);
     // EOI: PIC или LAPIC — зависит от того, кто управляет IRQ1
     if crate::interrupts::apic::is_active() {
         crate::interrupts::apic::eoi();
@@ -173,7 +173,7 @@ extern "x86-interrupt" fn isr_serial(_frame: InterruptStackFrame) {
 
 // PS/2 Mouse handler (IRQ12, vector 44)
 extern "x86-interrupt" fn isr_mouse(_frame: InterruptStackFrame) {
-    crate::devices::ps2_mouse::handle_interrupt();
+    crate::keyboard::handle_interrupt(12);
     // EOI: IRQ12 идёт через PIC2
     if crate::interrupts::apic::is_active() {
         crate::interrupts::apic::eoi();

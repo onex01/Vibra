@@ -48,11 +48,56 @@ mod drivers {
     }
 }
 
+mod devices {
+    pub mod ps2_mouse {
+        pub fn receive_byte(_: u8) {
+            unreachable!("tests inject an AUX receiver");
+        }
+    }
+}
+
 #[path = "../../../kernel/src/input.rs"]
 mod input;
 
 mod keyboard {
     include!("../../../kernel/src/keyboard.rs");
+
+    #[test]
+    fn shared_output_routes_aux_before_and_between_keyboard_bytes() {
+        let mut state = KeyboardState::new();
+        // An AUX packet can be split by a keyboard make/break. Use an AUX
+        // payload equal to a key's make code to catch accidental decoding.
+        let output = [
+            (0x21, 0x08), (0x01, 0x1e), (0x21, 0x30),
+            (0x01, 0x9e), (0x21, 0x9e),
+        ];
+        let pos = std::cell::Cell::new(0);
+        let mut aux = Vec::new();
+        drain_output(
+            &mut state,
+            || output.get(pos.get()).map_or(0, |pair| pair.0),
+            || {
+                let i = pos.get();
+                pos.set(i + 1);
+                output[i].1
+            },
+            |byte| aux.push(byte),
+        );
+        assert_eq!(aux, [0x08, 0x30, 0x9e]);
+        assert_stroke(feed(&mut state, &[], 0), Key::Char('a'));
+    }
+
+    #[test]
+    fn shared_output_never_reads_empty_bus_and_bounds_a_stuck_full_buffer() {
+        let mut state = KeyboardState::new();
+        for status in [0, AUX_DATA, 0xFF] {
+            drain_output(&mut state, || status, || panic!("invalid read"), |_| unreachable!());
+        }
+        let mut aux_bytes = 0;
+        drain_output(&mut state, || OUTPUT_FULL | AUX_DATA, || 0x08, |_| aux_bytes += 1);
+        assert_eq!(aux_bytes, DRAIN_BUDGET);
+        assert_eq!(state.queued(), 0);
+    }
 
     fn feed(state: &mut KeyboardState, codes: &[u8], now: u64) -> Vec<Ps2Event> {
         for &code in codes {

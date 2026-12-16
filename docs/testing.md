@@ -60,6 +60,7 @@ make host-test
 | `make debug-image-test` | три раздела USB debug-образа и запись `/VIBRA.LOG` | qemu, mtools, util-linux |
 | `make iso-debug-test` | debug ISO на USB: разделы и запись лога | qemu, mtools, util-linux, xorriso |
 | `make keyboard-test` | PS/2 и USB HID через monitor `sendkey` | qemu, python3 |
+| `make ps2-mount-test` | `version` → `mount` без аргументов → PS/2-команда; отдельно проверяет приглашение после `mount` и ввод при масках IRQ1/IRQ12 и AUX-байте в i8042 | qemu, python3 |
 | `make uhci-test` | USB-клавиатура на UHCI (как на чипсетах Intel/AMD) | qemu |
 
 Тесты `boot-log*-test` завершают гостя командой `quit` (ACPI S5), а не

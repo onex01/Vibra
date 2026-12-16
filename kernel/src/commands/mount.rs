@@ -39,22 +39,24 @@ pub fn run(args: &[&str], console: &mut Console) -> CmdResult {
 
         console.print("\n");
         console.print_colored("Available disk devices:\n", COLOR_YELLOW);
-        {
+        // Copy only the listing metadata. Framebuffer redraw and the console
+        // mirrors must not keep the device registry locked.
+        let devices: alloc::vec::Vec<_> = {
             let mgr = fs::get_disk_manager().lock();
-            if mgr.count() == 0 {
-                console.print_colored("  No block devices found\n", COLOR_RED);
-            } else {
-                console.print("  ID  NAME   TYPE       SIZE       FS\n");
-                for (i, e) in mgr.entries().iter().enumerate() {
-                    console.print(&format!(
-                        "  {:<3} {:<6} {:<10} {:>6} MB  {}\n",
-                        i,
-                        e.name,
-                        e.kind,
-                        e.size_mb(),
-                        e.fs_type
-                    ));
-                }
+            mgr.entries()
+                .iter()
+                .map(|e| (e.name.clone(), e.kind, e.size_mb(), e.fs_type))
+                .collect()
+        };
+        if devices.is_empty() {
+            console.print_colored("  No block devices found\n", COLOR_RED);
+        } else {
+            console.print("  ID  NAME   TYPE       SIZE       FS\n");
+            for (id, (name, kind, size, fs_type)) in devices.iter().enumerate() {
+                console.print(&format!(
+                    "  {:<3} {:<6} {:<10} {:>6} MB  {}\n",
+                    id, name, kind, size, fs_type
+                ));
             }
         }
 

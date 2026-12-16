@@ -135,6 +135,10 @@ fs-test:
 keyboard-test: build
 	@QEMU="$(QEMU)" bash scripts/qemu-keyboard-test.sh "$(KEYBOARD_CASE)"
 
+.PHONY: ps2-mount-test
+ps2-mount-test: build
+	@QEMU="$(QEMU)" python3 scripts/qemu-ps2-mount-test.py
+
 # Проверка часов: RTC/date, uptime, diag timer, /proc/uptime и чистота рамфс.
 clock-test: build
 	@QEMU="$(QEMU)" bash scripts/qemu-clock-test.sh
