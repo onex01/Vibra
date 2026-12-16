@@ -1,6 +1,6 @@
 //! Host-image experiment: replace the contents of a small existing root file.
-//! No allocation or namespace change. On a torn payload write the file's data
-//! may be mixed; the filesystem does not need to infer any metadata changes.
+//! No allocation or namespace change. A failure can leave a mix of old and
+//! new data across or within sectors; no allocation metadata needs recovery.
 
 use super::{rd_u16, rd_u32, rd_u64, ExfatBoot, EXFAT_NAME};
 use crate::fs::disk::DiskIo;
@@ -14,6 +14,7 @@ use alloc::vec::Vec;
 const SECTOR: usize = 512;
 const MAX_CLUSTERS: u32 = 65_536;
 const MAX_CLUSTER_SECTORS: u32 = 64;
+const MAX_FILE_BYTES: usize = 128 * 1024;
 const DIRTY: u8 = 2;
 
 type Sector = [u8; SECTOR];
@@ -26,8 +27,7 @@ pub(crate) enum ReplaceError {
 
 struct Plan {
     boot_sector: Sector,
-    payload_sector: Sector,
-    payload_lba: u64,
+    payload: Vec<(u64, Sector)>,
 }
 
 /// `disk` must exclusively own the image. `capacity` is its length in 512-byte
@@ -72,7 +72,9 @@ pub(crate) fn replace(
 
     session
         .mutate(|| {
-            plan.payload_sector[..data.len()].copy_from_slice(data);
+            for ((_, sector), chunk) in plan.payload.iter_mut().zip(data.chunks(SECTOR)) {
+                sector[..chunk.len()].copy_from_slice(chunk);
+            }
             Ok::<_, FsError>(())
         })
         .expect("fresh session");
@@ -96,9 +98,13 @@ pub(crate) fn replace(
             .and_then(|()| disk.flush())
             .map_err(PublishFailure::Unpublished)?;
 
-        disk.write(plan.payload_lba, &plan.payload_sector)
-            .and_then(|()| disk.flush())
-            .map_err(PublishFailure::Unknown)?;
+        // Bound the unflushed part to one sector. A failed write or barrier
+        // can leave a durable prefix, even if the failing sector is unchanged.
+        for (lba, sector) in &plan.payload {
+            disk.write(*lba, sector)
+                .and_then(|()| disk.flush())
+                .map_err(PublishFailure::Unknown)?;
+        }
 
         plan.boot_sector[106] = 0;
         disk.write(0, &plan.boot_sector)
@@ -229,6 +235,35 @@ impl Volume<'_> {
         }
         Ok(out)
     }
+
+    fn file_clusters(
+        &mut self,
+        mut cluster: u32,
+        size: usize,
+        no_fat_chain: bool,
+    ) -> Result<Vec<u64>, FsError> {
+        let count = size.div_ceil(self.boot.cluster_size() as usize);
+        let mut lbas = Vec::with_capacity(count);
+        for i in 0..count {
+            if crate::poll_cancel() {
+                return Err(FsError::Cancelled);
+            }
+            lbas.push(self.claim(cluster)?);
+            let next = self.fat(cluster)?;
+            if no_fat_chain {
+                // Retain the conservative admission rule for unused FAT slots.
+                require(matches!(next, 0 | u32::MAX))?;
+                cluster += 1;
+            } else if i + 1 == count {
+                require(next == u32::MAX)?;
+            } else {
+                // The next claim rejects out-of-range values, early EOC,
+                // loops and reuse of another stream's cluster.
+                cluster = next;
+            }
+        }
+        Ok(lbas)
+    }
 }
 
 fn usable_name(name: &[u8]) -> bool {
@@ -293,7 +328,7 @@ fn file_name(set: &[u8]) -> Result<Vec<u8>, FsError> {
 }
 
 fn validate(disk: &mut dyn DiskIo, capacity: u64, name: &str, len: usize) -> Result<Plan, FsError> {
-    require(usable_name(name.as_bytes()) && (1..=SECTOR).contains(&len))?;
+    require(usable_name(name.as_bytes()) && (1..=MAX_FILE_BYTES).contains(&len))?;
     let (boot, boot_sector) = boot_geometry(disk, capacity)?;
     let mut volume = Volume {
         disk,
@@ -348,17 +383,16 @@ fn validate(disk: &mut dyn DiskIo, capacity: u64, name: &str, len: usize) -> Res
                 let attributes = rd_u16(entry, 4);
                 require(attributes & !0x27 == 0)?; // Ordinary files only; no directories.
                 let size = rd_u64(&set, 56);
-                require((1..=SECTOR as u64).contains(&size) && rd_u64(&set, 40) == size)?;
-                require(set[33] == 3)?; // AllocationPossible + NoFatChain.
-                let cluster = rd_u32(&set, 52);
-                let lba = volume.claim(cluster)?;
-                require(matches!(volume.fat(cluster)?, 0 | u32::MAX))?;
+                require((1..=MAX_FILE_BYTES as u64).contains(&size) && rd_u64(&set, 40) == size)?;
+                require(matches!(set[33], 1 | 3))?; // AllocationPossible, optionally NoFatChain.
+                let clusters =
+                    volume.file_clusters(rd_u32(&set, 52), size as usize, set[33] == 3)?;
                 if file.eq_ignore_ascii_case(name.as_bytes()) {
                     if attributes & 1 != 0 {
                         return Err(FsError::PermissionDenied);
                     }
                     require(size == len as u64)?;
-                    target = Some(lba);
+                    target = Some(clusters);
                 }
                 names.push(file);
             }
@@ -375,11 +409,27 @@ fn validate(disk: &mut dyn DiskIo, capacity: u64, name: &str, len: usize) -> Res
         }
         require(used == (bitmap[i / 8] & (1 << (i % 8)) != 0))?;
     }
-    let payload_lba = target.ok_or(FsError::NotFound)?;
-    let payload_sector = sector(volume.disk, payload_lba)?;
+    let clusters = target.ok_or(FsError::NotFound)?;
+    let count = len.div_ceil(SECTOR);
+    let mut payload = Vec::with_capacity(count);
+    for lba in clusters
+        .into_iter()
+        .flat_map(|start| start..start + u64::from(boot.sectors_per_cluster))
+        .take(count)
+    {
+        if crate::poll_cancel() {
+            return Err(FsError::Cancelled);
+        }
+        let bytes = if payload.len() + 1 == count && len % SECTOR != 0 {
+            // Preserve bytes after EOF, even when a transport needs a full sector.
+            sector(volume.disk, lba)?
+        } else {
+            [0; SECTOR]
+        };
+        payload.push((lba, bytes));
+    }
     Ok(Plan {
         boot_sector,
-        payload_sector,
-        payload_lba,
+        payload,
     })
 }

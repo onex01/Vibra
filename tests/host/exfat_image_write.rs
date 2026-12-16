@@ -66,6 +66,8 @@ struct Geometry {
     bitmap: u64,
     upcase: u64,
     payload: u64,
+    heap: u64,
+    fat: u64,
 }
 
 fn fixture(path: &Path) -> Geometry {
@@ -138,6 +140,8 @@ fn fixture(path: &Path) -> Geometry {
         bitmap,
         upcase,
         payload: lba(payload),
+        heap,
+        fat: u32::from_le_bytes(boot[80..84].try_into().unwrap()) as u64,
     }
 }
 
@@ -176,6 +180,7 @@ struct ImageDisk {
     skip_flush: bool,
     ro: bool,
     sector_size: usize,
+    fail_read: Option<u64>,
 }
 
 impl ImageDisk {
@@ -186,6 +191,9 @@ impl ImageDisk {
             .open(path)
             .unwrap();
         assert!(file.metadata().unwrap().is_file());
+        // Private disposable images plus a lock held for the adapter's lifetime.
+        // The lock only excludes cooperating openers, not a mounted filesystem.
+        file.try_lock().unwrap();
         Self {
             file,
             actions: Vec::new(),
@@ -195,6 +203,7 @@ impl ImageDisk {
             skip_flush: false,
             ro: false,
             sector_size: 512,
+            fail_read: None,
         }
     }
 
@@ -239,6 +248,9 @@ impl DiskIo for ImageDisk {
             self.actions.is_empty(),
             "all preflight reads must precede the first barrier"
         );
+        if self.fail_read == Some(lba) {
+            return Err(FsError::IoError);
+        }
         self.file
             .read_exact_at(dest, lba * 512)
             .map_err(|_| FsError::IoError)
@@ -278,13 +290,255 @@ fn replaced(disk: &mut ImageDisk) -> Result<(), ReplaceError> {
 }
 
 fn content(path: &Path, payload: u64) -> [u8; OLD.len()] {
+    content_sized(path, payload, OLD.len()).try_into().unwrap()
+}
+
+fn content_sized(path: &Path, payload: u64, len: usize) -> Vec<u8> {
     let mut fs = ExfatFs::new(Box::new(ImageDisk::open(path, payload))).unwrap();
     fs.mount().unwrap();
     let mut reader = fs.open("/note.txt").unwrap();
-    let mut bytes = [0; OLD.len()];
+    let mut bytes = vec![0; len];
     assert_eq!(reader.read(&mut bytes).unwrap(), bytes.len());
     assert_eq!(reader.read(&mut [0]).unwrap(), 0);
     bytes
+}
+
+// Extend the mkfs fixture across two clusters. For the FAT case place the
+// second cluster away from the first, so sequential LBA writes cannot pass.
+fn extend_fixture(path: &Path, g: Geometry, fragmented: bool, old: &[u8]) -> (u32, u32, u64) {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let first = ((g.payload - g.heap) / 8) as u32 + 2;
+    let second = first + if fragmented { 5 } else { 1 };
+    let second_lba = g.heap + u64::from(second - 2) * 8;
+    set_bitmap(&file, g, second, true);
+    if fragmented {
+        set_fat(&file, g, first, second);
+        set_fat(&file, g, second, u32::MAX);
+    }
+    let mut dir = [0; 512];
+    file.read_exact_at(&mut dir, g.root * 512).unwrap();
+    let start = dir
+        .chunks_exact(32)
+        .position(|slot| slot[0] == 0x85)
+        .unwrap()
+        * 32;
+    let set = &mut dir[start..start + 96];
+    set[33] = if fragmented { 1 } else { 3 };
+    set[40..48].copy_from_slice(&(old.len() as u64).to_le_bytes());
+    set[56..64].copy_from_slice(&(old.len() as u64).to_le_bytes());
+    fix_entry_checksum(set);
+    file.write_all_at(&dir, g.root * 512).unwrap();
+
+    file.write_all_at(&old[..4096], g.payload * 512).unwrap();
+    file.write_all_at(&[0x79; 4096], second_lba * 512).unwrap();
+    file.write_all_at(&old[4096..], second_lba * 512).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    check(path);
+    (first, second, second_lba)
+}
+
+fn set_fat(file: &File, g: Geometry, cluster: u32, value: u32) {
+    file.write_all_at(&value.to_le_bytes(), g.fat * 512 + u64::from(cluster) * 4)
+        .unwrap();
+}
+
+fn set_bitmap(file: &File, g: Geometry, cluster: u32, allocated: bool) {
+    let index = cluster - 2;
+    let offset = g.bitmap * 512 + u64::from(index / 8);
+    let bit = 1 << (index % 8);
+    let mut byte = [0];
+    file.read_exact_at(&mut byte, offset).unwrap();
+    assert_ne!(byte[0] & bit != 0, allocated);
+    byte[0] ^= bit;
+    file.write_all_at(&byte, offset).unwrap();
+}
+
+#[test]
+#[ignore = "requires mkfs.exfat and fsck.exfat; run make exfat-image-write-test"]
+fn multi_sector_replacement_and_faults_at_each_barrier() {
+    let temp = Temp::new();
+    // A partial last sector longer than the 256-byte torn-write prefix.
+    let old = vec![0x55; 4096 + 400];
+    let new = vec![0xaa; old.len()];
+    for fragmented in [false, true] {
+        let base = temp.path(if fragmented {
+            "fat.img"
+        } else {
+            "contiguous.img"
+        });
+        let geo = fixture(&base);
+        let (_, _, tail) = extend_fixture(&base, geo, fragmented, &old);
+        assert_eq!(content_sized(&base, geo.payload, old.len()), old);
+        let baseline = fs::read(&base).unwrap();
+        let lbas: Vec<_> = (geo.payload..geo.payload + 8).chain([tail]).collect();
+        let mut order = vec![Action::Flush, Action::Write(0), Action::Flush];
+        for &lba in &lbas {
+            order.push(if lba == geo.payload {
+                Action::Payload
+            } else {
+                Action::Write(lba)
+            });
+            order.push(Action::Flush);
+        }
+        order.extend([Action::Write(0), Action::Flush]);
+        let clearing = order.len() - 1;
+
+        for cut in std::iter::once(None).chain((1..=order.len()).flat_map(|step| {
+            [Persist::None, Persist::Prefix, Persist::All].map(move |mode| Some((step, mode)))
+        })) {
+            let path = temp.path("multi-copy.img");
+            fs::copy(&base, &path).unwrap();
+            let mut disk = ImageDisk::open(&path, geo.payload);
+            disk.fault = cut;
+            let err = FsError::IoError;
+            let step = cut.map_or(order.len(), |(step, _)| step);
+            let expected = match cut {
+                None => Ok(()),
+                Some((1, _)) => Err(ReplaceError::Rejected(err)),
+                Some((2 | 3, _)) => {
+                    Err(ReplaceError::Publication(PublishFailure::Unpublished(err)))
+                }
+                Some((n, _)) if n < clearing => {
+                    Err(ReplaceError::Publication(PublishFailure::Unknown(err)))
+                }
+                Some(_) => Err(ReplaceError::Publication(PublishFailure::Published(err))),
+            };
+            assert_eq!(
+                replace(
+                    &mut disk,
+                    baseline.len() as u64 / 512,
+                    MountAccess::ReadWrite,
+                    "note.txt",
+                    &new
+                ),
+                expected,
+                "{fragmented}: {cut:?}"
+            );
+            assert_eq!(disk.actions, order[..step], "{fragmented}: {cut:?}");
+            drop(disk);
+
+            let dirty = match cut {
+                None | Some((1, _)) => false,
+                Some((2 | 3, mode)) => !matches!(mode, Persist::None),
+                Some((n, _)) if n < clearing => true,
+                Some((_, mode)) => matches!(mode, Persist::None),
+            };
+            let mut expected_image = baseline.clone();
+            let mut expected_file = old.clone();
+            expected_image[106] = if dirty { 2 } else { 0 };
+            for (i, &lba) in lbas.iter().enumerate() {
+                let write_step = 4 + 2 * i;
+                let persisted = match cut {
+                    None => 512,
+                    Some((n, _)) if n < write_step => 0,
+                    Some((n, _)) if n > write_step + 1 => 512,
+                    Some((_, Persist::None)) => 0,
+                    Some((_, Persist::Prefix)) => 256,
+                    Some((_, Persist::All)) => 512,
+                };
+                let start = i * 512;
+                let end = (start + persisted).min(old.len());
+                expected_file[start..end].copy_from_slice(&new[start..end]);
+                let offset = lba as usize * 512;
+                expected_image[offset..offset + end - start].copy_from_slice(&new[start..end]);
+            }
+            assert_eq!(
+                content_sized(&path, geo.payload, old.len()),
+                expected_file,
+                "{fragmented}: {cut:?}"
+            );
+            check(&path);
+            assert!(
+                fs::read(&path).unwrap() == expected_image,
+                "{fragmented}: {cut:?}"
+            );
+        }
+    }
+    println!("fsck.exfat -n passed on contiguous and fragmented outputs: 2 successes, 138 injected failures");
+}
+
+#[test]
+#[ignore = "requires mkfs.exfat and fsck.exfat; run make exfat-image-write-test"]
+fn refuses_invalid_chain_or_unreadable_tail_without_writes() {
+    let temp = Temp::new();
+    let base = temp.path("fat.img");
+    let geo = fixture(&base);
+    let old = vec![0x55; 4096 + 400];
+    let (first, second, tail) = extend_fixture(&base, geo, true, &old);
+
+    for case in [
+        "cycle",
+        "short",
+        "long",
+        "bad",
+        "free",
+        "cross-link",
+        "tail-read",
+    ] {
+        let path = temp.path("invalid.img");
+        fs::copy(&base, &path).unwrap();
+        let mut disk = ImageDisk::open(&path, geo.payload);
+        let contender = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        assert!(contender.try_lock().is_err());
+        let expected = match case {
+            "cycle" => {
+                set_fat(&disk.file, geo, first, first);
+                FsError::NotSupported
+            }
+            "short" => {
+                set_fat(&disk.file, geo, first, u32::MAX);
+                FsError::NotSupported
+            }
+            "long" => {
+                set_fat(&disk.file, geo, second, second + 1);
+                FsError::NotSupported
+            }
+            "bad" => {
+                set_fat(&disk.file, geo, first, 0xffff_fff7);
+                FsError::NotSupported
+            }
+            "free" => {
+                set_bitmap(&disk.file, geo, second, false);
+                FsError::NotSupported
+            }
+            "cross-link" => {
+                let root = ((geo.root - geo.heap) / 8) as u32 + 2;
+                set_fat(&disk.file, geo, first, root);
+                FsError::NotSupported
+            }
+            "tail-read" => {
+                disk.fail_read = Some(tail);
+                FsError::IoError
+            }
+            _ => unreachable!(),
+        };
+        let before = fs::read(&path).unwrap();
+        let capacity = disk.capacity();
+        assert_eq!(
+            replace(
+                &mut disk,
+                capacity,
+                MountAccess::ReadWrite,
+                "note.txt",
+                &old
+            ),
+            Err(ReplaceError::Rejected(expected)),
+            "{case}"
+        );
+        assert!(disk.actions.is_empty(), "{case}");
+        assert!(fs::read(&path).unwrap() == before, "{case}");
+        drop(disk);
+        contender.try_lock().unwrap();
+    }
 }
 
 #[test]
