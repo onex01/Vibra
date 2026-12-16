@@ -2,10 +2,10 @@
 /// Изменяй версии ТОЛЬКО здесь!
 
 /// Версия ядра
-pub const KERNEL_VERSION: &str = "0.2.0-rc.26-dev";
+pub const KERNEL_VERSION: &str = "0.2.0-rc.26.1-dev";
 
 /// Кодовое название ядра
-pub const KERNEL_CODENAME: &str = "Integration RC26 Dev";
+pub const KERNEL_CODENAME: &str = "Filesystem Integration Dev";
 
 /// Автор проекта
 pub const AUTHOR: &str = "onex01";

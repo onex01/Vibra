@@ -209,6 +209,10 @@ exfat-image-write-test:
 ext2-image-write-test:
 	@bash scripts/host-test.sh --lib ext2_image_write:: -- --ignored --nocapture
 
+.PHONY: ntfs-image-admission-test
+ntfs-image-admission-test:
+	@python3 -B tests/host/ntfs_image_admission.py
+
 file-operations-test:
 	@bash scripts/host-test.sh --lib file_operations::
 
