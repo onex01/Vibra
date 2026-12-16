@@ -68,6 +68,7 @@ pub fn run(args: &[&str], console: &mut Console) -> CmdResult {
         console.print("  mount <path> fat32 <disk_id|name> rw - mount FAT32 read/write\n");
         console.print("  mount <path> ext <disk_id|name>      - mount EXT2/3/4 (read-only)\n");
         console.print("  mount <path> ntfs <disk_id|name>     - mount NTFS (read-only)\n");
+        console.print("  mount <path> btrfs <disk_id|name>    - mount supported Btrfs volumes (read-only)\n");
         console.print("  mount <path> exfat <disk_id|name>    - mount exFAT (read-only)\n");
         console.print("  mount <path> iso9660 <disk_id|name>  - mount ISO9660 (read-only)\n");
         console.print("  mount <path> ramfs                   - mount RAMFS\n");
@@ -174,6 +175,10 @@ pub fn run(args: &[&str], console: &mut Console) -> CmdResult {
         },
         "iso9660" => match open_disk() {
             Some(disk) => fs::mount_iso(path, disk).map(|_| format!("OK (iso9660, ro)")),
+            None => Err(fs::FsError::NotFound),
+        },
+        "btrfs" => match open_disk() {
+            Some(disk) => fs::mount_btrfs(path, disk).map(|_| format!("OK (btrfs, ro)")),
             None => Err(fs::FsError::NotFound),
         },
         "exfat" => match open_disk() {

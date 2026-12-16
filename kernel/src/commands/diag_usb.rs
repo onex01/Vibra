@@ -324,7 +324,7 @@ pub fn diag_usb(console: &mut Console) {
         console.print(&format!("    connection {}: {}{}\n", disk.connection,
             name.as_deref().unwrap_or("not registered"), info.map_or_else(alloc::string::String::new,
                 |d| format!(" (port{}, {:04x}:{:04x})", d.port, d.vendor, d.product))));
-        console.print(&format!("    last SYNCHRONIZE CACHE(10): {}\n", disk.flush_status()));
+        console.print(&format!("    last SYNCHRONIZE CACHE: {}\n", disk.flush_status()));
     }
 
     console.print_colored("[boot log sink]\n", COLOR_YELLOW);

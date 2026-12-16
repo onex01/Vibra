@@ -620,3 +620,7 @@ iso-debug-test: iso-debug
 # Прочитать лог с образа/флешки без монтирования: make read-boot-log LOG_DEVICE=/dev/sdX
 read-boot-log:
 	@bash scripts/read-boot-log.sh "$(LOG_DEVICE)"
+
+.PHONY: btrfs-test
+btrfs-test: build
+	@QEMU="$(QEMU)" python3 scripts/qemu-btrfs-test.py

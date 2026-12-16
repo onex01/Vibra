@@ -49,7 +49,7 @@ impl fmt::Display for FsError {
             FsError::ReadOnly => write!(f, "Read-only file system"),
             FsError::ReservedLogVolume => write!(f, "Read-only file system (VIBRALOG is reserved for the log writer)"),
             FsError::WriteBarrierFailed => write!(f, "Write barrier failed (I/O error)"),
-            FsError::UsbCacheRejected(asc) => write!(f, "USB write barrier rejected: SYNCHRONIZE CACHE(10) sense 05/{asc:02x}/00; use read-only"),
+            FsError::UsbCacheRejected(asc) => write!(f, "USB write barrier rejected: SYNCHRONIZE CACHE sense 05/{asc:02x}/00; use read-only"),
             FsError::NotSupported => write!(f, "Operation not supported"),
             FsError::Busy => write!(f, "Resource busy"),
             FsError::SameFile => write!(f, "Source and destination are the same file"),

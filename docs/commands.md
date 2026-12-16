@@ -35,6 +35,7 @@
 | `mount <path> fat32 <dev> [rw]` | FAT32; запись только с явным `rw` |
 | `mount <path> ext4 <dev>` | ext2/3/4, только чтение |
 | `mount <path> ntfs <dev>` | NTFS, только чтение |
+| `mount <path> btrfs <dev>` | [ограниченный Btrfs, только чтение](btrfs.md) |
 | `mount <path> exfat <dev>` | exFAT, только чтение |
 | `mount <path> iso9660 <dev>` | ISO9660 (CD/DVD, `sr0`), только чтение |
 | `mount <path> ramfs` | смонтировать RAMFS |
@@ -153,7 +154,7 @@ FAT32-том с BPB-меткой `VIBRALOG` доступен в VFS только
 При `I/O error` сохраните полную строку `cp` или `mv` с путями и этапом сбоя,
 вывод `version`, `mount`, `disks`, `diag disk`, для USB также `diag usb`.
 В `log 120` ищите `[USB-STORAGE]` с кодами транспорта и SCSI sense либо `[AHCI]`
-со статусом порта. `0x2a` соответствует `WRITE(10)`, `0x35` — `SYNCHRONIZE CACHE(10)`.
+со статусом порта. `0x2a` соответствует `WRITE(10)`, `0x35` — `SYNCHRONIZE CACHE(10)`, `0x91` — `SYNCHRONIZE CACHE(16)`.
 В Linux `lsblk -o NAME,TRAN,RO,LOG-SEC,PHY-SEC,FSTYPE,LABEL,MOUNTPOINTS`,
 `lsusb -t` и `journalctl -k -b` показывают устройство и сообщения драйвера без записи на том.
 

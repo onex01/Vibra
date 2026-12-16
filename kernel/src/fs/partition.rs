@@ -576,6 +576,7 @@ pub fn detect_fs_type(disk: &mut dyn DiskIo) -> &'static str {
         return "ext2";
     }
 
+    if super::btrfs::has_magic(disk) { return "btrfs"; }
     "unknown"
 }
 

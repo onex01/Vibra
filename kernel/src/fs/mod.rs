@@ -13,6 +13,7 @@ mod fat_timestamp;
 pub mod ext2;
 pub mod ntfs;
 pub mod exfat;
+mod btrfs;
 pub mod iso9660;
 pub mod disk;
 pub mod partition;
@@ -332,6 +333,12 @@ pub fn mount_iso(path: &str, disk: Box<dyn DiskIo>) -> Result<(), FsError> {
     mount_fs(path, Box::new(iso), true)
 }
 
+/// Mount a supported single-device Btrfs volume, read-only.
+pub fn mount_btrfs(path: &str, disk: Box<dyn DiskIo>) -> Result<(), FsError> {
+    let fs = btrfs::BtrfsFs::new(disk)?;
+    mount_fs(path, Box::new(fs), true)
+}
+
 /// Смонтировать exFAT (только чтение).
 pub fn mount_exfat(path: &str, disk: Box<dyn DiskIo>) -> Result<(), FsError> {
     let mut exfat = ExfatFs::new(disk)?;
@@ -403,6 +410,13 @@ fn mount_auto_mode(path: &str, disk_id: usize, write: bool) -> Result<&'static s
             fs.mount()?;
             mount_fs(path, Box::new(fs), true)?;
             Ok("ntfs")
+        }
+        "btrfs" => {
+            if write {
+                return Err(FsError::ReadOnly);
+            }
+            mount_btrfs(path, disk)?;
+            Ok("btrfs")
         }
         "exfat" => {
             if write {

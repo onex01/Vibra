@@ -37,9 +37,11 @@ pub struct BotModel {
     pub attention_on: Option<u8>,
     pub sense: Option<[u8; 3]>,
     pub deferred_sense: bool,
+    pub sense_reply: Option<Vec<u8>>,
     pub commands: Vec<u8>,
     pub cache_commands: Vec<[u8; 10]>,
     pub reject_ranged_cache: bool,
+    pub reject_cache_16: bool,
     pub no_memory_stage: Option<usize>, // CBW=0, data=1, CSW=2
     pub timeout_on_csw: Option<u8>,
     pub fail_reset: bool,
@@ -58,12 +60,18 @@ impl BotModel {
         if let Some((op, tag, len, data_pending, fail)) = self.pending {
             if data_pending {
                 assert_eq!(len, data.len());
+                let mut transferred = len;
                 if dir_in {
                     data.fill(0);
                     match op {
                         0x03 => {
-                            data[0] = if self.deferred_sense { 0x73 } else { 0x72 };
-                            data[1..4].copy_from_slice(&self.sense.unwrap_or([6, 0x28, 0]));
+                            if let Some(reply) = &self.sense_reply {
+                                transferred = reply.len();
+                                data[..transferred].copy_from_slice(reply);
+                            } else {
+                                data[0] = if self.deferred_sense { 0x73 } else { 0x72 };
+                                data[1..4].copy_from_slice(&self.sense.unwrap_or([6, 0x28, 0]));
+                            }
                         }
                         0x25 => {
                             data[..4].copy_from_slice(&self.last_lba.to_be_bytes());
@@ -72,7 +80,8 @@ impl BotModel {
                         _ => {}
                     }
                 }
-                self.pending = Some((op, tag, len, false, fail));
+                self.pending = Some((op, tag, len - transferred, false, fail));
+                return Ok(transferred);
             } else {
                 assert!(dir_in);
                 assert_eq!(data.len(), 13);
@@ -84,8 +93,8 @@ impl BotModel {
                 data.fill(0);
                 data[..4].copy_from_slice(b"USBS");
                 data[4..8].copy_from_slice(&tag);
+                data[8..12].copy_from_slice(&(len as u32).to_le_bytes());
                 if fail {
-                    data[8..12].copy_from_slice(&(len as u32).to_le_bytes());
                     data[12] = 1;
                 }
                 self.pending = None;
@@ -106,6 +115,13 @@ impl BotModel {
                     self.sense = Some([5, 0x24, 0]); // INVALID FIELD IN CDB
                     fail = true;
                 }
+            }
+            if op == 0x91 {
+                assert_eq!(data[14], 16); // bCBWCBLength
+                assert_eq!(data[16..31], [0; 15]); // whole LUN, no IMMED or range
+                assert_eq!(len, 0);
+                fail |= self.reject_cache_16;
+                if self.reject_cache_16 { self.sense = Some([5, 0x20, 0]); }
             }
             self.pending = Some((op, data[4..8].try_into().unwrap(), len, len != 0, fail));
         }

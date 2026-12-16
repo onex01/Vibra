@@ -14,6 +14,13 @@ PROMPT = b'vibra:/>'
 KEYS = {' ': 'spc', '/': 'slash', '.': 'dot', '-': 'minus', '\n': 'ret'}
 
 
+def connection(output, disk, port, flush):
+    return re.search(
+        rb'(?m)^    connection (\d+): ' + disk + rb' \(port' + port +
+        rb', [0-9a-f]{4}:[0-9a-f]{4}\)\r?\n    last SYNCHRONIZE CACHE: ' +
+        re.escape(flush) + rb'\r?$', output)
+
+
 def make_disk(path, name, text):
     # Two partitions ensure the allocator sees more entries than devices.
     part_size = 131072
@@ -129,8 +136,7 @@ def main():
                 shell('mount /stable auto sdc1 rw', b'OK (fat32, rw)')
                 # Each connection retains the outcome of its own mount barrier.
                 output = shell('diag usb', b'[boot log sink]')
-                first, stable = [re.search(rb'connection (\d+): ' + name + rb' \(port' + port +
-                    rb', [0-9a-f]{4}:[0-9a-f]{4}\)\r?\n    last SYNCHRONIZE CACHE\(10\): OK', output)
+                first, stable = [connection(output, name, port, b'SYNCHRONIZE CACHE(10): OK')
                     for name, port in [(b'sdb', b'1'), (b'sdc', b'2')]]
                 if not first or not stable or first[1] == stable[1]:
                     raise RuntimeError('missing or ambiguous disk/connection/flush mapping')
@@ -152,8 +158,7 @@ def main():
                 shell('diag usb retry', b'xHCI counter(s) cleared')
                 names(b'sda', b'sdb', b'sdb1', b'sdb2', b'sdc', b'sdc1', b'sdc2')
                 output = shell('diag usb', b'[boot log sink]')
-                replacement = re.search(rb'connection (\d+): sdb \(port1, [0-9a-f]{4}:[0-9a-f]{4}\)\r?\n'
-                    rb'    last SYNCHRONIZE CACHE\(10\): not tested', output)
+                replacement = connection(output, b'sdb', b'1', b'not tested')
                 if not replacement or replacement[1] in (first[1], stable[1]) or stable[0] not in output:
                     raise RuntimeError('replacement inherited old identity/flush status or changed the stable mapping')
                 shell('cat /mnt/probe.txt', b'cat: /mnt/probe.txt: I/O error')

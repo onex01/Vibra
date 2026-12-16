@@ -2,7 +2,7 @@
 //
 // Поддержаны команды, которых достаточно для FAT32:
 //   INQUIRY, TEST UNIT READY, READ CAPACITY(10),
-//   READ(10), WRITE(10), SYNCHRONIZE CACHE(10).
+//   READ(10), WRITE(10), SYNCHRONIZE CACHE(10/16).
 //
 // Один SCSI-приказ = CBW (31 байт, bulk OUT) → data stage → CSW (13 байт,
 // bulk IN). Сбой BOT требует Reset + ClearFeature(HALT); ненулевой
@@ -27,6 +27,7 @@ const CBW_SIGNATURE: u32 = 0x4342_5355; // "USBC" little-endian
 const CSW_SIGNATURE: u32 = 0x5342_5355; // "USBS" little-endian
 const SECTOR_SIZE: usize = 512;
 const SYNCHRONIZE_CACHE: u8 = 0x35;
+const SYNCHRONIZE_CACHE_16: u8 = 0x91;
 
 /// Максимум секторов в одной SCSI-команде (32 КиБ данных).
 const MAX_SECTORS_PER_CMD: usize = 64;
@@ -46,6 +47,7 @@ pub struct DiskInfo {
     pub sectors_per_cmd: usize,
     media_valid: Arc<AtomicBool>,
     last_flush: Arc<Mutex<Option<FlushOutcome>>>,
+    cache_16: Arc<AtomicBool>,
 }
 
 impl DiskInfo {
@@ -73,6 +75,7 @@ impl DiskInfo {
             sectors: self.sectors,
             media_valid: self.media_valid.clone(),
             last_flush: self.last_flush.clone(),
+            cache_16: self.cache_16.clone(),
             tag: 0,
         })
     }
@@ -82,9 +85,9 @@ impl DiskInfo {
         let outcome = *self.last_flush.lock();
         match outcome {
             None => String::from("not tested"),
-            Some(FlushOutcome::Complete) => String::from("OK"),
-            Some(FlushOutcome::Rejected(asc)) =>
-                alloc::format!("CHECK CONDITION 05/{asc:02x}/00 (key/ASC/ASCQ); barrier rejected, read-only until reconnect"),
+            Some(FlushOutcome::Complete(op)) => alloc::format!("{}: OK", cache_name(op)),
+            Some(FlushOutcome::Rejected(op, asc)) =>
+                alloc::format!("{}: CHECK CONDITION 05/{asc:02x}/00 (key/ASC/ASCQ); barrier rejected, read-only until reconnect", cache_name(op)),
             Some(FlushOutcome::CheckCondition(Ok(sense))) =>
                 alloc::format!("CHECK CONDITION {sense}"),
             Some(FlushOutcome::CheckCondition(Err(error))) =>
@@ -106,6 +109,7 @@ pub struct UsbDisk {
     sectors: u64,
     media_valid: Arc<AtomicBool>,
     last_flush: Arc<Mutex<Option<FlushOutcome>>>,
+    cache_16: Arc<AtomicBool>,
     tag: u32,
 }
 
@@ -121,6 +125,7 @@ impl UsbDisk {
             sectors: 0,
             media_valid: Arc::new(AtomicBool::new(true)),
             last_flush: Arc::new(Mutex::new(None)),
+            cache_16: Arc::new(AtomicBool::new(false)),
             tag: 0,
         };
 
@@ -163,6 +168,7 @@ impl UsbDisk {
             sectors_per_cmd: disk.sectors_per_cmd,
             media_valid: disk.media_valid.clone(),
             last_flush: disk.last_flush.clone(),
+            cache_16: disk.cache_16.clone(),
         };
         Ok((disk, info))
     }
@@ -183,7 +189,8 @@ impl UsbDisk {
     ) -> Result<(), FsError> {
         const MAX_ATTEMPTS: u32 = 5;
         let probing = self.sectors == 0;
-        let flush = cdb[0] == SYNCHRONIZE_CACHE;
+        let op = cdb[0];
+        let flush = matches!(op, SYNCHRONIZE_CACHE | SYNCHRONIZE_CACHE_16);
         let mutating = flush || cdb[0] == 0x2a;
         let mut attempt = 0u32;
         let mut reset_done = false;
@@ -196,7 +203,7 @@ impl UsbDisk {
             attempt += 1;
             match result {
                 Ok(_) => {
-                    if flush { *self.last_flush.lock() = Some(FlushOutcome::Complete); }
+                    if flush { *self.last_flush.lock() = Some(FlushOutcome::Complete(op)); }
                     return Ok(());
                 }
                 Err(BotError::CheckCondition) => {
@@ -207,9 +214,15 @@ impl UsbDisk {
                         Ok(Sense { codes: (0x05, asc @ (0x20 | 0x24), 0), deferred: false }) if flush => Some(asc),
                         _ => None,
                     };
+                    // Unsupported opcode for CACHE(10) is not a verdict on
+                    // CACHE(16). Never fall back after deferred sense, a BOT
+                    // failure, or any uncertain command outcome.
+                    let try_16 = op == SYNCHRONIZE_CACHE && rejected == Some(0x20);
                     if flush {
-                        *self.last_flush.lock() = Some(rejected.map_or(
-                            FlushOutcome::CheckCondition(sense), FlushOutcome::Rejected));
+                        *self.last_flush.lock() = Some(match rejected {
+                            Some(asc) if !try_16 => FlushOutcome::Rejected(op, asc),
+                            _ => FlushOutcome::CheckCondition(sense),
+                        });
                     }
                     let detail = match sense {
                         Ok(sense) => alloc::format!("{sense}"),
@@ -308,7 +321,7 @@ impl UsbDisk {
     fn check_cache_rejection(&self) -> Result<(), FsError> {
         if !self.media_valid.load(Ordering::Acquire) { return Err(FsError::IoError); }
         match *self.last_flush.lock() {
-            Some(FlushOutcome::Rejected(asc)) => Err(FsError::UsbCacheRejected(asc)),
+            Some(FlushOutcome::Rejected(_, asc)) => Err(FsError::UsbCacheRejected(asc)),
             _ => Ok(()),
         }
     }
@@ -387,8 +400,8 @@ enum BotError {
 
 #[derive(Clone, Copy, Debug)]
 enum FlushOutcome {
-    Complete,
-    Rejected(u8),
+    Complete(u8),
+    Rejected(u8, u8),
     CheckCondition(Result<Sense, BotError>),
     Bot(BotError),
 }
@@ -426,7 +439,11 @@ fn parse_sense(data: &[u8]) -> Option<Sense> {
     let response = data.first()? & 0x7f;
     let codes = match response {
         0x70 | 0x71 if data.len() >= 14 && data[7] >= 6 => (data[2] & 0x0f, data[12], data[13]),
-        0x72 | 0x73 if data.len() >= 4 => (data[1] & 0x0f, data[2], data[3]),
+        // A short BOT transfer is legal for REQUEST SENSE, but a truncated
+        // descriptor response is not evidence that the cache CDB was rejected.
+        0x72 | 0x73 if data.len() >= 8 && usize::from(data[7]) <= data.len() - 8 => {
+            (data[1] & 0x0f, data[2], data[3])
+        }
         _ => return None,
     };
     // Keep deferred sense in diagnostics, but never classify it as a
@@ -447,7 +464,15 @@ impl DiskIo for UsbDisk {
         // LBA and count zero mean the whole LUN. In particular, a previous
         // WRITE(10) may have reached the device even if its cache sync failed.
         self.check_cache_rejection()?;
-        self.execute(&read10_cdb(SYNCHRONIZE_CACHE, 0, 0), None, false)
+        if !self.cache_16.load(Ordering::Acquire) {
+            match self.execute(&read10_cdb(SYNCHRONIZE_CACHE, 0, 0), None, false) {
+                Err(FsError::UsbCacheRejected(0x20)) => self.cache_16.store(true, Ordering::Release),
+                result => return result,
+            }
+        }
+        let mut cdb = [0; 16];
+        cdb[0] = SYNCHRONIZE_CACHE_16;
+        self.execute(&cdb, None, false)
     }
     fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), FsError> {
         let start = self.check_request(sector, buf.len())?;
@@ -486,6 +511,10 @@ impl DiskIo for UsbDisk {
         // reject the optional LBA/range fields of SYNCHRONIZE CACHE(10).
         Ok(())
     }
+}
+
+fn cache_name(op: u8) -> &'static str {
+    if op == SYNCHRONIZE_CACHE_16 { "SYNCHRONIZE CACHE(16)" } else { "SYNCHRONIZE CACHE(10)" }
 }
 
 /// CDB для READ(10)/WRITE(10)/SYNCHRONIZE CACHE(10) — раскладка одинаковая.
@@ -695,7 +724,7 @@ mod tests {
         assert!(disk.read(0, &mut [0; 512]).is_ok());
         assert_eq!(info.flush_status(), "CHECK CONDITION 05/24/00 (key/ASC/ASCQ) deferred");
         assert!(disk.flush().is_ok());
-        assert_eq!(info.flush_status(), "OK");
+        assert_eq!(info.flush_status(), "SYNCHRONIZE CACHE(10): OK");
         BOT.with(|state| state.borrow_mut().as_mut().unwrap().no_memory_stage = Some(0));
         assert!(disk.flush().is_err());
         assert_eq!(info.flush_status(), "BOT failed (Transport(NoMemory))");
@@ -710,6 +739,7 @@ mod tests {
                 let mut state = state.borrow_mut();
                 let model = state.as_mut().unwrap();
                 model.attention_on = Some(SYNCHRONIZE_CACHE);
+                model.reject_cache_16 = asc == 0x20;
                 model.sense = Some([5, asc, 0]);
             });
             let error = info.open().flush().unwrap_err();
@@ -718,8 +748,13 @@ mod tests {
             assert_eq!(error, old.flush().unwrap_err());
             assert_eq!(error, info.open().write(2, &[1; 512]).unwrap_err());
             assert!(info.open().read(2, &mut [0; 512]).is_ok());
-            BOT.with(|state| assert_eq!(state.borrow().as_ref().unwrap().commands,
-                [0, 0x12, 0x25, SYNCHRONIZE_CACHE, 3, 0x28]));
+            BOT.with(|state| {
+                let state = state.borrow();
+                let cmds = &state.as_ref().unwrap().commands;
+                let tail = if asc == 0x20 { &[0x91, 3, 0x28][..] } else { &[0x28][..] };
+                assert_eq!(&cmds[..5], [0, 0x12, 0x25, SYNCHRONIZE_CACHE, 3]);
+                assert_eq!(&cmds[5..], tail);
+            });
 
             // Same host, controller and slot, but no inherited cache policy.
             let mut replacement = transport(127, None);
@@ -730,6 +765,48 @@ mod tests {
             assert!(old.flush().is_err());
             BOT.with(|state| assert_eq!(state.borrow().as_ref().unwrap().commands,
                 [0, 0x12, 0x25, SYNCHRONIZE_CACHE]));
+        }
+    }
+
+    #[test]
+    fn unsupported_cache_10_uses_a_real_whole_lun_cache_16_barrier() {
+        use crate::drivers::usb::BOT;
+        let (mut disk, info) = UsbDisk::new(&transport(127, None)).unwrap();
+        BOT.with(|state| {
+            let mut state = state.borrow_mut();
+            let model = state.as_mut().unwrap();
+            model.attention_on = Some(SYNCHRONIZE_CACHE);
+            model.sense = Some([5, 0x20, 0]);
+            model.sense_reply = Some(vec![0x72, 5, 0x20, 0, 0, 0, 0, 0]);
+        });
+        disk.flush().unwrap();
+        info.open().flush().unwrap();
+        assert_eq!(info.flush_status(), "SYNCHRONIZE CACHE(16): OK");
+        BOT.with(|state| assert_eq!(state.borrow().as_ref().unwrap().commands,
+            [0, 0x12, 0x25, 0x35, 3, 0x91, 0x91]));
+        BOT.with(|state| state.borrow_mut().as_mut().unwrap().timeout_on_csw = Some(0x91));
+        assert_eq!(disk.flush(), Err(FsError::IoError));
+        assert!(!info.is_live());
+        BOT.with(|state| assert_eq!(state.borrow().as_ref().unwrap().commands,
+            [0, 0x12, 0x25, 0x35, 3, 0x91, 0x91, 0x91]));
+    }
+
+    #[test]
+    fn truncated_descriptor_sense_does_not_authorize_cache_16() {
+        use crate::drivers::usb::BOT;
+        for reply in [vec![0x72, 5, 0x20, 0], vec![0x72, 5, 0x20, 0, 0, 0, 0, 1]] {
+            let (mut disk, info) = UsbDisk::new(&transport(127, None)).unwrap();
+            BOT.with(|state| {
+                let mut state = state.borrow_mut();
+                let model = state.as_mut().unwrap();
+                model.attention_on = Some(SYNCHRONIZE_CACHE);
+                model.sense_reply = Some(reply);
+            });
+            assert_eq!(disk.flush(), Err(FsError::IoError));
+            assert_eq!(info.flush_status(), "CHECK CONDITION; REQUEST SENSE failed (Protocol)");
+            assert!(!info.is_live());
+            BOT.with(|state| assert_eq!(state.borrow().as_ref().unwrap().commands,
+                [0, 0x12, 0x25, SYNCHRONIZE_CACHE, 3]));
         }
     }
 
@@ -829,8 +906,8 @@ mod tests {
         fixed[7] = 10;
         fixed[12..14].copy_from_slice(&[0x29, 1]);
         assert_eq!(parse_sense(&fixed), Some(Sense { codes: (6, 0x29, 1), deferred: false }));
-        assert_eq!(parse_sense(&[0x72, 2, 4, 1]), Some(Sense { codes: (2, 4, 1), deferred: false }));
-        assert_eq!(parse_sense(&[0x73, 5, 0x24, 0]), Some(Sense { codes: (5, 0x24, 0), deferred: true }));
+        assert_eq!(parse_sense(&[0x72, 2, 4, 1, 0, 0, 0, 0]), Some(Sense { codes: (2, 4, 1), deferred: false }));
+        assert_eq!(parse_sense(&[0x73, 5, 0x24, 0, 0, 0, 0, 0]), Some(Sense { codes: (5, 0x24, 0), deferred: true }));
         assert_eq!(parse_sense(&fixed[..13]), None);
         assert_eq!(parse_sense(&[0x74, 2, 4, 1]), None);
     }
