@@ -28,7 +28,7 @@ make host-test
 | `make host-test` | хостовые регрессии без загрузки QEMU и без образов | cargo, rustc |
 | `make ext2-image-write-test` | замена содержимого существующего файла, отказы и `e2fsck -fn` на одноразовых чистых ext2-образах, вне VFS | cargo, rustc, e2fsprogs |
 | `make ntfs-image-admission-test` | проверка метаданных кандидата на фиксированную замену, отказы чтения и диагностика `ntfsfix -n` на одноразовых NTFS-образах, без записи анализатором | Linux, python3 ≥ 3.10, ntfs-3g |
-| `make gpt-fat32-image-test` | [создание нового GPT-образа](gpt-fat32-image.md): проверка GPT и FAT32, отказ при занятом пути, симлинках и сбоях | Linux, python3 ≥ 3.10, sfdisk, dosfstools |
+| `make gpt-fat32-image-test` | [создание нового GPT-образа](gpt-fat32-image.md): проверка GPT, FAT32 и exFAT, отказ при занятом пути и симлинках, состояние публикации при сбоях | Linux, python3 ≥ 3.10, sfdisk, dosfstools, exfatprogs |
 | `make edit-test` | редактор: лимиты, UTF-8, отмена, ошибки чтения и сохранения на FAT32 | cargo, rustc |
 | `make file-operations-test` | VFS, RamFS и FAT32 в памяти. Glob, границы каталогов и монтирований, отмена до и после публикации, сбои чтения, записи и удаления | cargo, rustc |
 | `make usb-move-cancel-test` | Ctrl+C/Z через USB HID во время FAT preflight на общем xHCI, без изменений исходного образа и без публикации назначения | qemu, python3, mtools, dosfstools |
