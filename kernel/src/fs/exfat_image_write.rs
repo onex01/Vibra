@@ -1,6 +1,5 @@
-//! Host-image experiment: replace the contents of a small existing root file.
-//! No allocation or namespace change. A failure can leave a mix of old and
-//! new data across or within sectors; no allocation metadata needs recovery.
+//! Host-image experiments: replace existing data or append a small root file.
+//! No kernel caller. An interrupted create can require offline repair.
 
 use super::{rd_u16, rd_u32, rd_u64, ExfatBoot, EXFAT_NAME};
 use crate::fs::disk::DiskIo;
@@ -8,6 +7,7 @@ use crate::fs::vfs::FsError;
 use crate::fs::write_contract::{
     MountAccess, OpenError, PublishFailure, StepError, WriteSession, WriteSupport,
 };
+use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -20,14 +20,16 @@ const DIRTY: u8 = 2;
 type Sector = [u8; SECTOR];
 
 #[derive(Debug, PartialEq)]
-pub(crate) enum ReplaceError {
+pub(crate) enum ImageWriteError {
     Rejected(FsError),
     Publication(PublishFailure<FsError>),
 }
 
 struct Plan {
     boot_sector: Sector,
-    payload: Vec<(u64, Sector)>,
+    allocation_change: bool,
+    hidden: Vec<(u64, Sector)>,
+    publish: Vec<(u64, Sector)>,
 }
 
 /// `disk` must exclusively own the image. `capacity` is its length in 512-byte
@@ -39,7 +41,29 @@ pub(crate) fn replace(
     access: MountAccess,
     name: &str,
     data: &[u8],
-) -> Result<(), ReplaceError> {
+) -> Result<(), ImageWriteError> {
+    write_image(disk, access, |disk| {
+        plan_replace(disk, capacity, name, data)
+    })
+}
+
+/// Same exclusive image contract as `replace`. An error after dirty was
+/// attempted requires offline inspection; do not retry or clear dirty here.
+pub(crate) fn create(
+    disk: &mut dyn DiskIo,
+    capacity: u64,
+    access: MountAccess,
+    name: &str,
+    data: &[u8],
+) -> Result<(), ImageWriteError> {
+    write_image(disk, access, |disk| plan_create(disk, capacity, name, data))
+}
+
+fn write_image(
+    disk: &mut dyn DiskIo,
+    access: MountAccess,
+    prepare: impl FnOnce(&mut dyn DiskIo) -> Result<Plan, FsError>,
+) -> Result<(), ImageWriteError> {
     let mut session = WriteSession::open(
         if disk.is_read_only() {
             MountAccess::ReadOnly
@@ -53,31 +77,22 @@ pub(crate) fn replace(
         },
     )
     .map_err(|e| {
-        ReplaceError::Rejected(match e {
+        ImageWriteError::Rejected(match e {
             OpenError::ReadOnly => FsError::ReadOnly,
             OpenError::Unsupported => FsError::NotSupported,
         })
     })?;
 
-    let checked = validate(disk, capacity, name, data.len());
-    let mut plan = match checked {
+    let mut plan = match session.mutate(|| prepare(disk)) {
         Ok(plan) => plan,
-        Err(e) => {
+        Err(StepError::Backend(e)) => {
             session
                 .abort(|| Ok::<_, FsError>(()))
                 .expect("fresh session");
-            return Err(ReplaceError::Rejected(e));
+            return Err(ImageWriteError::Rejected(e));
         }
+        Err(StepError::InvalidState(_)) => unreachable!("fresh session"),
     };
-
-    session
-        .mutate(|| {
-            for ((_, sector), chunk) in plan.payload.iter_mut().zip(data.chunks(SECTOR)) {
-                sector[..chunk.len()].copy_from_slice(chunk);
-            }
-            Ok::<_, FsError>(())
-        })
-        .expect("fresh session");
 
     // Staging lives in RAM. This initial flush probes barrier support before
     // the first write; the following flushes order the on-image changes.
@@ -87,44 +102,51 @@ pub(crate) fn replace(
             session
                 .abort(|| Ok::<_, FsError>(()))
                 .expect("unpublished RAM staging");
-            return Err(ReplaceError::Rejected(e));
+            return Err(ImageWriteError::Rejected(e));
         }
         Err(StepError::InvalidState(_)) => unreachable!("one initial flush after staging"),
     }
 
     let result = session.commit(|| {
         plan.boot_sector[106] = DIRTY;
-        disk.write(0, &plan.boot_sector)
-            .and_then(|()| disk.flush())
-            .map_err(PublishFailure::Unpublished)?;
+        if plan.allocation_change {
+            // Invalidate the advisory count before changing the bitmap, even
+            // when publication later fails. The backup count may be stale.
+            plan.boot_sector[112] = 0xff;
+        }
+        write_sector(disk, 0, &plan.boot_sector).map_err(PublishFailure::Unpublished)?;
+
+        for (lba, sector) in &plan.hidden {
+            write_sector(disk, *lba, sector).map_err(PublishFailure::Unpublished)?;
+        }
 
         // Bound the unflushed part to one sector. A failed write or barrier
         // can leave a durable prefix, even if the failing sector is unchanged.
-        for (lba, sector) in &plan.payload {
-            disk.write(*lba, sector)
-                .and_then(|()| disk.flush())
-                .map_err(PublishFailure::Unknown)?;
+        for (lba, sector) in &plan.publish {
+            write_sector(disk, *lba, sector).map_err(PublishFailure::Unknown)?;
         }
 
         plan.boot_sector[106] = 0;
-        disk.write(0, &plan.boot_sector)
-            .and_then(|()| disk.flush())
-            .map_err(PublishFailure::Published)
+        write_sector(disk, 0, &plan.boot_sector).map_err(PublishFailure::Published)
     });
     match result {
         Ok(()) => Ok(()),
         Err(StepError::Backend(e)) => {
             if matches!(e, PublishFailure::Unpublished(_)) {
-                // Discard RAM only. Do not try to clear a possibly persisted
-                // dirty flag after an I/O failure.
+                // Discard RAM only. On-image bookkeeping may need offline
+                // repair. Do not write anything after an I/O failure.
                 session
                     .abort(|| Ok::<_, FsError>(()))
                     .expect("unpublished RAM staging");
             }
-            Err(ReplaceError::Publication(e))
+            Err(ImageWriteError::Publication(e))
         }
         Err(StepError::InvalidState(_)) => unreachable!("one commit after flushing"),
     }
+}
+
+fn write_sector(disk: &mut dyn DiskIo, lba: u64, sector: &Sector) -> Result<(), FsError> {
+    disk.write(lba, sector).and_then(|()| disk.flush())
 }
 
 fn sector(disk: &mut dyn DiskIo, lba: u64) -> Result<Sector, FsError> {
@@ -166,7 +188,7 @@ fn boot_geometry(disk: &mut dyn DiskIo, capacity: u64) -> Result<(ExfatBoot, Sec
     )?;
 
     // Compare both boot regions; PercentInUse is allowed to be stale in the
-    // backup. Only the main VolumeFlags field is ever changed by this writer.
+    // backup. Only the main VolumeFlags and PercentInUse may change.
     let mut checksum = 0u32;
     for lba in 0..11 {
         let s = if lba == 0 { main } else { sector(disk, lba)? };
@@ -206,34 +228,33 @@ impl Volume<'_> {
     }
 
     fn fat(&mut self, cluster: u32) -> Result<u32, FsError> {
-        // Called only after claim(), and the boot check bounds the FAT.
-        let offset = u64::from(cluster) * 4;
-        let s = sector(
-            self.disk,
-            u64::from(self.boot.fat_offset) + offset / SECTOR as u64,
-        )?;
-        Ok(rd_u32(&s, (offset % SECTOR as u64) as usize))
+        // Callers bound the cluster number, and the boot check bounds the FAT.
+        let (lba, offset) = fat_location(self.boot, cluster);
+        Ok(rd_u32(&sector(self.disk, lba)?, offset))
     }
 
-    fn system_file(&mut self, mut cluster: u32, len: usize) -> Result<Vec<u8>, FsError> {
-        let mut out = vec![0; len];
+    fn system_file(&mut self, mut cluster: u32, len: usize) -> Result<SystemFile, FsError> {
+        let mut bytes = vec![0; len];
+        let mut lbas = Vec::new();
         let cluster_size = self.boot.cluster_size() as usize;
         let count = len.div_ceil(cluster_size);
-        for (index, chunk) in out.chunks_mut(cluster_size).enumerate() {
+        for (index, chunk) in bytes.chunks_mut(cluster_size).enumerate() {
             if crate::poll_cancel() {
                 return Err(FsError::Cancelled);
             }
             let lba = self.claim(cluster)?;
             for (i, block) in chunk.chunks_mut(SECTOR).enumerate() {
-                let s = sector(self.disk, lba + i as u64)?;
+                let block_lba = lba + i as u64;
+                let s = sector(self.disk, block_lba)?;
                 block.copy_from_slice(&s[..block.len()]);
+                lbas.push(block_lba);
             }
             cluster = self.fat(cluster)?;
             if index + 1 == count {
                 require(cluster == u32::MAX)?;
             }
         }
-        Ok(out)
+        Ok(SystemFile { bytes, lbas })
     }
 
     fn file_clusters(
@@ -264,6 +285,19 @@ impl Volume<'_> {
         }
         Ok(lbas)
     }
+}
+
+fn fat_location(boot: ExfatBoot, cluster: u32) -> (u64, usize) {
+    let offset = u64::from(cluster) * 4;
+    (
+        u64::from(boot.fat_offset) + offset / SECTOR as u64,
+        (offset % SECTOR as u64) as usize,
+    )
+}
+
+struct SystemFile {
+    bytes: Vec<u8>,
+    lbas: Vec<u64>,
 }
 
 fn usable_name(name: &[u8]) -> bool {
@@ -298,37 +332,63 @@ fn validate_upcase(table: &[u8]) -> Result<(), FsError> {
 
 fn file_name(set: &[u8]) -> Result<Vec<u8>, FsError> {
     require(set.len() == 96 && set[1] == 2 && set[32] == 0xc0 && set[64] == 0xc1)?;
-    let checksum = set
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| !matches!(i, 2 | 3))
-        .fold(0u16, |sum, (_, &byte)| {
-            sum.rotate_right(1).wrapping_add(u16::from(byte))
-        });
-    require(checksum == rd_u16(set, 2))?;
+    require(entry_checksum(set) == rd_u16(set, 2))?;
     let count = usize::from(set[35]);
     require((1..=15).contains(&count) && set[65] == 0)?;
     let mut name = Vec::with_capacity(count);
-    let mut hash = 0u16;
     for (i, unit) in set[66..].chunks_exact(2).enumerate() {
         let c = rd_u16(unit, 0);
         if i < count {
             require(c < 128)?;
             name.push(c as u8);
-            let folded = u16::from((c as u8).to_ascii_uppercase());
-            for byte in folded.to_le_bytes() {
-                hash = hash.rotate_right(1).wrapping_add(u16::from(byte));
-            }
         } else {
             require(c == 0)?;
         }
     }
-    require(usable_name(&name) && hash == rd_u16(set, 36))?;
+    require(usable_name(&name) && name_hash(&name) == rd_u16(set, 36))?;
     Ok(name)
 }
 
-fn validate(disk: &mut dyn DiskIo, capacity: u64, name: &str, len: usize) -> Result<Plan, FsError> {
-    require(usable_name(name.as_bytes()) && (1..=MAX_FILE_BYTES).contains(&len))?;
+fn entry_checksum(set: &[u8]) -> u16 {
+    set.iter()
+        .enumerate()
+        .filter(|(i, _)| !matches!(i, 2 | 3))
+        .map(|(_, &byte)| byte)
+        .fold(0u16, checksum_byte)
+}
+
+fn name_hash(name: &[u8]) -> u16 {
+    name.iter()
+        .flat_map(|c| u16::from(c.to_ascii_uppercase()).to_le_bytes())
+        .fold(0u16, checksum_byte)
+}
+
+fn checksum_byte(sum: u16, byte: u8) -> u16 {
+    sum.rotate_right(1).wrapping_add(u16::from(byte))
+}
+
+struct RootFile {
+    attributes: u16,
+    size: usize,
+    clusters: Vec<u64>,
+}
+
+struct CheckedVolume<'a> {
+    volume: Volume<'a>,
+    boot_sector: Sector,
+    root: SystemFile,
+    end: usize,
+    bitmap: SystemFile,
+    target: Option<RootFile>,
+}
+
+fn validate<'a>(
+    disk: &'a mut dyn DiskIo,
+    capacity: u64,
+    name: &[u8],
+    len: usize,
+) -> Result<CheckedVolume<'a>, FsError> {
+    require(usable_name(name) && (1..=MAX_FILE_BYTES).contains(&len))?;
     let (boot, boot_sector) = boot_geometry(disk, capacity)?;
     let mut volume = Volume {
         disk,
@@ -339,18 +399,16 @@ fn validate(disk: &mut dyn DiskIo, capacity: u64, name: &str, len: usize) -> Res
     let bitmap_len = (boot.cluster_count as usize).div_ceil(8);
 
     let (mut bitmap, mut upcase, mut label) = (None, false, false);
-    let (mut end, mut target) = (false, None);
+    let mut target = None;
     let mut names: Vec<Vec<u8>> = Vec::new();
-    let mut entries = root.chunks_exact(32);
-    while let Some(entry) = entries.next() {
+    let mut entries = root.bytes.chunks_exact(32).enumerate();
+    let end = loop {
+        let (index, entry) = entries.next().ok_or(FsError::NotSupported)?;
         if crate::poll_cancel() {
             return Err(FsError::Cancelled);
         }
         match entry[0] {
-            0 => {
-                end = true;
-                break;
-            }
+            0 => break index * 32,
             1..=0x7f => {} // Not in use.
             0x81 => {
                 require(bitmap.is_none() && entry[1..20].iter().all(|&b| b == 0))?;
@@ -361,11 +419,11 @@ fn validate(disk: &mut dyn DiskIo, capacity: u64, name: &str, len: usize) -> Res
                 let size = rd_u64(entry, 24);
                 require(!upcase && (2..=131_072).contains(&size) && size % 2 == 0)?;
                 let table = volume.system_file(rd_u32(entry, 20), size as usize)?;
-                let checksum = table.iter().fold(0u32, |sum, &byte| {
+                let checksum = table.bytes.iter().fold(0u32, |sum, &byte| {
                     sum.rotate_right(1).wrapping_add(u32::from(byte))
                 });
                 require(checksum == rd_u32(entry, 4))?;
-                validate_upcase(&table)?;
+                validate_upcase(&table.bytes)?;
                 upcase = true;
             }
             0x83 => {
@@ -376,7 +434,7 @@ fn validate(disk: &mut dyn DiskIo, capacity: u64, name: &str, len: usize) -> Res
                 let mut set = [0; 96];
                 set[..32].copy_from_slice(entry);
                 for slot in set[32..].chunks_exact_mut(32) {
-                    slot.copy_from_slice(entries.next().ok_or(FsError::NotSupported)?);
+                    slot.copy_from_slice(entries.next().ok_or(FsError::NotSupported)?.1);
                 }
                 let file = file_name(&set)?;
                 require(!names.iter().any(|n| n.eq_ignore_ascii_case(&file)))?;
@@ -387,19 +445,19 @@ fn validate(disk: &mut dyn DiskIo, capacity: u64, name: &str, len: usize) -> Res
                 require(matches!(set[33], 1 | 3))?; // AllocationPossible, optionally NoFatChain.
                 let clusters =
                     volume.file_clusters(rd_u32(&set, 52), size as usize, set[33] == 3)?;
-                if file.eq_ignore_ascii_case(name.as_bytes()) {
-                    if attributes & 1 != 0 {
-                        return Err(FsError::PermissionDenied);
-                    }
-                    require(size == len as u64)?;
-                    target = Some(clusters);
+                if file.eq_ignore_ascii_case(name) {
+                    target = Some(RootFile {
+                        attributes,
+                        size: size as usize,
+                        clusters,
+                    });
                 }
                 names.push(file);
             }
             _ => return Err(FsError::NotSupported),
         }
-    }
-    require(end && upcase)?;
+    };
+    require(upcase)?;
     let bitmap = bitmap.ok_or(FsError::NotSupported)?;
     // Because this root cannot contain subdirectories or other entry types,
     // an exact match excludes orphaned allocations and references to free data.
@@ -407,29 +465,205 @@ fn validate(disk: &mut dyn DiskIo, capacity: u64, name: &str, len: usize) -> Res
         if i % 1024 == 0 && crate::poll_cancel() {
             return Err(FsError::Cancelled);
         }
-        require(used == (bitmap[i / 8] & (1 << (i % 8)) != 0))?;
+        require(used == (bitmap.bytes[i / 8] & (1 << (i % 8)) != 0))?;
     }
-    let clusters = target.ok_or(FsError::NotFound)?;
-    let count = len.div_ceil(SECTOR);
-    let mut payload = Vec::with_capacity(count);
-    for lba in clusters
-        .into_iter()
-        .flat_map(|start| start..start + u64::from(boot.sectors_per_cluster))
-        .take(count)
-    {
+    Ok(CheckedVolume {
+        volume,
+        boot_sector,
+        root,
+        end,
+        bitmap,
+        target,
+    })
+}
+
+fn plan_replace(
+    disk: &mut dyn DiskIo,
+    capacity: u64,
+    name: &str,
+    data: &[u8],
+) -> Result<Plan, FsError> {
+    let CheckedVolume {
+        volume,
+        boot_sector,
+        target,
+        ..
+    } = validate(disk, capacity, name.as_bytes(), data.len())?;
+    let target = target.ok_or(FsError::NotFound)?;
+    if target.attributes & 1 != 0 {
+        return Err(FsError::PermissionDenied);
+    }
+    require(target.size == data.len())?;
+    let mut publish = Vec::with_capacity(data.len().div_ceil(SECTOR));
+    let blocks = cluster_sectors(volume.boot, target.clusters);
+    for (lba, chunk) in blocks.zip(data.chunks(SECTOR)) {
         if crate::poll_cancel() {
             return Err(FsError::Cancelled);
         }
-        let bytes = if payload.len() + 1 == count && len % SECTOR != 0 {
+        let mut bytes = if chunk.len() < SECTOR {
             // Preserve bytes after EOF, even when a transport needs a full sector.
             sector(volume.disk, lba)?
         } else {
             [0; SECTOR]
         };
-        payload.push((lba, bytes));
+        bytes[..chunk.len()].copy_from_slice(chunk);
+        publish.push((lba, bytes));
     }
     Ok(Plan {
         boot_sector,
-        payload,
+        allocation_change: false,
+        hidden: Vec::new(),
+        publish,
+    })
+}
+
+fn cluster_sectors(
+    boot: ExfatBoot,
+    starts: impl IntoIterator<Item = u64>,
+) -> impl Iterator<Item = u64> {
+    starts
+        .into_iter()
+        .flat_map(move |start| start..start + u64::from(boot.sectors_per_cluster))
+}
+
+fn entry_set(name: &[u8], first: u32, len: usize) -> [u8; 96] {
+    let mut set = [0; 96];
+    set[0] = 0x85;
+    set[1] = 2;
+    set[4] = 0x20; // Archive.
+    for offset in [8, 12, 16] {
+        // The host experiment has no clock input: 2026-01-01 00:00:00 UTC.
+        set[offset..offset + 4].copy_from_slice(&0x5c21_0000u32.to_le_bytes());
+    }
+    set[22..25].fill(0x80);
+    set[32] = 0xc0;
+    set[33] = 1; // AllocationPossible; follow the FAT, even for adjacent clusters.
+    set[35] = name.len() as u8;
+    set[36..38].copy_from_slice(&name_hash(name).to_le_bytes());
+    set[40..48].copy_from_slice(&(len as u64).to_le_bytes());
+    set[52..56].copy_from_slice(&first.to_le_bytes());
+    set[56..64].copy_from_slice(&(len as u64).to_le_bytes());
+    set[64] = 0xc1;
+    for (i, &byte) in name.iter().enumerate() {
+        set[66 + i * 2] = byte;
+    }
+    let checksum = entry_checksum(&set);
+    set[2..4].copy_from_slice(&checksum.to_le_bytes());
+    set
+}
+
+fn plan_create(
+    disk: &mut dyn DiskIo,
+    capacity: u64,
+    name: &str,
+    data: &[u8],
+) -> Result<Plan, FsError> {
+    let CheckedVolume {
+        mut volume,
+        boot_sector,
+        mut root,
+        end,
+        bitmap,
+        target,
+    } = validate(disk, capacity, name.as_bytes(), data.len())?;
+    if target.is_some() {
+        return Err(FsError::AlreadyExists);
+    }
+    // Append only. Keep an all-zero end marker after the new set, and do not
+    // expose ambiguous bytes hidden behind the old marker on publication.
+    if end + 128 > root.bytes.len() {
+        return Err(FsError::DiskFull);
+    }
+    require(root.bytes[end..].iter().all(|&byte| byte == 0))?;
+
+    let boot = volume.boot;
+    let count = data.len().div_ceil(boot.cluster_size() as usize);
+    let mut clusters = Vec::with_capacity(count);
+    for cluster in 2..boot.cluster_count + 2 {
+        if crate::poll_cancel() {
+            return Err(FsError::Cancelled);
+        }
+        if !volume.claimed[(cluster - 2) as usize] && matches!(volume.fat(cluster)?, 0 | u32::MAX) {
+            clusters.push(cluster);
+            if clusters.len() == count {
+                break;
+            }
+        }
+    }
+    if clusters.len() != count {
+        return Err(FsError::DiskFull);
+    }
+
+    // Zero all new cluster slack as well, including sectors beyond EOF.
+    let starts = clusters.iter().map(|&cluster| boot.cluster_lba(cluster));
+    let mut hidden = Vec::new();
+    for (i, lba) in cluster_sectors(boot, starts).enumerate() {
+        if crate::poll_cancel() {
+            return Err(FsError::Cancelled);
+        }
+        let start = (i * SECTOR).min(data.len());
+        let chunk = &data[start..(start + SECTOR).min(data.len())];
+        let mut bytes = [0; SECTOR];
+        bytes[..chunk.len()].copy_from_slice(chunk);
+        hidden.push((lba, bytes));
+    }
+
+    // Merge entries per sector so the only unflushed change is one sector,
+    // and unrelated entries (including FAT links of live files) stay intact.
+    let mut fat = BTreeMap::new();
+    let mut allocation = BTreeMap::new();
+    for (i, &cluster) in clusters.iter().enumerate() {
+        if crate::poll_cancel() {
+            return Err(FsError::Cancelled);
+        }
+        let (lba, offset) = fat_location(boot, cluster);
+        let next = clusters.get(i + 1).copied().unwrap_or(u32::MAX);
+        edit_sector(volume.disk, &mut fat, lba)?[offset..offset + 4]
+            .copy_from_slice(&next.to_le_bytes());
+        let bit = (cluster - 2) as usize;
+        let byte = bit / 8;
+        edit_sector(volume.disk, &mut allocation, bitmap.lbas[byte / SECTOR])?[byte % SECTOR] |=
+            1 << (bit % 8);
+    }
+    hidden.extend(fat);
+    hidden.extend(allocation);
+
+    // Keep EntryType at zero: neither the unpublished primary nor the
+    // secondary entries behind the original end marker are visible yet.
+    let set = entry_set(name.as_bytes(), clusters[0], data.len());
+    root.bytes[end + 1..end + set.len()].copy_from_slice(&set[1..]);
+    for index in end / SECTOR..=(end + set.len() - 1) / SECTOR {
+        let offset = index * SECTOR;
+        hidden.push((
+            root.lbas[index],
+            root.bytes[offset..offset + SECTOR].try_into().unwrap(),
+        ));
+    }
+    // After those barriers, the publishing sector differs by exactly one
+    // byte. Any subset of old/new bytes either hides the entire set or
+    // exposes the complete set with its final checksum and durable data.
+    root.bytes[end] = set[0];
+    let index = end / SECTOR;
+    let offset = index * SECTOR;
+    Ok(Plan {
+        boot_sector,
+        allocation_change: true,
+        hidden,
+        publish: vec![(
+            root.lbas[index],
+            root.bytes[offset..offset + SECTOR].try_into().unwrap(),
+        )],
+    })
+}
+
+fn edit_sector<'a>(
+    disk: &mut dyn DiskIo,
+    sectors: &'a mut BTreeMap<u64, Sector>,
+    lba: u64,
+) -> Result<&'a mut Sector, FsError> {
+    use alloc::collections::btree_map::Entry;
+    Ok(match sectors.entry(lba) {
+        Entry::Occupied(e) => e.into_mut(),
+        Entry::Vacant(e) => e.insert(sector(disk, lba)?),
     })
 }

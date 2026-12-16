@@ -41,7 +41,7 @@ dependencies = [
 
 [[package]]
 name = "vibra-kernel"
-version = "0.2.0-rc.26.1-dev"
+version = "0.2.0-rc.26.2-dev"
 dependencies = [
  "limine",
  "spin",
