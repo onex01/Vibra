@@ -129,8 +129,11 @@ def main():
                 shell('mount /stable auto sdc1 rw', b'OK (fat32, rw)')
                 # Each connection retains the outcome of its own mount barrier.
                 output = shell('diag usb', b'[boot log sink]')
-                if output.count(b'last SYNCHRONIZE CACHE(10): OK') != 2:
-                    raise RuntimeError('missing successful flush status for one of the USB connections')
+                first, stable = [re.search(rb'connection (\d+): ' + name + rb' \(port' + port +
+                    rb', [0-9a-f]{4}:[0-9a-f]{4}\)\r?\n    last SYNCHRONIZE CACHE\(10\): OK', output)
+                    for name, port in [(b'sdb', b'1'), (b'sdc', b'2')]]
+                if not first or not stable or first[1] == stable[1]:
+                    raise RuntimeError('missing or ambiguous disk/connection/flush mapping')
                 shell('cat /stable/probe.txt', disks['stable'][1])
                 shell('cp /stable/probe.txt /stable/canary.txt', b'Copied: /stable/probe.txt -> /stable/canary.txt')
                 shell('cat /stable/canary.txt', disks['stable'][1])
@@ -149,9 +152,10 @@ def main():
                 shell('diag usb retry', b'xHCI counter(s) cleared')
                 names(b'sda', b'sdb', b'sdb1', b'sdb2', b'sdc', b'sdc1', b'sdc2')
                 output = shell('diag usb', b'[boot log sink]')
-                if (output.count(b'last SYNCHRONIZE CACHE(10): OK') != 1 or
-                        output.count(b'last SYNCHRONIZE CACHE(10): not tested') != 1):
-                    raise RuntimeError('replacement inherited the old connection flush status')
+                replacement = re.search(rb'connection (\d+): sdb \(port1, [0-9a-f]{4}:[0-9a-f]{4}\)\r?\n'
+                    rb'    last SYNCHRONIZE CACHE\(10\): not tested', output)
+                if not replacement or replacement[1] in (first[1], stable[1]) or stable[0] not in output:
+                    raise RuntimeError('replacement inherited old identity/flush status or changed the stable mapping')
                 shell('cat /mnt/probe.txt', b'cat: /mnt/probe.txt: I/O error')
                 output = shell('umount /mnt', b'umount: /mnt: I/O error')
                 if b'Unmounted /mnt' in output:

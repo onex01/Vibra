@@ -47,22 +47,21 @@ pub static RSDP_REQUEST: RsdpRequest = RsdpRequest::new();
 /// SMBIOS entry point (паспорт машины для `diag hw`).
 pub static SMBIOS_REQUEST: SmbiosRequest = SmbiosRequest::new();
 
-/// Флаг отмены текущей команды (Ctrl+Z)
-pub static CANCEL_FLAG: AtomicBool = AtomicBool::new(false);
+mod cancel;
 
 /// Проверить, запросил ли пользователь отмену
 pub fn is_cancelled() -> bool {
-    CANCEL_FLAG.load(Ordering::Relaxed)
+    cancel::is_cancelled()
 }
 
 /// Сбросить флаг отмены
 pub fn reset_cancel() {
-    CANCEL_FLAG.store(false, Ordering::Relaxed);
+    // Cancellation is scoped to the current foreground command.
 }
 
 /// Установить флаг отмены
 pub fn request_cancel() {
-    CANCEL_FLAG.store(true, Ordering::Relaxed);
+    cancel::request_cancel();
 }
 
 /// Опросить клавиатуру/COM1 и обработать Ctrl+C / Ctrl+Z.
@@ -72,18 +71,7 @@ pub fn request_cancel() {
 /// просто выбрасывал клавишу, поэтому Ctrl+C/Ctrl+Z не останавливали `tree`;
 /// Ctrl+Z вообще не выставлял флаг.
 pub fn poll_cancel() -> bool {
-    // Do not poll the deferred queue here: that would recycle its head and
-    // starve USB polling and any cancellation behind that first key.
-    for key in [serial::poll_key(), keyboard::poll_fresh_key()].into_iter().flatten() {
-        if matches!(key, keyboard::Key::Char('\x03') | keyboard::Key::Char('\x1A')) {
-            request_cancel();
-        } else {
-            // Не отмена: вернуть клавишу в очередь, иначе набранный во время
-            // команды текст теряется.
-            keyboard::push_back(key);
-        }
-    }
-    is_cancelled()
+    cancel::poll_cancel()
 }
 
 /// Совместимость со старым именем.
@@ -134,7 +122,7 @@ pub fn vmm_region_checks() -> alloc::vec::Vec<(&'static str, u64)> {
     let mut regions: alloc::vec::Vec<(&'static str, u64)> = alloc::vec::Vec::new();
 
     regions.push(("kernel.text", crate::boot as fn() -> ! as u64));
-    regions.push(("kernel.bss", core::ptr::addr_of!(CANCEL_FLAG) as u64));
+    regions.push(("kernel.bss", core::ptr::addr_of!(cancel::FOREGROUND) as u64));
     regions.push(("kernel.stack", current_stack_pointer()));
     regions.push(("hhdm", hhdm_offset));
 
@@ -485,6 +473,7 @@ pub fn shell_loop(mut bc: BootConsole) -> ! {
             }
             // Новый запуск команды не должен наследовать отмену от предыдущей.
             crate::reset_cancel();
+            let _cancel_scope = cancel::begin();
             match (cmd.func)(args, &mut console) {
                 CmdResult::Ok | CmdResult::Continue => {}
                 CmdResult::Exit => {

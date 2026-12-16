@@ -19,14 +19,7 @@ pub fn run(args: &[&str], console: &mut Console) -> CmdResult {
 
     console.print_colored("\n  Available commands:\n", COLOR_YELLOW);
 
-    // Базовые команды
-    for cmd in super::COMMANDS {
-        print_cmd(console, cmd.name, cmd.help);
-    }
-
-    // Дополнительные команды из vibra OS
-    let extra = super::EXTRA_COMMANDS.lock();
-    for cmd in extra.iter() {
+    for cmd in super::all_commands() {
         print_cmd(console, cmd.name, cmd.help);
     }
 

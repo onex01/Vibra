@@ -2,10 +2,10 @@
 /// Изменяй версии ТОЛЬКО здесь!
 
 /// Версия ядра
-pub const KERNEL_VERSION: &str = "0.2.0-rc.25.8";
+pub const KERNEL_VERSION: &str = "0.2.0-rc.26-dev";
 
 /// Кодовое название ядра
-pub const KERNEL_CODENAME: &str = "Foundation RC25.8";
+pub const KERNEL_CODENAME: &str = "Integration RC26 Dev";
 
 /// Автор проекта
 pub const AUTHOR: &str = "onex01";
@@ -24,9 +24,11 @@ pub const ARCHITECTURE: &str = "x86_64";
 
 /// Дата сборки (UTC, `YYYY-MM-DD`), задаётся `kernel/build.rs`.
 pub const BUILD_DATE: &str = env!("VIBRA_BUILD_DATE");
+pub const BUILD_TIME: &str = env!("VIBRA_BUILD_TIME");
 
 /// Короткий git commit сборки.
 pub const GIT_COMMIT: &str = env!("VIBRA_GIT_COMMIT");
+pub const GIT_STATE: &str = env!("VIBRA_GIT_STATE");
 
 /// Профиль сборки: `debug` или `release`.
 pub const BUILD_PROFILE: &str = env!("VIBRA_BUILD_PROFILE");

@@ -3,6 +3,23 @@ mod args;
 use args::{parse, MountArgs};
 
 #[test]
+fn linux_short_form_defaults_to_read_only() {
+    for device in ["sda1", "/dev/sda1", "nvme0n1p1", "LABEL=VIBRA"] {
+        assert_eq!(
+            parse(&[device, "/mnt/"]),
+            Some(MountArgs {
+                path: "/mnt/",
+                fs_type: "auto",
+                device: Some(device.strip_prefix("/dev/").unwrap_or(device)),
+                write: false,
+            })
+        );
+        assert!(parse(&[device, "/mnt/", "rw"]).unwrap().write);
+    }
+    assert!(parse(&["/tmp/file", "/mnt/"]).is_none());
+}
+
+#[test]
 fn linux_rw_is_a_mode_not_a_type() {
     for dev in ["/dev/sdb1", "sdb1"] {
         for mode in ["", " ro", " rw"] {

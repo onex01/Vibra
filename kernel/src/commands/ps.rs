@@ -2,13 +2,21 @@ use super::CmdResult;
 use crate::framebuffer::{Console, COLOR_CYAN, COLOR_GREEN, COLOR_YELLOW, COLOR_WHITE};
 
 pub fn run(_args: &[&str], console: &mut Console) -> CmdResult {
-    let tasks = crate::task::list_tasks();
-    let (ticks, ctx_sw, _count) = crate::task::stats();
+    let snapshot = match crate::task::snapshot() {
+        Ok(snapshot) => snapshot,
+        Err(_) => {
+            console.print("ps: scheduler snapshot unavailable\n");
+            return CmdResult::Ok;
+        }
+    };
+    let tasks = &snapshot.tasks;
+    let (ticks, ctx_sw) = (snapshot.tick_count, snapshot.switches);
 
     console.print_colored("  PID  STATE     TIME    NAME\n", COLOR_CYAN);
     console.print_colored("────── ───────── ─────── ─────────────────────\n", COLOR_CYAN);
 
-    for (id, name, state) in &tasks {
+    for task in tasks {
+        let (id, name, state) = (&task.id, &task.name, task.state.as_str());
         // PID
         if *id < 10 {
             console.print("  ");
@@ -19,7 +27,7 @@ pub fn run(_args: &[&str], console: &mut Console) -> CmdResult {
         console.print("  ");
 
         // State
-        match *state {
+        match state {
             "Running" => console.print_colored(state, COLOR_GREEN),
             "Ready" => console.print_colored(state, COLOR_YELLOW),
             _ => console.print_colored(state, COLOR_WHITE),

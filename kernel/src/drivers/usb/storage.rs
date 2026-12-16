@@ -83,8 +83,10 @@ impl DiskInfo {
         match outcome {
             None => String::from("not tested"),
             Some(FlushOutcome::Complete) => String::from("OK"),
-            Some(FlushOutcome::CheckCondition(Ok((key, asc, ascq)))) =>
-                alloc::format!("CHECK CONDITION {key:02x}/{asc:02x}/{ascq:02x} (key/ASC/ASCQ)"),
+            Some(FlushOutcome::Rejected(asc)) =>
+                alloc::format!("CHECK CONDITION 05/{asc:02x}/00 (key/ASC/ASCQ); barrier rejected, read-only until reconnect"),
+            Some(FlushOutcome::CheckCondition(Ok(sense))) =>
+                alloc::format!("CHECK CONDITION {sense}"),
             Some(FlushOutcome::CheckCondition(Err(error))) =>
                 alloc::format!("CHECK CONDITION; REQUEST SENSE failed ({error:?})"),
             Some(FlushOutcome::Bot(error)) => alloc::format!("BOT failed ({error:?})"),
@@ -199,12 +201,25 @@ impl UsbDisk {
                 }
                 Err(BotError::CheckCondition) => {
                     let sense = self.request_sense();
-                    if flush { *self.last_flush.lock() = Some(FlushOutcome::CheckCondition(sense)); }
+                    // Latch only a CURRENT, explicit rejection of our fixed
+                    // whole-LUN CDB. This never turns a failure into success.
+                    let rejected = match sense {
+                        Ok(Sense { codes: (0x05, asc @ (0x20 | 0x24), 0), deferred: false }) if flush => Some(asc),
+                        _ => None,
+                    };
+                    if flush {
+                        *self.last_flush.lock() = Some(rejected.map_or(
+                            FlushOutcome::CheckCondition(sense), FlushOutcome::Rejected));
+                    }
+                    let detail = match sense {
+                        Ok(sense) => alloc::format!("{sense}"),
+                        Err(error) => alloc::format!("REQUEST SENSE failed ({error:?})"),
+                    };
                     println!(
-                        "[USB-STORAGE] {:?} ctrl{} slot{}: SCSI {:#04x} CHECK CONDITION, sense (key, ASC, ASCQ)={:02x?}, CDB={:02x?}",
-                        self.host, self.controller, self.slot, cdb[0], sense.as_ref().ok(), cdb
+                        "[USB-STORAGE] {:?} ctrl{} slot{} connection {}: SCSI {:#04x} CHECK CONDITION, {}, CDB={:02x?}",
+                        self.host, self.controller, self.slot, self.connection, cdb[0], detail, cdb
                     );
-                    if !probing && matches!(sense, Ok((0x06, _, _) | (0x02, 0x3a, _)) | Err(_)) {
+                    if !probing && matches!(sense, Ok(Sense { codes: (0x06, _, _) | (0x02, 0x3a, _), .. }) | Err(_)) {
                         // Includes 06/28/00 (medium may have changed). If
                         // sense is unavailable, the old geometry is not safe
                         // either. Every open on this connection shares this
@@ -212,10 +227,11 @@ impl UsbDisk {
                         self.quarantine();
                         return Err(FsError::IoError);
                     }
-                    if mutating && matches!(sense, Ok((0x07, 0x27, _))) {
+                    if mutating && matches!(sense, Ok(Sense { codes: (0x07, 0x27, _), deferred: false })) {
                         return Err(FsError::ReadOnly);
                     }
-                    if mutating || attempt >= MAX_ATTEMPTS || !matches!(sense, Ok((0x02 | 0x06, _, _))) {
+                    if let Some(asc) = rejected { return Err(FsError::UsbCacheRejected(asc)); }
+                    if mutating || attempt >= MAX_ATTEMPTS || !matches!(sense, Ok(Sense { codes: (0x02 | 0x06, _, _), deferred: false })) {
                         return Err(FsError::IoError);
                     }
                     crate::timer::sleep_ms(50 * attempt as u64);
@@ -236,13 +252,18 @@ impl UsbDisk {
                     let ambiguous = !probing && !matches!(error,
                         BotError::Transport(UsbError::NoDevice | UsbError::NoMemory | UsbError::Unsupported));
                     if ambiguous { self.quarantine(); }
-                    if reset_done || attempt >= MAX_ATTEMPTS || matches!(error,
+                    if reset_done || attempt >= MAX_ATTEMPTS {
+                        self.quarantine();
+                        return Err(FsError::IoError);
+                    }
+                    if matches!(error,
                         BotError::Transport(UsbError::NoDevice | UsbError::NoMemory | UsbError::Unsupported))
                     {
                         return Err(FsError::IoError);
                     }
                     reset_done = true;
                     if let Err(error) = super::resolve_stall(self.host, self.controller, self.slot, self.connection) {
+                        self.quarantine();
                         println!("[USB-STORAGE] {:?} ctrl{} slot{}: BOT reset failed ({:?})",
                             self.host, self.controller, self.slot, error);
                         return Err(FsError::IoError);
@@ -284,12 +305,20 @@ impl UsbDisk {
         Ok(start)
     }
 
+    fn check_cache_rejection(&self) -> Result<(), FsError> {
+        if !self.media_valid.load(Ordering::Acquire) { return Err(FsError::IoError); }
+        match *self.last_flush.lock() {
+            Some(FlushOutcome::Rejected(asc)) => Err(FsError::UsbCacheRejected(asc)),
+            _ => Ok(()),
+        }
+    }
+
     fn log_bot_error(&self, opcode: u8, error: BotError) {
         println!("[USB-STORAGE] {:?} ctrl{} slot{}: BOT {:#04x} failed ({:?})",
             self.host, self.controller, self.slot, opcode, error);
     }
 
-    fn request_sense(&mut self) -> Result<(u8, u8, u8), BotError> {
+    fn request_sense(&mut self) -> Result<Sense, BotError> {
         let mut sense = [0u8; 18];
         match self.bot(&[0x03, 0, 0, 0, 18, 0], Some(&mut sense), true) {
             Ok(n) => parse_sense(&sense[..n]).ok_or(BotError::Protocol),
@@ -300,8 +329,12 @@ impl UsbDisk {
                     return Err(error);
                 }
                 // Restore BOT synchronization if REQUEST SENSE itself broke its transport.
-                if !matches!(error, BotError::CheckCondition | BotError::Transport(UsbError::NoDevice)) {
-                    let _ = super::resolve_stall(self.host, self.controller, self.slot, self.connection);
+                if !matches!(error, BotError::CheckCondition | BotError::Transport(UsbError::NoDevice | UsbError::NoMemory | UsbError::Unsupported)) {
+                    if let Err(reset) = super::resolve_stall(self.host, self.controller, self.slot, self.connection) {
+                        self.quarantine();
+                        println!("[USB-STORAGE] {:?} ctrl{} slot{}: BOT reset after REQUEST SENSE failed ({reset:?})",
+                            self.host, self.controller, self.slot);
+                    }
                 }
                 Err(error)
             }
@@ -355,7 +388,8 @@ enum BotError {
 #[derive(Clone, Copy, Debug)]
 enum FlushOutcome {
     Complete,
-    CheckCondition(Result<(u8, u8, u8), BotError>),
+    Rejected(u8),
+    CheckCondition(Result<Sense, BotError>),
     Bot(BotError),
 }
 
@@ -375,12 +409,29 @@ fn check_csw(csw: &[u8], tag: u32, expected: usize, transferred: usize, allow_sh
     }
 }
 
-fn parse_sense(data: &[u8]) -> Option<(u8, u8, u8)> {
-    match data.first()? & 0x7f {
-        0x70 | 0x71 if data.len() >= 14 && data[7] >= 6 => Some((data[2] & 0x0f, data[12], data[13])),
-        0x72 | 0x73 if data.len() >= 4 => Some((data[1] & 0x0f, data[2], data[3])),
-        _ => None,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Sense {
+    codes: (u8, u8, u8),
+    deferred: bool,
+}
+
+impl core::fmt::Display for Sense {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let (key, asc, ascq) = self.codes;
+        write!(f, "{key:02x}/{asc:02x}/{ascq:02x} (key/ASC/ASCQ){}", if self.deferred { " deferred" } else { "" })
     }
+}
+
+fn parse_sense(data: &[u8]) -> Option<Sense> {
+    let response = data.first()? & 0x7f;
+    let codes = match response {
+        0x70 | 0x71 if data.len() >= 14 && data[7] >= 6 => (data[2] & 0x0f, data[12], data[13]),
+        0x72 | 0x73 if data.len() >= 4 => (data[1] & 0x0f, data[2], data[3]),
+        _ => return None,
+    };
+    // Keep deferred sense in diagnostics, but never classify it as a
+    // current CDB rejection (or current write protection).
+    Some(Sense { codes, deferred: matches!(response, 0x71 | 0x73) })
 }
 
 impl From<UsbError> for FsError {
@@ -395,6 +446,7 @@ impl DiskIo for UsbDisk {
     fn flush(&mut self) -> Result<(), FsError> {
         // LBA and count zero mean the whole LUN. In particular, a previous
         // WRITE(10) may have reached the device even if its cache sync failed.
+        self.check_cache_rejection()?;
         self.execute(&read10_cdb(SYNCHRONIZE_CACHE, 0, 0), None, false)
     }
     fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), FsError> {
@@ -417,6 +469,7 @@ impl DiskIo for UsbDisk {
         if buf.is_empty() {
             return Ok(());
         }
+        self.check_cache_rejection()?;
 
         let mut done = 0usize;
         while done < buf.len() {
@@ -611,21 +664,17 @@ mod tests {
             model.attention_on = Some(0x35);
             model.sense = Some([5, asc, 0]);
         });
-        fail_cache(0x20); // Invalid operation code
-        assert!(disk.write(2, &[42; 512]).is_ok());
-        assert!(matches!(disk.flush(), Err(FsError::IoError)));
         fail_cache(0x24); // Invalid field in the CDB, even for whole LUN
-        assert!(matches!(disk.flush(), Err(FsError::IoError)));
-        fail_cache(0x24);
-        assert!(matches!(info.open().flush(), Err(FsError::IoError)));
+        assert!(disk.write(2, &[42; 512]).is_ok());
+        assert!(matches!(disk.flush(), Err(FsError::UsbCacheRejected(0x24))));
+        assert!(matches!(info.open().flush(), Err(FsError::UsbCacheRejected(0x24))));
         assert!(info.is_live());
         assert!(!disk.is_unavailable_usb());
-        assert!(disk.flush().is_ok());
         BOT.with(|state| {
             let state = state.borrow();
             let model = state.as_ref().unwrap();
-            assert_eq!(model.commands, [0, 0x12, 0x25, 0x2a, 0x35, 3, 0x35, 3, 0x35, 3, 0x35]);
-            assert_eq!(model.cache_commands, [[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0]; 4]);
+            assert_eq!(model.commands, [0, 0x12, 0x25, 0x2a, 0x35, 3]);
+            assert_eq!(model.cache_commands, [[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0]]);
         });
     }
 
@@ -639,16 +688,68 @@ mod tests {
             let model = state.as_mut().unwrap();
             model.attention_on = Some(SYNCHRONIZE_CACHE);
             model.sense = Some([5, 0x24, 0]);
+            model.deferred_sense = true;
         });
         assert!(matches!(info.open().flush(), Err(FsError::IoError)));
-        assert_eq!(info.flush_status(), "CHECK CONDITION 05/24/00 (key/ASC/ASCQ)");
+        assert_eq!(info.flush_status(), "CHECK CONDITION 05/24/00 (key/ASC/ASCQ) deferred");
         assert!(disk.read(0, &mut [0; 512]).is_ok());
-        assert_eq!(info.flush_status(), "CHECK CONDITION 05/24/00 (key/ASC/ASCQ)");
+        assert_eq!(info.flush_status(), "CHECK CONDITION 05/24/00 (key/ASC/ASCQ) deferred");
         assert!(disk.flush().is_ok());
         assert_eq!(info.flush_status(), "OK");
         BOT.with(|state| state.borrow_mut().as_mut().unwrap().no_memory_stage = Some(0));
         assert!(disk.flush().is_err());
         assert_eq!(info.flush_status(), "BOT failed (Transport(NoMemory))");
+    }
+
+    #[test]
+    fn rejected_whole_lun_flush_is_not_resent_across_windows_or_inherited_on_replug() {
+        use crate::drivers::usb::BOT;
+        for asc in [0x20, 0x24] {
+            let (mut old, info) = UsbDisk::new(&transport(127, None)).unwrap();
+            BOT.with(|state| {
+                let mut state = state.borrow_mut();
+                let model = state.as_mut().unwrap();
+                model.attention_on = Some(SYNCHRONIZE_CACHE);
+                model.sense = Some([5, asc, 0]);
+            });
+            let error = info.open().flush().unwrap_err();
+            assert_eq!(error, FsError::UsbCacheRejected(asc));
+            assert!(info.flush_status().contains("barrier rejected, read-only until reconnect"));
+            assert_eq!(error, old.flush().unwrap_err());
+            assert_eq!(error, info.open().write(2, &[1; 512]).unwrap_err());
+            assert!(info.open().read(2, &mut [0; 512]).is_ok());
+            BOT.with(|state| assert_eq!(state.borrow().as_ref().unwrap().commands,
+                [0, 0x12, 0x25, SYNCHRONIZE_CACHE, 3, 0x28]));
+
+            // Same host, controller and slot, but no inherited cache policy.
+            let mut replacement = transport(127, None);
+            replacement.connection += 1;
+            let (mut new, new_info) = UsbDisk::new(&replacement).unwrap();
+            assert_eq!(new_info.flush_status(), "not tested");
+            assert!(new.flush().is_ok());
+            assert!(old.flush().is_err());
+            BOT.with(|state| assert_eq!(state.borrow().as_ref().unwrap().commands,
+                [0, 0x12, 0x25, SYNCHRONIZE_CACHE]));
+        }
+    }
+
+    #[test]
+    fn failed_bot_reset_during_discovery_prevents_reprobe_of_same_connection() {
+        use crate::drivers::usb::BOT;
+        for (connection, opcode) in [(91, 0x25), (92, 0x03)] {
+            let mut device = transport(127, (opcode == 0x03).then_some(0));
+            device.connection = connection;
+            BOT.with(|state| {
+                let mut state = state.borrow_mut();
+                let model = state.as_mut().unwrap();
+                model.timeout_on_csw = Some(opcode);
+                model.fail_reset = true;
+            });
+            assert!(UsbDisk::new(&device).is_err());
+            assert!(FAILED_PROBES.lock().contains(&connection));
+            FAILED_PROBES.lock().retain(|id| *id != connection);
+            BOT.with(|state| assert_eq!(state.borrow().as_ref().unwrap().resets, 1));
+        }
     }
 
     #[test]
@@ -727,8 +828,9 @@ mod tests {
         fixed[2] = 0x86;
         fixed[7] = 10;
         fixed[12..14].copy_from_slice(&[0x29, 1]);
-        assert_eq!(parse_sense(&fixed), Some((6, 0x29, 1)));
-        assert_eq!(parse_sense(&[0x72, 2, 4, 1]), Some((2, 4, 1)));
+        assert_eq!(parse_sense(&fixed), Some(Sense { codes: (6, 0x29, 1), deferred: false }));
+        assert_eq!(parse_sense(&[0x72, 2, 4, 1]), Some(Sense { codes: (2, 4, 1), deferred: false }));
+        assert_eq!(parse_sense(&[0x73, 5, 0x24, 0]), Some(Sense { codes: (5, 0x24, 0), deferred: true }));
         assert_eq!(parse_sense(&fixed[..13]), None);
         assert_eq!(parse_sense(&[0x74, 2, 4, 1]), None);
     }

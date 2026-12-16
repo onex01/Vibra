@@ -45,6 +45,9 @@ pub mod umount;
 pub mod sync;
 pub mod disks;
 
+use alloc::vec::Vec;
+use spin::Mutex;
+
 use crate::framebuffer::Console;
 
 /// Результат выполнения команды
@@ -111,31 +114,83 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "kill",    help: "terminate process by PID",    func: kill::run },
 ];
 
-use alloc::vec::Vec;
-use spin::Mutex;
+// Built-ins are the immutable first part of the registry. Fail the build if
+// two entries would publish the same name with different lookup precedence.
+const _: () = {
+    let mut i = 0;
+    while i < COMMANDS.len() {
+        let mut j = i + 1;
+        while j < COMMANDS.len() {
+            assert!(
+                !same_name(COMMANDS[i].name, COMMANDS[j].name),
+                "duplicate built-in shell command name"
+            );
+            j += 1;
+        }
+        i += 1;
+    }
+};
 
-/// Динамический реестр команд (позволяет vibra добавлять свои команды)
-pub static EXTRA_COMMANDS: Mutex<Vec<Command>> = Mutex::new(Vec::new());
+const fn same_name(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
 
-/// Добавить команду из внешнего crate (vibra OS)
-pub fn register_command(cmd: Command) {
-    EXTRA_COMMANDS.lock().push(cmd);
+// Only register_command may mutate this list.
+static EXTRA_COMMANDS: Mutex<Vec<Command>> = Mutex::new(Vec::new());
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RegistrationResult {
+    Registered,
+    DuplicateBuiltin,
+    DuplicateExtra,
+}
+
+/// Add an external command by its exact, case-sensitive name.
+/// On collision the existing handler and help remain unchanged. Legacy
+/// callers that use registration as a statement may ignore the outcome.
+pub fn register_command(cmd: Command) -> RegistrationResult {
+    if find_builtin(cmd.name).is_some() {
+        return RegistrationResult::DuplicateBuiltin;
+    }
+
+    let mut extra = EXTRA_COMMANDS.lock();
+    if extra.iter().any(|existing| existing.name == cmd.name) {
+        return RegistrationResult::DuplicateExtra;
+    }
+    extra.push(cmd);
+    RegistrationResult::Registered
+}
+
+fn find_builtin(name: &str) -> Option<Command> {
+    COMMANDS.iter().find(|cmd| cmd.name == name).copied()
 }
 
 pub fn find_command(name: &str) -> Option<Command> {
-    if let Some(cmd) = COMMANDS.iter().find(|c| c.name == name) {
-        return Some(*cmd);
-    }
-    let extra = EXTRA_COMMANDS.lock();
-    extra.iter().find(|c| c.name == name).copied()
+    find_builtin(name).or_else(|| {
+        let extra = EXTRA_COMMANDS.lock();
+        extra.iter().find(|cmd| cmd.name == name).copied()
+    })
+}
+
+/// Enumerate the registry in display order without holding the lock while
+/// the consumer iterates (help can print to the console).
+fn all_commands() -> impl Iterator<Item = Command> {
+    let extra = EXTRA_COMMANDS.lock().clone();
+    COMMANDS.iter().copied().chain(extra)
 }
 
 /// Для tab-completion: список всех имен команд
-pub fn command_names() -> alloc::vec::Vec<&'static str> {
-    let mut names: Vec<&str> = COMMANDS.iter().map(|c| c.name).collect();
-    let extra = EXTRA_COMMANDS.lock();
-    for cmd in extra.iter() {
-        names.push(cmd.name);
-    }
-    names
+pub fn command_names() -> Vec<&'static str> {
+    all_commands().map(|cmd| cmd.name).collect()
 }

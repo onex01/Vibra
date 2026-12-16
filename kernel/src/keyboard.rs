@@ -11,10 +11,10 @@
 //   * Никакого `println!` из ISR: serial/framebuffer используют spin-локи,
 //     и печать из прерывания вешает машину, если лок уже взят основным кодом.
 
-use crate::println;
+use crate::{input, println};
 use spin::Mutex;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
     Char(char),
     Enter,
@@ -39,6 +39,8 @@ pub enum Key {
     /// Ctrl+стрелка: переход по словам (в shell — по словам строки).
     WordLeft,
     WordRight,
+    /// Function key number (1–12).
+    F(u8),
     Unknown,
 }
 
@@ -56,21 +58,39 @@ const KBD_ERROR: u8 = 0x00;
 
 const QUEUE_LEN: usize = 64;
 const IO_SPIN_LIMIT: u32 = 200_000;
+const BACKSPACE_DELAY_MS: u64 = 400;
+const BACKSPACE_PERIOD_MS: u64 = 50;
+
+const LEFT_SHIFT: u8 = 1 << 0;
+const RIGHT_SHIFT: u8 = 1 << 1;
+const LEFT_CTRL: u8 = 1 << 2;
+const RIGHT_CTRL: u8 = 1 << 3;
+const LEFT_ALT: u8 = 1 << 4;
+const RIGHT_ALT: u8 = 1 << 5;
+const CAPS_KEY: u8 = 1 << 6;
+
+struct Ps2Event {
+    key: Key,
+    modifiers: input::KeyModifiers,
+    pressed: bool,
+}
 
 struct KeyboardState {
     queue: [u8; QUEUE_LEN],
     head: usize,
     tail: usize,
 
-    shift: bool,
-    ctrl: bool,
-    alt: bool,
+    held_modifiers: u8,
     caps: bool,
+    backspace_down: bool,
+    backspace_deadline: Option<u64>,
 
     /// Префикс E0 (расширенная клавиша).
     extended: bool,
     /// Префикс F0 (release в Scan Code Set 2).
     release: bool,
+    /// Остаток многобайтной E1-последовательности Pause.
+    pause_bytes: u8,
     /// true — контроллер отдаёт Scan Code Set 2 без трансляции в Set 1.
     scan_set2: bool,
 
@@ -86,12 +106,13 @@ impl KeyboardState {
             queue: [0; QUEUE_LEN],
             head: 0,
             tail: 0,
-            shift: false,
-            ctrl: false,
-            alt: false,
+            held_modifiers: 0,
             caps: false,
+            backspace_down: false,
+            backspace_deadline: None,
             extended: false,
             release: false,
+            pause_bytes: 0,
             scan_set2: false,
             present: false,
             config: 0,
@@ -106,13 +127,29 @@ impl KeyboardState {
             self.queue[self.head] = scancode;
             self.head = next;
         } else {
-            // Переполнение очереди: потерянный байт вполне может быть break-кодом
-            // модификатора. Если его не учесть, Shift останется «зажатым» и весь
-            // дальнейший ввод уйдёт в верхний регистр — сбрасываем модификаторы.
-            self.dropped = self.dropped.wrapping_add(1);
-            self.shift = false;
-            self.ctrl = false;
-            self.alt = false;
+            // У очереди больше нет надёжной границы пакета: старый make может
+            // вновь «зажать» клавишу, если парный break оказался потерян.
+            self.dropped = self.dropped.wrapping_add(self.queued() as u64 + 1);
+            self.tail = self.head;
+            self.reset_stream();
+        }
+    }
+
+    fn reset_stream(&mut self) {
+        self.held_modifiers = 0;
+        self.backspace_down = false;
+        self.backspace_deadline = None;
+        self.extended = false;
+        self.release = false;
+        self.pause_bytes = 0;
+    }
+
+    fn modifiers(&self) -> input::KeyModifiers {
+        input::KeyModifiers {
+            shift: self.held_modifiers & (LEFT_SHIFT | RIGHT_SHIFT) != 0,
+            ctrl: self.held_modifiers & (LEFT_CTRL | RIGHT_CTRL) != 0,
+            alt: self.held_modifiers & (LEFT_ALT | RIGHT_ALT) != 0,
+            caps_lock: self.caps,
         }
     }
 
@@ -134,176 +171,159 @@ impl KeyboardState {
         }
     }
 
-    /// Достаёт следующий осмысленный `Key`, пропуская служебные байты.
-    fn next_key(&mut self) -> Option<Key> {
+    /// Достаёт следующее событие, сохраняя состояние между опросами.
+    fn next_event(&mut self, now: u64) -> Option<Ps2Event> {
         loop {
             let sc = self.pop_scancode()?;
             match sc {
-                KBD_ACK | KBD_RESEND | KBD_ECHO | KBD_OVERRUN | KBD_ERROR => continue,
+                KBD_ACK | KBD_RESEND | KBD_ECHO => continue,
+                KBD_OVERRUN | KBD_ERROR => {
+                    self.reset_stream();
+                    continue;
+                }
                 // 0xAA — это и «self-test passed» (set 2), и break-код левого
-                // Shift в set 1. Отбрасывать его можно только в set 2: в set 1
-                // каждое отпускание Shift пропадало, и модификатор «залипал»
-                // навсегда (`help` после заглавной буквы набирался как HELP).
-                KBD_SELF_TEST_OK if self.scan_set2 => continue,
+                // Shift в set 1.
+                KBD_SELF_TEST_OK if self.scan_set2 => {
+                    self.reset_stream();
+                    self.caps = false;
+                    continue;
+                }
                 _ => {}
             }
 
-            let decoded = if self.scan_set2 {
-                self.decode_set2(sc)
+            if self.pause_bytes != 0 {
+                self.pause_bytes -= 1;
+                continue;
+            }
+            if sc == 0xE1 {
+                self.pause_bytes = if self.scan_set2 { 7 } else { 5 };
+                self.extended = false;
+                self.release = false;
+                continue;
+            }
+            if sc == 0xE0 {
+                self.extended = true;
+                continue;
+            }
+            if self.scan_set2 && sc == 0xF0 {
+                self.release = true;
+                continue;
+            }
+
+            let extended = core::mem::take(&mut self.extended);
+            let (code, released) = if self.scan_set2 {
+                (sc, core::mem::take(&mut self.release))
             } else {
-                self.decode_set1(sc)
+                (sc & 0x7F, sc & 0x80 != 0)
             };
-            if let Some(key) = decoded {
-                return Some(key);
+            if self.update_modifier(code, extended, released) {
+                continue;
             }
-        }
-    }
 
-    fn decode_set1(&mut self, sc: u8) -> Option<Key> {
-        if sc == 0xE0 {
-            self.extended = true;
-            return None;
-        }
-
-        let released = sc & 0x80 != 0;
-        let code = sc & 0x7F;
-
-        if self.extended {
-            self.extended = false;
-            if released {
-                return None;
-            }
-            return match code {
-                0x4B => Some(if self.ctrl { Key::WordLeft } else { Key::Left }),
-                0x4D => Some(if self.ctrl { Key::WordRight } else { Key::Right }),
-                0x48 => Some(Key::Up),
-                0x50 => Some(Key::Down),
-                0x47 => Some(Key::Home),
-                0x4F => Some(Key::End),
-                0x49 => Some(Key::PageUp),
-                0x51 => Some(Key::PageDown),
-                0x52 => Some(Key::Insert),
-                0x53 => Some(Key::Delete),
-                0x1C => Some(Key::Enter), // keypad Enter
-                _ => None,
+            let modifiers = self.modifiers();
+            let Some(key) = self.decode_key(code, extended, modifiers) else {
+                continue;
             };
-        }
-
-        match code {
-            0x2A | 0x36 => {
-                self.shift = !released;
-                return None;
-            }
-            0x1D => {
-                self.ctrl = !released;
-                return None;
-            }
-            0x38 => {
-                self.alt = !released;
-                return None;
-            }
-            0x3A => {
-                if !released {
-                    self.caps = !self.caps;
+            if key == Key::Backspace {
+                let pressed = !released;
+                if pressed == self.backspace_down {
+                    // Повторные аппаратные make и лишние break не создают событий.
+                    continue;
                 }
-                return None;
+                self.backspace_down = pressed;
+                self.backspace_deadline =
+                    pressed.then(|| now.saturating_add(BACKSPACE_DELAY_MS));
             }
-            _ => {}
+            if !released && is_cancel_key(key) {
+                self.backspace_deadline = None;
+            }
+            return Some(Ps2Event { key, modifiers, pressed: !released });
         }
-
-        if released {
-            return None;
-        }
-
-        let ch = set1_char(code)?;
-        Some(self.translate(ch))
     }
 
-    fn decode_set2(&mut self, sc: u8) -> Option<Key> {
-        if sc == 0xE0 {
-            self.extended = true;
+    fn take_repeat(&mut self, now: u64) -> Option<Ps2Event> {
+        if self.queued() != 0 || self.extended || self.release || self.pause_bytes != 0 {
             return None;
         }
-        if sc == 0xF0 {
-            self.release = true;
+        if now < self.backspace_deadline? {
             return None;
         }
+        // Не накапливаем пропущенные повторы при долгой паузе между опросами.
+        self.backspace_deadline = Some(now.saturating_add(BACKSPACE_PERIOD_MS));
+        Some(Ps2Event { key: Key::Backspace, modifiers: self.modifiers(), pressed: true })
+    }
 
-        let released = self.release;
-        self.release = false;
-
-        if self.extended {
-            self.extended = false;
-            if released {
-                return None;
+    fn update_modifier(&mut self, code: u8, extended: bool, released: bool) -> bool {
+        let bit = match (self.scan_set2, extended, code) {
+            (false, false, 0x2A) | (true, false, 0x12) => LEFT_SHIFT,
+            (false, false, 0x36) | (true, false, 0x59) => RIGHT_SHIFT,
+            (false, false, 0x1D) | (true, false, 0x14) => LEFT_CTRL,
+            (false, true, 0x1D) | (true, true, 0x14) => RIGHT_CTRL,
+            (false, false, 0x38) | (true, false, 0x11) => LEFT_ALT,
+            (false, true, 0x38) | (true, true, 0x11) => RIGHT_ALT,
+            (false, false, 0x3A) | (true, false, 0x58) => CAPS_KEY,
+            _ => return false,
+        };
+        if released {
+            self.held_modifiers &= !bit;
+        } else {
+            if bit == CAPS_KEY && self.held_modifiers & CAPS_KEY == 0 {
+                self.caps = !self.caps;
             }
-            return match sc {
-                0x6B => Some(if self.ctrl { Key::WordLeft } else { Key::Left }),
-                0x74 => Some(if self.ctrl { Key::WordRight } else { Key::Right }),
-                0x75 => Some(Key::Up),
-                0x72 => Some(Key::Down),
-                0x6C => Some(Key::Home),
-                0x69 => Some(Key::End),
-                0x7D => Some(Key::PageUp),
-                0x7A => Some(Key::PageDown),
-                0x70 => Some(Key::Insert),
-                0x71 => Some(Key::Delete),
-                0x5A => Some(Key::Enter), // keypad Enter
+            self.held_modifiers |= bit;
+        }
+        true
+    }
+
+    fn decode_key(&self, code: u8, extended: bool, modifiers: input::KeyModifiers) -> Option<Key> {
+        if extended {
+            return Some(match (self.scan_set2, code) {
+                (false, 0x4B) | (true, 0x6B) => if modifiers.ctrl { Key::WordLeft } else { Key::Left },
+                (false, 0x4D) | (true, 0x74) => if modifiers.ctrl { Key::WordRight } else { Key::Right },
+                (false, 0x48) | (true, 0x75) => Key::Up,
+                (false, 0x50) | (true, 0x72) => Key::Down,
+                (false, 0x47) | (true, 0x6C) => Key::Home,
+                (false, 0x4F) | (true, 0x69) => Key::End,
+                (false, 0x49) | (true, 0x7D) => Key::PageUp,
+                (false, 0x51) | (true, 0x7A) => Key::PageDown,
+                (false, 0x52) | (true, 0x70) => Key::Insert,
+                (false, 0x53) | (true, 0x71) => Key::Delete,
+                (false, 0x1C) | (true, 0x5A) => Key::Enter, // keypad Enter
+                _ => return None,
+            });
+        }
+
+        const SET2_FUNCTION_KEYS: [u8; 12] = [
+            0x05, 0x06, 0x04, 0x0C, 0x03, 0x0B, 0x83, 0x0A, 0x01, 0x09, 0x78, 0x07,
+        ];
+        let function = if self.scan_set2 {
+            SET2_FUNCTION_KEYS.iter().position(|&sc| code == sc).map(|i| i as u8 + 1)
+        } else {
+            match code {
+                0x3B..=0x44 => Some(code - 0x3B + 1),
+                0x57..=0x58 => Some(code - 0x57 + 11),
                 _ => None,
-            };
+            }
+        };
+        if let Some(number) = function {
+            return Some(Key::F(number));
         }
 
-        match sc {
-            0x12 | 0x59 => {
-                self.shift = !released;
-                return None;
-            }
-            0x14 => {
-                self.ctrl = !released;
-                return None;
-            }
-            0x11 => {
-                self.alt = !released;
-                return None;
-            }
-            0x58 => {
-                if !released {
-                    self.caps = !self.caps;
-                }
-                return None;
-            }
-            _ => {}
-        }
-
-        if released {
-            return None;
-        }
-
-        let ch = set2_char(sc)?;
-        Some(self.translate(ch))
+        let ch = if self.scan_set2 { set2_char(code)? } else { set1_char(code)? };
+        Some(Self::translate(ch, modifiers))
     }
 
-    fn translate(&self, ch: char) -> Key {
-        // Ctrl+<letter> → управляющий код (Ctrl+C = 0x03, Ctrl+Z = 0x1A).
-        // Ctrl+C сразу поднимает флаг отмены: длинные команды и скрипты
-        // проверяют его в своих циклах.
-        if self.ctrl && ch.is_ascii_alphabetic() {
-            let ctrl = ((ch.to_ascii_lowercase() as u8) - b'a' + 1) as char;
-            // Ctrl+C и Ctrl+Z — отмена текущей команды. Job control в ядре
-            // нет, поэтому Ctrl+Z трактуется как «прервать», а не «в фон».
-            if ctrl == '\x03' || ctrl == '\x1A' {
-                crate::request_cancel();
-            }
-            return Key::Char(ctrl);
+    fn translate(ch: char, modifiers: input::KeyModifiers) -> Key {
+        if modifiers.ctrl && ch.is_ascii_alphabetic() {
+            return Key::Char((ch.to_ascii_lowercase() as u8 - b'a' + 1) as char);
         }
-
         let ch = if ch.is_ascii_alphabetic() {
-            if self.caps ^ self.shift {
+            if modifiers.caps_lock ^ modifiers.shift {
                 ch.to_ascii_uppercase()
             } else {
                 ch.to_ascii_lowercase()
             }
-        } else if self.shift {
+        } else if modifiers.shift {
             shift_symbol(ch)
         } else {
             ch
@@ -315,6 +335,26 @@ impl KeyboardState {
             '\t' => Key::Tab,
             _ => Key::Char(ch),
         }
+    }
+}
+
+fn is_cancel_key(key: Key) -> bool {
+    matches!(key, Key::Char('\x03' | '\x1A'))
+}
+
+impl Ps2Event {
+    fn publish(self) -> Option<Key> {
+        // Ctrl+C/Z оставляют прежний контракт: делают отмену видимой сразу
+        // и возвращают управляющий символ потребителю клавиш.
+        if self.pressed && is_cancel_key(self.key) {
+            crate::request_cancel();
+        }
+        input::fire_key_event_with_modifiers(input::KeyEvent {
+            key: self.key.into(),
+            modifiers: self.modifiers,
+            pressed: self.pressed,
+        });
+        self.pressed.then_some(self.key)
     }
 }
 
@@ -567,15 +607,15 @@ pub fn init() {
 /// Повторная настройка после PIC remap / IDT setup.
 /// Вызывается из `init()` уже с включёнными прерываниями.
 pub fn post_init() {
-    let present = KEYBOARD_STATE.lock().present;
-    if !present {
-        return;
-    }
-
-    unsafe {
-        // На случай, если прошивка оставила IRQ1 замаскированным.
-        crate::interrupts::pic::unmask_irq1();
-
+    let info = crate::interrupts::without_interrupts(|| unsafe {
+        let scan_set2 = {
+            let state = KEYBOARD_STATE.lock();
+            if !state.present {
+                return None;
+            }
+            state.scan_set2
+        };
+        // IRQ1 не должен успеть забрать ACK из порта данных.
         // Включаем scanning ещё раз: некоторые EC сбрасывают его при self-test.
         if !keyboard_command(0xF4) {
             write_command(0xAE);
@@ -585,11 +625,15 @@ pub fn post_init() {
         // Убираем накопившийся мусор, чтобы первая клавиша не «потерялась».
         let flushed = flush();
         let status = inb(PS2_STATUS);
-        let state = KEYBOARD_STATE.lock();
+        // На случай, если прошивка оставила IRQ1 замаскированным.
+        crate::interrupts::pic::unmask_irq1();
+        Some((status, scan_set2, flushed))
+    });
+    if let Some((status, scan_set2, flushed)) = info {
         println!(
             "[KEYBOARD] IRQ1 unmasked, status={:#x}, scan set {}, flushed {} byte(s)",
             status,
-            if state.scan_set2 { 2 } else { 1 },
+            if scan_set2 { 2 } else { 1 },
             flushed
         );
     }
@@ -617,22 +661,16 @@ pub fn handle_interrupt() {
 }
 
 /// Polling fallback: забирает байты из контроллера без участия IRQ1.
-fn drain_controller(state: &mut KeyboardState) -> usize {
-    let mut count = 0;
+fn drain_controller(state: &mut KeyboardState) {
     unsafe {
         for _ in 0..QUEUE_LEN {
             let status = inb(PS2_STATUS);
-            if status == 0xFF || status & 0x01 == 0 {
+            if status == 0xFF || status & 0x01 == 0 || status & 0x20 != 0 {
                 break;
             }
-            let data = inb(PS2_DATA);
-            if status & 0x20 == 0 {
-                state.push_scancode(data);
-            }
-            count += 1;
+            state.push_scancode(inb(PS2_DATA));
         }
     }
-    count
 }
 
 pub fn poll_key() -> Option<Key> {
@@ -640,41 +678,55 @@ pub fn poll_key() -> Option<Key> {
 }
 
 pub(crate) fn poll_fresh_key() -> Option<Key> {
-    // PS/2 опрашивается ПЕРВЫМ: это два чтения портов (микросекунды), и
-    // ввод не должен зависеть от состояния USB. Раньше первым шёл xHCI,
-    // а он может надолго уйти в ожидание события на неотвечающем
-    // устройстве — и клавиатура «умирала» целиком, хотя i8042 в порядке.
-    //
-    // Лок делится с ISR — берём его только с выключенными прерываниями,
-    // иначе IRQ1 во время удержания лока приведёт к дедлоку.
-    let ps2 = crate::interrupts::without_interrupts(|| {
-        // Затем очередь HID (usb) — она хранит уже распарсенные Key
-        {
-            let mut hid_q = HID_QUEUE.lock();
-            if !hid_q.is_empty() {
-                return Some(hid_q.remove(0));
-            }
-        }
+    if let Some(key) = pop_hid().or_else(poll_ps2) {
+        return Some(key);
+    }
 
+    // USB MMIO-ожидания идут с включёнными прерываниями.
+    crate::drivers::usb::xhci::poll_keyboard();
+    crate::drivers::usb::uhci::poll_keyboard();
+    if let Some(key) = pop_hid() {
+        return Some(key);
+    }
+
+    let now = crate::timer::uptime_ms();
+    // Пока USB опрашивался, мог прийти break или Ctrl+C/Z. Не выдаём
+    // синтетическую клавишу перед байтами, уже принятыми контроллером.
+    let repeat = crate::interrupts::without_interrupts(|| {
         let mut state = KEYBOARD_STATE.lock();
         if !state.present {
             return None;
         }
-        // Polling fallback: работает, даже если IRQ1 не доставляется.
         drain_controller(&mut state);
-        state.next_key()
+        state.take_repeat(now)
     });
+    repeat.and_then(Ps2Event::publish)
+}
 
-    if ps2.is_some() {
-        return ps2;
+fn poll_ps2() -> Option<Key> {
+    let now = crate::timer::uptime_ms();
+    for i in 0..QUEUE_LEN {
+        let event = crate::interrupts::without_interrupts(|| {
+            let mut state = KEYBOARD_STATE.lock();
+            if !state.present {
+                return None;
+            }
+            if i == 0 {
+                // Polling fallback: работает и без доставки IRQ1.
+                drain_controller(&mut state);
+            }
+            state.next_event(now)
+        })?;
+        // События отпускания нужны подписчикам, но не legacy Key API.
+        // Обработчики вызываются после снятия лока и восстановления IF.
+        if let Some(key) = event.publish() {
+            return Some(key);
+        }
     }
+    None
+}
 
-    // Только если PS/2 ничего не дал: USB HID. MMIO-ожидания идут уже без
-    // выключенных прерываний.
-    crate::drivers::usb::xhci::poll_keyboard();
-    // UHCI: клавиатуры на USB2-портах (Intel/AMD чипсеты с EHCI-компаньоном).
-    crate::drivers::usb::uhci::poll_keyboard();
-
+fn pop_hid() -> Option<Key> {
     crate::interrupts::without_interrupts(|| {
         let mut hid_q = HID_QUEUE.lock();
         if !hid_q.is_empty() {
@@ -741,13 +793,14 @@ pub fn status() -> KeyboardStatus {
     crate::interrupts::without_interrupts(|| {
         let state = KEYBOARD_STATE.lock();
         let hid_queued = HID_QUEUE.lock().len();
+        let modifiers = state.modifiers();
         KeyboardStatus {
             present: state.present,
             config: state.config,
             scan_set2: state.scan_set2,
-            shift: state.shift,
-            ctrl: state.ctrl,
-            alt: state.alt,
+            shift: modifiers.shift,
+            ctrl: modifiers.ctrl,
+            alt: modifiers.alt,
             irq_count: state.irq_count,
             dropped: state.dropped,
             queued: state.queued(),

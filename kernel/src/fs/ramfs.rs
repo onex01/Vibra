@@ -13,6 +13,10 @@ use alloc::vec::Vec;
 use alloc::boxed::Box;
 use spin::Mutex;
 
+fn file_time() -> u64 {
+    crate::timer::wall_clock().map_or(0, |time| time.unix)
+}
+
 /// Внутреннее представление записи.
 #[derive(Clone)]
 struct RamFsEntry {
@@ -142,7 +146,7 @@ impl PendingWrite for RamWrite {
     fn commit(mut self: Box<Self>) -> Result<(), FsError> {
         let mut inner = self.fs.inner.lock();
         let entries = &mut inner.entries;
-        self.file.modified = crate::timer::uptime_ms();
+        self.file.modified = file_time();
         if let Some(old) = entries.iter_mut().find(|e| e.name == self.file.name) {
             if old.file_type != FileType::File { return Err(FsError::IsADirectory); }
             if !self.replace { return Err(FsError::AlreadyExists); }
@@ -150,6 +154,7 @@ impl PendingWrite for RamWrite {
             *old = self.file;
         } else {
             if !parent_exists(entries, &self.file.name) { return Err(FsError::NotFound); }
+            self.file.created = self.file.modified;
             entries.try_reserve(1).map_err(|_| FsError::DiskFull)?;
             entries.push(self.file);
         }
@@ -269,7 +274,7 @@ impl FileSystem for RamFs {
         let mut inner = self.inner.lock();
         let entry = inner.entries.iter_mut().find(|e| e.name == path).ok_or(FsError::NotFound)?;
         if entry.file_type != FileType::File { return Err(FsError::IsADirectory); }
-        entry.modified = crate::timer::uptime_ms();
+        entry.modified = file_time();
         Ok(())
     }
 

@@ -100,8 +100,8 @@ mod drivers;
 
 mod fs {
     pub mod vfs {
-        #[derive(Debug)]
-        pub enum FsError { IoError, NotSupported, InvalidPath, ReadOnly }
+        #[derive(Debug, PartialEq)]
+        pub enum FsError { IoError, NotSupported, InvalidPath, ReadOnly, UsbCacheRejected(u8) }
     }
     pub mod disk {
         use super::vfs::FsError;

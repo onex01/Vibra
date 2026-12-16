@@ -6,7 +6,7 @@
 use spin::Mutex;
 
 /// Модификаторы клавиатуры
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct KeyModifiers {
     pub shift: bool,
     pub ctrl: bool,
@@ -15,7 +15,7 @@ pub struct KeyModifiers {
 }
 
 /// Событие клавиатуры
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyEvent {
     pub key: Key,
     pub modifiers: KeyModifiers,
@@ -48,6 +48,33 @@ pub enum Key {
     PageDown,
     Insert,
     Unknown(u8),
+}
+
+impl From<crate::keyboard::Key> for Key {
+    fn from(key: crate::keyboard::Key) -> Self {
+        use crate::keyboard::Key as Legacy;
+
+        match key {
+            Legacy::Char('\x1B') => Self::Escape,
+            Legacy::Char(' ') => Self::Space,
+            Legacy::Char(c) => Self::Char(c),
+            Legacy::Enter => Self::Enter,
+            Legacy::Backspace => Self::Backspace,
+            Legacy::Tab => Self::Tab,
+            Legacy::Left | Legacy::WordLeft => Self::ArrowLeft,
+            Legacy::Right | Legacy::WordRight => Self::ArrowRight,
+            Legacy::Up => Self::ArrowUp,
+            Legacy::Down => Self::ArrowDown,
+            Legacy::Insert => Self::Insert,
+            Legacy::Delete => Self::Delete,
+            Legacy::Home => Self::Home,
+            Legacy::End => Self::End,
+            Legacy::PageUp => Self::PageUp,
+            Legacy::PageDown => Self::PageDown,
+            Legacy::F(n) => Self::F(n),
+            Legacy::Unknown => Self::Unknown(0),
+        }
+    }
 }
 
 /// Событие мыши
@@ -88,72 +115,53 @@ pub type InputHandler = fn(&InputEvent);
 struct InputState {
     handlers: [Option<InputHandler>; 16],
     handler_count: usize,
-    modifiers: KeyModifiers,
 }
 
 static INPUT_STATE: Mutex<InputState> = Mutex::new(InputState {
     handlers: [None; 16],
     handler_count: 0,
-    modifiers: KeyModifiers {
-        shift: false,
-        ctrl: false,
-        alt: false,
-        caps_lock: false,
-    },
 });
 
 /// Подписаться на события ввода
 pub fn subscribe(handler: InputHandler) {
-    let mut state = INPUT_STATE.lock();
-    if state.handler_count < 16 {
-        let idx = state.handler_count;
-        state.handlers[idx] = Some(handler);
-        state.handler_count = idx + 1;
-    }
+    crate::interrupts::without_interrupts(|| {
+        let mut state = INPUT_STATE.lock();
+        if state.handler_count < state.handlers.len() {
+            let idx = state.handler_count;
+            state.handlers[idx] = Some(handler);
+            state.handler_count = idx + 1;
+        }
+    });
 }
 
-/// Отправить событие клавиатуры (вызывается из keyboard драйвера)
+/// Отправить событие от источника без снимка модификаторов.
 pub fn fire_key_event(key: Key, pressed: bool) {
-    let mut state = INPUT_STATE.lock();
-
-    // Обновляем модификаторы
-    match key {
-        Key::Char(c) if c == '\x00' => {} // ignore
-        _ => {}
-    }
-
-    let event = InputEvent::Key(KeyEvent {
+    fire_key_event_with_modifiers(KeyEvent {
         key,
-        modifiers: state.modifiers,
+        modifiers: KeyModifiers::default(),
         pressed,
     });
+}
 
-    for i in 0..state.handler_count {
-        if let Some(handler) = state.handlers[i] {
-            handler(&event);
-        }
-    }
+pub(crate) fn fire_key_event_with_modifiers(event: KeyEvent) {
+    dispatch(InputEvent::Key(event));
 }
 
 /// Отправить событие движения мыши
 pub fn fire_mouse_move(dx: i16, dy: i16) {
-    let state = INPUT_STATE.lock();
-    let event = InputEvent::MouseMove(MouseMoveEvent { dx, dy });
-    for i in 0..state.handler_count {
-        if let Some(handler) = state.handlers[i] {
-            handler(&event);
-        }
-    }
+    dispatch(InputEvent::MouseMove(MouseMoveEvent { dx, dy }));
 }
 
 /// Отправить событие клика мыши
 pub fn fire_mouse_click(button: MouseButton, pressed: bool, x: i16, y: i16) {
-    let state = INPUT_STATE.lock();
-    let event = InputEvent::MouseClick(MouseClickEvent { button, pressed, x, y });
-    for i in 0..state.handler_count {
-        if let Some(handler) = state.handlers[i] {
-            handler(&event);
-        }
+    dispatch(InputEvent::MouseClick(MouseClickEvent { button, pressed, x, y }));
+}
+
+fn dispatch(event: InputEvent) {
+    // Колбэк может подписать другой обработчик. Не держим лок при вызове.
+    let handlers = crate::interrupts::without_interrupts(|| INPUT_STATE.lock().handlers);
+    for handler in handlers.into_iter().flatten() {
+        handler(&event);
     }
 }
 

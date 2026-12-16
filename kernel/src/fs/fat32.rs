@@ -950,8 +950,11 @@ impl Fat32Fs {
     /// even another open of the same device (a different Arc) must be RO.
     pub fn new_rw(disk: Box<dyn DiskIo>) -> Result<Self, FsError> {
         let fs = Self::new_writable(disk)?;
-        if fs.label() == LOG_VOLUME_LABEL { return Err(FsError::ReadOnly); }
-        fs.check_write_barrier()?;
+        if fs.label() == LOG_VOLUME_LABEL { return Err(FsError::ReservedLogVolume); }
+        fs.check_write_barrier().map_err(|error| match error {
+            FsError::IoError => FsError::WriteBarrierFailed,
+            error => error,
+        })?;
         Ok(fs)
     }
 
@@ -1737,8 +1740,8 @@ impl FileSystem for Fat32Fs {
             permissions: Permissions::new(perms),
             uid: 0,
             gid: 0,
-            created: 0,
-            modified: 0,
+            created: super::fat_timestamp::decode(slot.entry.creation_date, slot.entry.creation_time, Some(slot.entry.creation_time_tenths)),
+            modified: super::fat_timestamp::decode(slot.entry.write_date, slot.entry.write_time, None),
         })
     }
 }

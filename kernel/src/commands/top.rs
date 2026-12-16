@@ -27,20 +27,23 @@ pub fn run(args: &[&str], console: &mut Console) -> CmdResult {
     let batch = args.iter().any(|a| *a == "-b" || *a == "--batch");
 
     if batch {
-        let before = snapshot_tasks();
+        let Some(before) = snapshot_tasks() else {
+            console.print("top: scheduler snapshot unavailable\n");
+            return CmdResult::Ok;
+        };
         let (load, _) = sample_load(BATCH_SAMPLE_MS, false);
-        let rows = process_rows(&before, BATCH_SAMPLE_MS * 1_000_000);
+        let rows = process_rows(&before);
         draw(console, load, &rows, false);
         return CmdResult::Ok;
     }
 
     loop {
-        let before = snapshot_tasks();
+        let Some(before) = snapshot_tasks() else { continue };
         let (load, quit) = sample_load(SAMPLE_MS, true);
         if quit {
             break;
         }
-        let rows = process_rows(&before, SAMPLE_MS * 1_000_000);
+        let rows = process_rows(&before);
 
         console.clear();
         draw(console, load, &rows, true);
@@ -98,11 +101,8 @@ fn sample_load(duration_ms: u64, poll_keys: bool) -> (u32, bool) {
     (load.min(100) as u32, quit)
 }
 
-fn snapshot_tasks() -> Vec<(u32, u64)> {
-    crate::task::list_tasks_detail()
-        .into_iter()
-        .map(|(pid, _, _, cpu_ns, _)| (pid, cpu_ns))
-        .collect()
+fn snapshot_tasks() -> Option<crate::task::SchedulerSnapshot> {
+    crate::task::snapshot().ok()
 }
 
 struct Row {
@@ -113,20 +113,20 @@ struct Row {
     name: String,
 }
 
-fn process_rows(previous: &[(u32, u64)], elapsed_ns: u64) -> Vec<Row> {
-    let tasks = crate::task::list_tasks_detail();
-    let uptime = crate::timer::uptime_ns().max(1);
-    let elapsed = elapsed_ns.max(1);
+fn process_rows(previous: &crate::task::SchedulerSnapshot) -> Vec<Row> {
+    let Some(current) = snapshot_tasks() else { return Vec::new() };
+    let elapsed = current.sampled_at_ns.saturating_sub(previous.sampled_at_ns).max(1);
     let mut rows = Vec::new();
 
-    for (pid, name, state, cpu_ns, _) in tasks {
-        // Для уже виденных PID считаем дельту за окно измерения. Для новых —
-        // среднее за всё время жизни задачи.
-        let cpu_pct = if let Some((_, prev_cpu)) = previous.iter().find(|(p, _)| *p == pid) {
-            let delta = cpu_ns.saturating_sub(*prev_cpu);
+    for task in current.tasks {
+        let pid = task.id;
+        let cpu_ns = task.cpu_ns;
+        let state = task.state.as_str();
+        let cpu_pct = if let Some(prev) = previous.tasks.iter().find(|p| p.id == pid) {
+            let delta = cpu_ns.saturating_sub(prev.cpu_ns);
             (delta.saturating_mul(100) / elapsed).min(100) as u32
         } else {
-            (cpu_ns.saturating_mul(100) / uptime).min(100) as u32
+            0
         };
 
         rows.push(Row {
@@ -134,7 +134,7 @@ fn process_rows(previous: &[(u32, u64)], elapsed_ns: u64) -> Vec<Row> {
             state,
             cpu_pct,
             cpu_ns,
-            name,
+            name: task.name,
         });
     }
 
@@ -232,7 +232,7 @@ fn draw(console: &mut Console, load: u32, rows: &[Row], interactive: bool) {
         COLOR_DARK_GRAY,
     );
 
-    let max_rows = console.rows().saturating_sub(11).max(1);
+    let max_rows = if interactive { console.rows().saturating_sub(11).max(1) } else { rows.len() };
     for row in rows.iter().take(max_rows) {
         console.print("  ");
         console.print_num(row.pid as usize);

@@ -393,7 +393,7 @@ pub fn transfer_paths(
         })();
         let stop = result.as_ref().is_err_and(|err| err.cleanup.is_some()
             || matches!(err.error, FsError::Cancelled | FsError::IoError | FsError::CleanupFailed
-                | FsError::StagedCleanupFailed | FsError::Busy));
+                | FsError::StagedCleanupFailed | FsError::Busy | FsError::UsbCacheRejected(_)));
         report(source, &dst, result);
         if stop { break; }
     }

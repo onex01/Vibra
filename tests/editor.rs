@@ -17,6 +17,8 @@ pub enum CmdResult {
 }
 
 mod timer {
+    pub struct WallTime { pub unix: u64 }
+    pub fn wall_clock() -> Option<WallTime> { None }
     pub struct Clock {
         pub rtc: Option<Rtc>,
     }

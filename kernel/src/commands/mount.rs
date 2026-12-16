@@ -70,6 +70,7 @@ pub fn run(args: &[&str], console: &mut Console) -> CmdResult {
         console.print("  mount <path> iso9660 <disk_id|name>  - mount ISO9660 (read-only)\n");
         console.print("  mount <path> ramfs                   - mount RAMFS\n");
         console.print("  mount /dev/sdX1 /mnt [rw]            - Linux-style alias\n");
+        console.print("  mount sda1 /mnt/ [rw]                - auto-detect, read-only by default\n");
         console.print("  mount /mnt auto LABEL=VIBRALOG       - by volume label\n");
         console.print("\n");
         console.print_colored(

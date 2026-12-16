@@ -299,13 +299,15 @@ pub fn diag_usb(console: &mut Console) {
     if disks.is_empty() {
         console.print("  none\n");
     }
+    let devices = crate::drivers::usb::storage_devices();
     for disk in &disks {
         // Ищем запись контроллера по (host, controller, slot): на xHCI и
         // EHCI номера слотов/адресов могут совпадать.
-        let info = crate::drivers::usb::storage_devices()
-            .into_iter()
+        let info = devices.iter()
             .find(|d| d.host == disk.host && d.controller == disk.controller
                 && d.slot == disk.slot && d.connection == disk.connection);
+        let name = crate::fs::get_disk_manager().lock().usb_disk_name(disk.connection)
+            .map(alloc::string::String::from);
         console.print(&format!(
             "  {:?} ctrl{} slot{}: {} {} ({} MiB, {} sectors, {} sec/cmd, {} speed, burst {})\n",
             disk.host,
@@ -319,6 +321,9 @@ pub fn diag_usb(console: &mut Console) {
             crate::drivers::usb::xhci::speed_name(info.as_ref().map(|d| d.speed).unwrap_or(0)),
             info.as_ref().map(|d| d.max_burst).unwrap_or(0)
         ));
+        console.print(&format!("    connection {}: {}{}\n", disk.connection,
+            name.as_deref().unwrap_or("not registered"), info.map_or_else(alloc::string::String::new,
+                |d| format!(" (port{}, {:04x}:{:04x})", d.port, d.vendor, d.product))));
         console.print(&format!("    last SYNCHRONIZE CACHE(10): {}\n", disk.flush_status()));
     }
 

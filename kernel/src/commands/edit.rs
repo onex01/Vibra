@@ -23,7 +23,7 @@
 
 use super::CmdResult;
 use crate::framebuffer::{Console, COLOR_CYAN, COLOR_DARK_GRAY, COLOR_RED, COLOR_YELLOW};
-use crate::fs::{self, FileType, FsError};
+use crate::fs::{self, FileType, FsError, Permissions};
 use crate::keyboard::{self, Key};
 use alloc::format;
 use alloc::string::String;
@@ -121,10 +121,55 @@ fn read_text(path: &str, size: usize) -> Result<String, String> {
     Ok(text)
 }
 
+enum WriteAccess {
+    Unknown,
+    Saved,
+    ReadOnly(FsError),
+    DeniedOnSave,
+}
+
+impl WriteAccess {
+    /// Не открываем файл на запись для проверки и не считаем наличие бита
+    /// записи гарантией: VFS и драйвер проверят доступ при сохранении.
+    fn check(path: &str, permissions: Permissions, existing: bool) -> Self {
+        let (handle, local, readonly) = {
+            let mounts = fs::get_vfs_manager().mount_table.lock();
+            let Some((index, local)) = mounts.find_fs(path) else {
+                return Self::Unknown;
+            };
+            let mount = mounts.get(index);
+            (mount.fs.clone(), local, mount.readonly)
+        };
+        if readonly {
+            return Self::ReadOnly(FsError::ReadOnly);
+        }
+        if permissions.to_octal() & 0o222 == 0 {
+            return Self::ReadOnly(FsError::PermissionDenied);
+        }
+        // FAT32 не передаёт атрибут read-only в stat. Его проверка источника
+        // перемещения читает этот атрибут; NotSupported (например, LFN) и
+        // остальные результаты ничего не говорят о возможности сохранения.
+        if existing && handle.with(|fs| fs.check_move_source(&local)) == Err(FsError::ReadOnly) {
+            return Self::ReadOnly(FsError::ReadOnly);
+        }
+        Self::Unknown
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Unknown => "WRITE ACCESS UNKNOWN",
+            Self::Saved => "",
+            Self::ReadOnly(_) => "READ ONLY",
+            Self::DeniedOnSave => "READ ONLY (save denied)",
+        }
+    }
+}
+
 struct Editor {
     path: String,
     /// До первого успешного сохранения допустимо только создание без замены.
     new_file: bool,
+    write_access: WriteAccess,
     text: String,
     /// Начало текста после необязательного UTF-8 BOM.
     start: usize,
@@ -141,8 +186,10 @@ struct Editor {
 
 impl Editor {
     fn open(path: String) -> Result<Self, String> {
-        let (text, new_file) = match fs::vfs_stat(&path) {
-            Ok(meta) if meta.file_type == FileType::File => (read_text(&path, meta.size)?, false),
+        let (text, new_file, permissions) = match fs::vfs_stat(&path) {
+            Ok(meta) if meta.file_type == FileType::File => {
+                (read_text(&path, meta.size)?, false, meta.permissions)
+            }
             Ok(_) => return Err(String::from("not a regular file")),
             Err(FsError::NotFound) => {
                 // NotFound бывает и у промежуточного каталога. Открываем пустой
@@ -155,7 +202,7 @@ impl Editor {
                 if meta.file_type != FileType::Directory {
                     return Err(format!("{}: not a directory", parent));
                 }
-                (String::new(), true)
+                (String::new(), true, meta.permissions)
             }
             Err(e) => return Err(format!("stat failed: {}", e)),
         };
@@ -184,9 +231,11 @@ impl Editor {
         } else {
             0
         };
+        let write_access = WriteAccess::check(&path, permissions, !new_file);
         Ok(Self {
             path,
             new_file,
+            write_access,
             text,
             start,
             newline,
@@ -330,6 +379,10 @@ impl Editor {
     }
 
     fn save(&mut self) {
+        if let WriteAccess::ReadOnly(error) = self.write_access {
+            self.status = format!("save failed: {}", error);
+            return;
+        }
         if !self.new_file && !self.modified {
             self.status = String::from("unchanged");
             return;
@@ -345,10 +398,14 @@ impl Editor {
             // старую цепочку, а скрывать ошибку обслуживания тома нельзя.
             Err(FsError::CleanupFailed) => format!("warning: {}", FsError::CleanupFailed),
             Err(error) => {
+                if matches!(error, FsError::ReadOnly | FsError::PermissionDenied) {
+                    self.write_access = WriteAccess::DeniedOnSave;
+                }
                 self.status = format!("save failed: {}", error);
                 return;
             }
         };
+        self.write_access = WriteAccess::Saved;
         self.new_file = false;
         self.modified = false;
     }
@@ -357,10 +414,9 @@ impl Editor {
 
     /// Высота области текста.
     ///
-    /// У сообщения своя строка: длинный путь не должен скрывать ошибку
-    /// сохранения или запрос подтверждения выхода.
+    /// Путь, доступ на запись и сообщения занимают разные строки.
     fn text_rows(console: &Console) -> usize {
-        console.fb_rows().saturating_sub(2).max(1)
+        console.fb_rows().saturating_sub(3).max(1)
     }
 
     fn draw(&mut self, console: &mut Console) {
@@ -412,11 +468,18 @@ impl Editor {
             col + 1,
             self.path
         );
-        for (row, message, color) in [
-            (rows, info.as_str(), COLOR_CYAN),
-            (rows + 1, self.status.as_str(), COLOR_YELLOW),
-        ] {
-            console.set_cursor_position(0, row);
+        // На низком экране сначала жертвуем строкой с путём.
+        let footer = [
+            (self.status.as_str(), COLOR_YELLOW),
+            (self.write_access.label(), COLOR_YELLOW),
+            (info.as_str(), COLOR_CYAN),
+        ];
+        for (offset, (message, color)) in footer
+            .into_iter()
+            .take(console.fb_rows().saturating_sub(rows))
+            .enumerate()
+        {
+            console.set_cursor_position(0, console.fb_rows() - 1 - offset);
             let end = message
                 .char_indices()
                 .nth(cols)

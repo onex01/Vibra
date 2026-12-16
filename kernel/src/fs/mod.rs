@@ -2,11 +2,14 @@ pub(crate) mod slot;
 mod operations;
 pub use operations::*;
 mod transfer;
+#[allow(dead_code)] // Isolated contract model; backend integration is pending.
+mod write_contract;
 pub use transfer::*;
 pub mod vfs;
 pub mod mount;
 pub mod ramfs;
 pub mod fat32;
+mod fat_timestamp;
 pub mod ext2;
 pub mod ntfs;
 pub mod exfat;

@@ -18,6 +18,9 @@ mod deadline;
 pub mod fs;
 #[path = "../log_policy.rs"]
 mod log_policy;
+#[path = "../../kernel/src/commands/ls.rs"]
+mod ls;
+mod ls_metadata;
 mod memdisk;
 #[path = "../mount_args.rs"]
 mod mount_args;
@@ -30,6 +33,9 @@ mod nvme_protocol;
 mod nvme;
 #[path = "../../kernel/src/drivers/pci_bar.rs"]
 mod pci_bar;
+#[path = "../../kernel/src/timer/rtc.rs"]
+#[allow(dead_code)]
+pub(crate) mod rtc;
 #[path = "../../kernel/src/commands/touch.rs"]
 mod touch;
 #[path = "../../kernel/src/commands/umount.rs"]
@@ -45,6 +51,8 @@ mod framebuffer {
     pub const COLOR_GREEN: u32 = 1;
     pub const COLOR_RED: u32 = 2;
     pub const COLOR_YELLOW: u32 = 3;
+    pub const COLOR_CYAN: u32 = 4;
+    pub const COLOR_WHITE: u32 = 5;
     #[derive(Default)]
     pub struct Console(pub String);
     impl Console {
@@ -54,13 +62,26 @@ mod framebuffer {
         pub fn print_colored(&mut self, text: &str, _: u32) {
             self.print(text)
         }
+        pub fn print_num(&mut self, value: usize) {
+            self.print(&value.to_string());
+        }
         pub fn put_char(&mut self, c: char) {
             self.0.push(c)
         }
     }
 }
 
+mod acpi {
+    pub struct Info {
+        pub rtc_century_index: Option<u8>,
+    }
+    pub fn get() -> Option<Info> { None }
+}
+
 mod timer {
+    pub(crate) use crate::rtc;
+    pub fn wall_clock() -> Option<rtc::DateTime> { Some(rtc::DateTime::from_unix(1_800_000_000)) }
+    pub fn uptime_ns() -> u64 { uptime_ms() * 1_000_000 }
     pub fn tsc_hz() -> Option<u64> { unreachable!("unexpected NVMe I/O") }
     pub struct Clock {
         pub rtc: Option<Rtc>,

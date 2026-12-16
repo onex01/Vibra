@@ -446,7 +446,11 @@ fn select_volume(cancel: bool) -> Result<Attached, &'static str> {
         FsError::Busy => "cannot validate VIBRALOG cluster ownership (device busy)",
         _ => "cannot validate VIBRALOG cluster ownership (I/O or inconsistent FAT)",
     })?;
-    boot_fs.check_write_barrier().map_err(|_| "VIBRALOG write barrier failed")?;
+    boot_fs.check_write_barrier().map_err(|error| match error {
+        FsError::UsbCacheRejected(0x20) => "VIBRALOG write barrier rejected by USB (SYNCHRONIZE CACHE(10), 05/20/00)",
+        FsError::UsbCacheRejected(0x24) => "VIBRALOG write barrier rejected by USB (SYNCHRONIZE CACHE(10), 05/24/00)",
+        _ => "VIBRALOG write barrier failed",
+    })?;
     let shell_fs = boot_fs.clone();
     let boot = prepare(boot_fs, LOG_FILE, false, saved.as_ref().map(|s| s.boot))
         .ok_or(if saved.is_some() { "cannot restore /VIBRA.LOG position" } else { "cannot prepare /VIBRA.LOG" })?;

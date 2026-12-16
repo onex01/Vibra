@@ -7,6 +7,10 @@
 
 pub mod ctx_switch;
 pub mod user;
+pub mod workqueue;
+mod policy;
+
+pub use policy::{Priority, SchedulerSnapshot, SnapshotError, TaskSnapshot, TaskState};
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -15,37 +19,6 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use core::alloc::Layout;
 
 const KERNEL_STACK_SIZE: usize = 8 * 1024; // 8 KiB
-
-/// Состояние задачи
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum TaskState {
-    Ready,
-    Running,
-    Sleeping,
-    Zombie,
-    Blocked,
-}
-
-impl TaskState {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            TaskState::Ready => "Ready",
-            TaskState::Running => "Running",
-            TaskState::Sleeping => "Sleep",
-            TaskState::Zombie => "Zombie",
-            TaskState::Blocked => "Block",
-        }
-    }
-}
-
-/// Приоритет
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Priority {
-    Low = 0,
-    Normal = 1,
-    High = 2,
-    Critical = 3,
-}
 
 /// Выделить kernel stack через alloc_zeroed (без large temp на стеке).
 /// Возвращает (ptr, top_addr).
@@ -493,6 +466,75 @@ pub fn task_count() -> usize {
         Some(ref s) => s.tasks.len(),
         None => 0,
     }
+}
+
+/// Owned, read-only scheduler sample for task-context consumers (`top`/`ps`).
+///
+/// On this uniprocessor kernel IRQ masking prevents preemption during each
+/// inspection. `try_lock` also avoids spinning if called with SCHEDULER already
+/// held. No allocation, formatting or output occurs while the lock is held.
+/// Allocations and conversion to owned names happen outside the IRQ sections;
+/// callers must not invoke this allocating API from an interrupt handler.
+/// `Busy` / `CapacityChanged` mean the caller should skip this sample or retry
+/// later. Neither an error nor a successful sample changes scheduler state.
+pub fn snapshot() -> Result<SchedulerSnapshot, SnapshotError> {
+    let (count, name_bytes) = crate::interrupts::without_interrupts(|| {
+        let guard = SCHEDULER.try_lock().ok_or(SnapshotError::Busy)?;
+        let Some(sched) = guard.as_ref() else {
+            return Ok((0, 0));
+        };
+        let bytes = sched.tasks.iter().try_fold(0usize, |bytes, task| {
+            bytes.checked_add(task.name.len()).ok_or(SnapshotError::AllocationFailed)
+        })?;
+        Ok((sched.tasks.len(), bytes))
+    })?;
+
+    let mut buffer = policy::SnapshotBuffer::new(count, name_bytes)?;
+    let mut result = crate::interrupts::without_interrupts(|| {
+        let guard = SCHEDULER.try_lock().ok_or(SnapshotError::Busy)?;
+        let sampled_at_ns = crate::timer::uptime_ns();
+        let idle_ns = crate::timer::idle_ns();
+        let mut result = SchedulerSnapshot {
+            initialized: guard.is_some(),
+            sampled_at_ns,
+            idle_ns,
+            tick_count: 0,
+            switches: 0,
+            current_task_id: None,
+            tasks: Vec::new(),
+        };
+        if let Some(sched) = guard.as_ref() {
+            result.tick_count = sched.tick_count;
+            result.switches = sched.switches;
+            result.current_task_id = sched.current.and_then(|i| sched.tasks.get(i)).map(|t| t.id);
+            for (index, task) in sched.tasks.iter().enumerate() {
+                let is_current = sched.current == Some(index);
+                buffer.push(
+                    TaskSnapshot {
+                        id: task.id,
+                        name: String::new(),
+                        state: task.state,
+                        priority: task.priority,
+                        time_slices: task.time_slices,
+                        wake_time: task.wake_time,
+                        cpu_ns: policy::sample_cpu_ns(
+                            task.cpu_ns,
+                            task.last_start_ns,
+                            task.last_idle_ns,
+                            is_current,
+                            sampled_at_ns,
+                            idle_ns,
+                        ),
+                        is_current,
+                    },
+                    &task.name,
+                )?;
+            }
+        }
+        Ok(result)
+    })?;
+    result.tasks = buffer.finish()?;
+    Ok(result)
 }
 
 pub fn list_tasks() -> Vec<(u32, String, &'static str)> {

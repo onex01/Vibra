@@ -25,7 +25,7 @@ pub fn parse<'a>(args: &[&'a str]) -> Option<MountArgs<'a>> {
         [rest @ .., "ro"] => (rest, false),
         _ => (args, false),
     };
-    // В короткой форме `mount /mnt sdb1` второй аргумент — устройство.
+    // Короткие формы: `mount /mnt sdb1` и `mount sdb1 /mnt`.
     // `mount /mnt fat32 rw` с пропущенным устройством сокращением не является.
     const TYPES: &[&str] = &[
         "auto", "fat32", "vfat", "ext", "ext2", "ext3", "ext4", "ntfs", "exfat", "iso9660", "ramfs",

@@ -5,7 +5,7 @@ fn fat32_rw_mount_requires_a_working_barrier_before_any_write() {
     let disk = MemDisk::fat32();
     let before = disk.snapshot();
     disk.0.lock().unwrap().fail_flush = Some(1);
-    assert_eq!(mount_fat32_rw("/barrier-unsupported", Box::new(disk.clone())), Err(FsError::IoError));
+    assert_eq!(mount_fat32_rw("/barrier-unsupported", Box::new(disk.clone())), Err(FsError::WriteBarrierFailed));
     assert!(!is_mounted("/barrier-unsupported"));
     assert_eq!(disk.0.lock().unwrap().writes, 0);
     assert_eq!(disk.snapshot(), before);
@@ -646,7 +646,7 @@ fn directory_growth_failure_does_not_link_uninitialized_cluster() {
 fn persistent_log_validates_slot_before_touching_data_and_reports_publish_failure() {
     let disk = MemDisk::fat32();
     disk.0.lock().unwrap().image[71..82].copy_from_slice(&fat32::LOG_VOLUME_LABEL);
-    assert!(matches!(mount_fat32_rw("/log-rw", Box::new(disk.clone())), Err(FsError::ReadOnly)));
+    assert!(matches!(mount_fat32_rw("/log-rw", Box::new(disk.clone())), Err(FsError::ReservedLogVolume)));
     let mut fs = fat32::Fat32Fs::new_log_writer(Box::new(disk.clone())).unwrap();
     for path in ["VIBRA.LOG", "SHELL.LOG"] {
         fs.create(path).unwrap().write(b"attribute canary").unwrap();

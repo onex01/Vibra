@@ -21,7 +21,7 @@ pub fn resolve_stall(_: UsbHost, _: usize, _: u8, _: u64) -> Result<(), xhci::Us
         model.timeout_awaiting_reset = false;
         model.pending = None;
         model.resets += 1;
-        Ok(())
+        if model.fail_reset { Err(xhci::UsbError::Timeout) } else { Ok(()) }
     })
 }
 
@@ -36,11 +36,13 @@ pub struct BotModel {
     pub last_lba: u32,
     pub attention_on: Option<u8>,
     pub sense: Option<[u8; 3]>,
+    pub deferred_sense: bool,
     pub commands: Vec<u8>,
     pub cache_commands: Vec<[u8; 10]>,
     pub reject_ranged_cache: bool,
     pub no_memory_stage: Option<usize>, // CBW=0, data=1, CSW=2
     pub timeout_on_csw: Option<u8>,
+    pub fail_reset: bool,
     pub resets: usize,
     timeout_awaiting_reset: bool,
     pending: Option<(u8, [u8; 4], usize, bool, bool)>,
@@ -60,7 +62,7 @@ impl BotModel {
                     data.fill(0);
                     match op {
                         0x03 => {
-                            data[0] = 0x72;
+                            data[0] = if self.deferred_sense { 0x73 } else { 0x72 };
                             data[1..4].copy_from_slice(&self.sense.unwrap_or([6, 0x28, 0]));
                         }
                         0x25 => {

@@ -127,6 +127,13 @@ impl DiskManager {
         self.usb_connections.iter().any(|&(id, _)| id == connection)
     }
 
+    /// Diagnose a physical USB disk, never a partition or recycled slot.
+    pub(crate) fn usb_disk_name(&self, connection: u64) -> Option<&str> {
+        let (_, disk) = self.usb_connections.iter().find(|&&(id, _)| id == connection)?;
+        self.disks.iter().find(|entry| entry.kind == "disk" && entry.disk.id() == *disk)
+            .map(|entry| entry.name.as_str())
+    }
+
     pub(super) fn append_usb(&mut self, pending: &mut Self) {
         self.usb_connections.append(&mut pending.usb_connections);
         self.disks.append(&mut pending.disks);
