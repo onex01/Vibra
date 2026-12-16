@@ -213,6 +213,10 @@ ext2-image-write-test:
 ntfs-image-admission-test:
 	@python3 -B tests/host/ntfs_image_admission.py
 
+.PHONY: gpt-fat32-image-test
+gpt-fat32-image-test:
+	@python3 -B tests/host/gpt_fat32_image.py
+
 file-operations-test:
 	@bash scripts/host-test.sh --lib file_operations::
 
