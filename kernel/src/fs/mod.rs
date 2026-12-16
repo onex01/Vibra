@@ -4,6 +4,8 @@ pub use operations::*;
 mod transfer;
 #[cfg_attr(not(test), allow(dead_code))] // No production backend uses the contract yet.
 pub(crate) mod write_contract;
+#[allow(dead_code)] // Admission model; disk and mount adapters are not wired yet.
+mod volume_lease;
 pub use transfer::*;
 pub mod vfs;
 pub mod mount;
