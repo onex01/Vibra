@@ -38,16 +38,14 @@ pub fn spawn_user_process(name: &str, code: &[u8]) {
     let hhdm = paging::HHDM_OFFSET.load(Ordering::Relaxed);
 
     // 1. Физическая страница для кода
-    let code_phys = match crate::memory::pmm::alloc_frame() {
-        Some(f) => f as u64,
+    let code_page = match crate::memory::pmm::alloc_frame_zeroed(hhdm) {
+        Some(address) => address,
         None => { println!("[USER] ERROR: no free frame for code"); return; }
     };
+    let code_phys = code_page - hhdm;
 
-    // Копируем код
-    let code_page = hhdm + code_phys;
     let copy_len = code.len().min(PAGE_SIZE as usize);
     unsafe {
-        core::ptr::write_bytes(code_page as *mut u8, 0, PAGE_SIZE as usize);
         core::ptr::copy_nonoverlapping(code.as_ptr(), code_page as *mut u8, copy_len);
     }
 
@@ -58,14 +56,11 @@ pub fn spawn_user_process(name: &str, code: &[u8]) {
     };
 
     // 2. Физическая страница для стека
-    let stack_phys = match crate::memory::pmm::alloc_frame() {
-        Some(f) => f as u64,
+    let stack_page = match crate::memory::pmm::alloc_frame_zeroed(hhdm) {
+        Some(address) => address,
         None => { println!("[USER] ERROR: no free frame for stack"); return; }
     };
-    let _user_stack_top = user_code + PAGE_SIZE;
-
-    let stack_page = hhdm + stack_phys;
-    unsafe { core::ptr::write_bytes(stack_page as *mut u8, 0, PAGE_SIZE as usize); }
+    let stack_phys = stack_page - hhdm;
 
     // Стек маппим в тот же PML4 slot (identity: stack_phys → stack_phys)
     // Но проще: маппим через map_user_page_fresh в другой slot

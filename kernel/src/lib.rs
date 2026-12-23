@@ -261,16 +261,6 @@ pub fn init() -> BootConsole {
     task::init();
     users::init();
 
-    kernel::device::register("console", kernel::device::DeviceType::Console);
-    kernel::device::register("keyboard", kernel::device::DeviceType::Keyboard);
-    kernel::device::register("framebuffer", kernel::device::DeviceType::Display);
-    kernel::device::register("ramfs", kernel::device::DeviceType::Disk);
-    kernel::device::register("pit-timer", kernel::device::DeviceType::Timer);
-
-    kernel::driver::register("ps2-keyboard", version::KERNEL_VERSION, &[kernel::device::DeviceType::Keyboard]);
-    kernel::driver::register("vga-console", version::KERNEL_VERSION, &[kernel::device::DeviceType::Console]);
-    kernel::driver::register("fbdev", version::KERNEL_VERSION, &[kernel::device::DeviceType::Display]);
-
     let exec_addr_response = EXECUTABLE_ADDR_REQUEST.response();
     let (kernel_phys_base, kernel_virt_base) = match exec_addr_response {
         Some(addr) => (addr.physical_base, addr.virtual_base),

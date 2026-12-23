@@ -130,7 +130,9 @@ pub fn handle_ip(eth_payload: &[u8]) {
     let hdr = unsafe { &*(eth_payload.as_ptr() as *const IpHeader) };
     let ver_ihl = hdr.ver_ihl;
     let version = (ver_ihl >> 4) & 0x0F;
-    let ihl = (ver_ihl & 0x0F) as usize * 4;
+    let ihl_words = (ver_ihl & 0x0F) as usize;
+    if ihl_words < 5 { return; }
+    let ihl = ihl_words * 4;
     let total_len = u16::from_be(hdr.total_len) as usize;
     let protocol = hdr.protocol;
     let src_ip = hdr.src_ip;
@@ -141,7 +143,7 @@ pub fn handle_ip(eth_payload: &[u8]) {
         return;
     }
 
-    if eth_payload.len() < total_len {
+    if total_len < ihl || total_len > eth_payload.len() {
         return;
     }
 

@@ -22,3 +22,7 @@ path = "../usb.rs"
 [[test]]
 name = "kernel_registry"
 path = "../kernel_registry.rs"
+
+[[test]]
+name = "net_ip"
+path = "../net_ip.rs"

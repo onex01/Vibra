@@ -85,6 +85,9 @@ mod memory {
         pub fn alloc_frame() -> Option<usize> {
             unreachable!()
         }
+        pub fn alloc_frame_zeroed(_: u64) -> Option<u64> {
+            unreachable!()
+        }
     }
     pub mod vmm {
         pub fn map_user_page_fresh(_: u64, _: bool, _: bool) -> Option<u64> {
