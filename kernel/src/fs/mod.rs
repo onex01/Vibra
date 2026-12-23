@@ -12,6 +12,7 @@ pub mod ramfs;
 pub mod fat32;
 mod fat_timestamp;
 pub mod ext2;
+pub mod vibrafs;
 pub mod ntfs;
 pub mod exfat;
 mod btrfs;
@@ -354,7 +355,7 @@ pub fn mount_exfat(path: &str, disk: Box<dyn DiskIo>) -> Result<(), FsError> {
 
 /// Open once, before probing, and retain the same admission through mount.
 pub(crate) fn mount_entry(path: &str, entry: &disk_manager::DiskEntry, write: bool, fs_type: &str) -> Result<&'static str, FsError> {
-    if write && !matches!(fs_type, "auto" | "fat32" | "vfat") {
+    if write && !matches!(fs_type, "auto" | "fat32" | "vfat" | "vibrafs") {
         return Err(FsError::ReadOnly);
     }
     // Explicit FAT32 RW cannot alias a partition table as a superfloppy.
@@ -379,6 +380,13 @@ pub(crate) fn mount_entry(path: &str, entry: &disk_manager::DiskEntry, write: bo
             fs.mount()?;
             mount_fs(path, Box::new(fs), !write)?;
             Ok("fat32")
+        }
+        "vibrafs" => {
+            if !write { return Err(FsError::ReadOnly); }
+            let mut fs = vibrafs::VibraFs::new(disk)?;
+            fs.mount()?;
+            mount_fs(path, Box::new(fs), false)?;
+            Ok("vibrafs")
         }
         "ext" | "ext2" | "ext3" | "ext4" => {
             if write {

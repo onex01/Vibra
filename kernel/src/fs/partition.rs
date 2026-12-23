@@ -522,6 +522,8 @@ pub(super) fn probe_fs_type(disk: &mut dyn DiskIo) -> Result<&'static str, FsErr
     let mut s = [0u8; 2048];
     disk.read(0, &mut s)?;
 
+    if &s[..8] == b"VIBRAFS1" { return Ok("vibrafs"); }
+
     // NTFS: OEM ID "NTFS    " по смещению 3.
     if &s[3..11] == b"NTFS    " { return Ok("ntfs"); }
 
