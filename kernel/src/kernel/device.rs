@@ -6,7 +6,7 @@ use spin::Mutex;
 pub type DeviceId = u64;
 
 /// Тип устройства
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceType {
     Console,
     Keyboard,
@@ -21,7 +21,7 @@ pub enum DeviceType {
 }
 
 /// Состояние устройства
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceState {
     Uninitialized,
     Ready,
@@ -67,6 +67,7 @@ pub trait Device: Send + Sync {
 }
 
 /// Информация об устройстве для реестра
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceInfo {
     pub id: DeviceId,
     pub name: String,
@@ -76,7 +77,7 @@ pub struct DeviceInfo {
 
 // Глобальный список зарегистрированных устройств
 static DEVICES: Mutex<Vec<DeviceInfo>> = Mutex::new(Vec::new());
-static mut NEXT_DEVICE_ID: DeviceId = 1;
+static NEXT_DEVICE_ID: Mutex<DeviceId> = Mutex::new(1);
 
 /// Инициализация подсистемы устройств
 pub fn init() {
@@ -85,27 +86,22 @@ pub fn init() {
 
 /// Регистрация нового устройства
 pub fn register(name: &str, device_type: DeviceType) -> DeviceId {
-    unsafe {
-        let id = NEXT_DEVICE_ID;
-        NEXT_DEVICE_ID += 1;
-        
-        let info = DeviceInfo {
-            id,
-            name: String::from(name),
-            device_type,
-            state: DeviceState::Uninitialized,
-        };
-        
-        DEVICES.lock().push(info);
-        crate::println!("[KERNEL] Registered device: {} (id={}, type={:?})", name, id, device_type);
-        id
-    }
+    let mut next_id = NEXT_DEVICE_ID.lock();
+    let id = *next_id;
+    *next_id = next_id.checked_add(1).expect("device ID space exhausted");
+    DEVICES.lock().push(DeviceInfo {
+        id,
+        name: String::from(name),
+        device_type,
+        state: DeviceState::Uninitialized,
+    });
+    crate::println!("[KERNEL] Registered device: {} (id={}, type={:?})", name, id, device_type);
+    id
 }
 
 /// Список всех устройств
 pub fn list() -> Vec<DeviceInfo> {
-    // Возвращаем копию (DeviceInfo не Clone из-за String, поэтому упростим)
-    Vec::new() // TODO: вернуть реальный список
+    DEVICES.lock().clone()
 }
 
 /// Количество устройств
@@ -115,5 +111,5 @@ pub fn count() -> usize {
 
 /// Выключение всех устройств
 pub fn shutdown_all() {
-    crate::println!("[KERNEL] Shutting down all devices...");
+    crate::println!("[KERNEL] Device registry contains metadata only; hardware shutdown remains driver-owned");
 }

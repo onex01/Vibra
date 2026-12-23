@@ -18,3 +18,7 @@ path = "../editor.rs"
 [[test]]
 name = "usb"
 path = "../usb.rs"
+
+[[test]]
+name = "kernel_registry"
+path = "../kernel_registry.rs"
