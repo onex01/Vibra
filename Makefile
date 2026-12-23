@@ -103,7 +103,7 @@ ifeq ($(ENABLE_USB),1)
 QEMU_FLAGS += $(USB_FLAGS)
 endif
 
-.PHONY: all build build-release run-release kernel smoke run clean setup install-kernel iso iso-release iso-smoke usb uefi-usb run-iso run-bios qemu-usb fs-test keyboard-test uhci-test clock-test ramfs-test ro-mount-test bad-fs-test nvme-test big-fs-test iso-test usb3-test ehci-test shell-test noserial-test serial-input-test check dist release-notes debug-variants iso-debug-noserial usb-debug-noserial build-script-test boot-log-kernel boot-log-test usb-storage-test usb-debug iso-debug read-boot-log vktst-test debug-image-test iso-debug-test
+.PHONY: all build build-release run-release kernel smoke run clean setup install-kernel iso iso-release iso-smoke usb uefi-usb run-iso run-bios qemu-usb fs-test keyboard-test uhci-test clock-test ramfs-test ro-mount-test bad-fs-test nvme-test big-fs-test iso-test usb3-test ehci-test shell-test noserial-test serial-input-test check dist release-notes debug-variants iso-debug-noserial usb-debug-noserial build-script-test boot-log-kernel boot-log-test usb-storage-test usb-debug iso-debug read-boot-log vktst-test debug-image-test iso-debug-test iso-debug-noserial-test
 
 all: run
 
@@ -601,6 +601,10 @@ debug-image-test: usb-debug
 iso-debug-noserial:
 	@$(MAKE) SERIAL_DEBUG=0 iso-debug DEBUG_ISO_IMAGE=$(NOSERIAL_ISO_IMAGE)
 	@ln -sf $(notdir $(NOSERIAL_ISO_IMAGE)) $(BUILD_DIR)/vibra-debug-noserial.iso
+
+# End-to-end validation of the exact no-serial ISO and its persisted VIBRALOG.
+iso-debug-noserial-test: iso-debug-noserial
+	@bash scripts/iso-debug-noserial-test.sh "$(NOSERIAL_ISO_IMAGE)"
 
 usb-debug-noserial:
 	@$(MAKE) SERIAL_DEBUG=0 usb-debug USB_DEBUG_IMG=$(NOSERIAL_USB_IMAGE)
