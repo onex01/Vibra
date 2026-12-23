@@ -27,7 +27,6 @@ UEFI_IMG ?= $(BUILD_DIR)/vibra-uefi_$(BUILD_DATE)_$(VERSION).img
 USB_IMG ?= $(BUILD_DIR)/vibra-usb_$(BUILD_DATE)_$(VERSION).img
 USB_DEBUG_IMG ?= $(BUILD_DIR)/vibra-usb-debug_$(BUILD_DATE)_$(VERSION).img
 INSTALL_USB_IMAGE ?= $(BUILD_DIR)/vibra-installer.img
-INSTALL_USB_IMAGE ?= $(BUILD_DIR)/vibra-installer.img
 
 # Загрузчик и прошивку можно закрепить на конкретной версии и SHA256.
 # По умолчанию поведение прежнее (latest), но для воспроизводимой сборки:
