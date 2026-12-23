@@ -1,6 +1,6 @@
 //! Minimal native read/write filesystem for Vibra, with a copy-on-write root.
 //!
-//! Version 1 reserves sectors 0..7 for the superblock and two directory roots.
+//! Version 1 reserves sectors 0..8 for the superblock and two directory roots.
 //! Files occupy fixed extents described by a compact root table. A mutation
 //! writes new file data first, then a fresh root copy, then switches the
 //! superblock; old roots remain valid until the switch is durable.
@@ -9,6 +9,7 @@ use super::disk::{DiskIo, SECTOR_SIZE};
 use super::vfs::*;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, Ordering};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use super::slot::IoSlot;
@@ -24,7 +25,7 @@ const ROOT_MAGIC: &[u8; 8] = b"VROOT001";
 const ENTRY_SIZE: usize = 64;
 const ROOT_CAPACITY: usize = (ROOT_SECTORS as usize * SECTOR_SIZE - 16) / ENTRY_SIZE;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Entry {
     name: String,
     start: u64,
@@ -35,14 +36,58 @@ struct Entry {
 pub struct VibraFs {
     disk: FsHandle,
     sectors: u64,
-    sequence: u64,
-    active_root: u64,
-    entries: Vec<Entry>,
     mounted: bool,
 }
 
+/// Initialize an empty VFS1 volume. Call only from an explicit host/tool format action.
+pub fn format(disk: &mut dyn DiskIo) -> Result<(), FsError> {
+    if disk.is_read_only() { return Err(FsError::ReadOnly); }
+    if disk.sector_size() != 512 { return Err(FsError::NotSupported); }
+    let sectors = disk.sectors_512().ok_or(FsError::NotSupported)?;
+    if sectors <= DATA_START { return Err(FsError::InvalidPath); }
+    let mut existing = [0u8; 8];
+    disk.read(SUPERBLOCK, &mut existing)?;
+    if existing != [0; 8] { return Err(FsError::AlreadyExists); }
+    let mut root_a = [0u8; ROOT_SECTORS as usize * SECTOR_SIZE];
+    root_a[..8].copy_from_slice(ROOT_MAGIC);
+    put64(&mut root_a, 8, 1);
+    let mut root_b = root_a;
+    put64(&mut root_b, 8, 0);
+    for index in 0..ROOT_SECTORS as usize {
+        disk.write(ROOT_A + index as u64, &root_a[index * SECTOR_SIZE..(index + 1) * SECTOR_SIZE])?;
+        disk.write(ROOT_B + index as u64, &root_b[index * SECTOR_SIZE..(index + 1) * SECTOR_SIZE])?;
+    }
+    disk.flush()?;
+    let mut superblock = [0u8; SECTOR_SIZE];
+    superblock[..8].copy_from_slice(MAGIC);
+    put32(&mut superblock, 8, VERSION);
+    put64(&mut superblock, 16, 1);
+    put64(&mut superblock, 24, ROOT_A);
+    disk.write(SUPERBLOCK, &superblock)?;
+    disk.flush()
+}
+
 #[derive(Clone)]
-struct FsHandle(Arc<IoSlot<Box<dyn DiskIo>>>);
+struct FsHandle(Arc<IoSlot<Box<dyn DiskIo>>>, Arc<spin::Mutex<Metadata>>, Arc<AtomicBool>);
+struct Metadata { sequence: u64, active_root: u64, entries: Vec<Entry>, write_failed: bool }
+
+struct MutationGuard(Arc<AtomicBool>);
+
+impl MutationGuard {
+    fn acquire(flag: &Arc<AtomicBool>) -> Result<Self, FsError> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| FsError::Busy)?;
+        Ok(Self(flag.clone()))
+    }
+}
+
+impl Drop for MutationGuard {
+    fn drop(&mut self) { self.0.store(false, Ordering::Release); }
+}
+
+fn publication_uncertain(error: FsError) -> bool {
+    matches!(error, FsError::IoError | FsError::WriteBarrierFailed | FsError::UsbCacheRejected(_))
+}
 
 impl VibraFs {
     /// Open an existing volume. Creation/formatting is an explicit host/tool operation.
@@ -55,16 +100,31 @@ impl VibraFs {
         if &sb[..8] != MAGIC || le32(&sb, 8) != VERSION { return Err(FsError::NotSupported); }
         let sequence = le64(&sb, 16);
         let active_root = le64(&sb, 24);
-        if active_root != ROOT_A && active_root != ROOT_B { return Err(FsError::InvalidPath); }
+        if sequence == 0 || (active_root != ROOT_A && active_root != ROOT_B) { return Err(FsError::InvalidPath); }
         let root_a = Self::read_root(disk.as_mut(), ROOT_A, sectors);
         let root_b = Self::read_root(disk.as_mut(), ROOT_B, sectors);
-        let entries = match (root_a, root_b) {
-            (Ok(a), Ok(b)) => if a.0 >= b.0 { a.1 } else { b.1 },
-            (Ok(a), Err(_)) => a.1,
-            (Err(_), Ok(b)) => b.1,
-            (Err(_), Err(error)) => return Err(error),
+        let super_sequence = sequence;
+        let root_a = root_a.and_then(|root| if root.0 == 0 { Err(FsError::InvalidPath) } else { Ok(root) });
+        let root_b = root_b.and_then(|root| if root.0 == 0 { Err(FsError::InvalidPath) } else { Ok(root) });
+        let (sequence, root, entries) = match (root_a, root_b) {
+            (Ok(a), Ok(b)) => if a.0 > b.0 { (a.0, ROOT_A, a.1) } else { (b.0, ROOT_B, b.1) },
+            (Ok(a), Err(_)) => (a.0, ROOT_A, a.1),
+            (Err(_), Ok(b)) => (b.0, ROOT_B, b.1),
+            (Err(error), Err(_)) => return Err(error),
         };
-        Ok(Self { disk: FsHandle(Arc::new(IoSlot::new(disk))), sectors, sequence, active_root, entries, mounted: false })
+        if sequence > super_sequence.checked_add(1).ok_or(FsError::InvalidPath)? { return Err(FsError::InvalidPath); }
+        let (sequence, active_root, entries) = if sequence > super_sequence {
+            (sequence, root, entries)
+        } else if sequence == super_sequence {
+            if root != active_root { return Err(FsError::InvalidPath); }
+            (sequence, active_root, entries)
+        } else {
+            let root = Self::read_root(disk.as_mut(), active_root, sectors)?;
+            if root.0 != super_sequence { return Err(FsError::InvalidPath); }
+            (root.0, active_root, root.1)
+        };
+        let metadata = Metadata { sequence, active_root, entries, write_failed: false };
+        Ok(Self { disk: FsHandle(Arc::new(IoSlot::new(disk)), Arc::new(spin::Mutex::new(metadata)), Arc::new(AtomicBool::new(false))), sectors, mounted: false })
     }
 
     fn read_root(disk: &mut dyn DiskIo, sector: u64, capacity: u64) -> Result<(u64, Vec<Entry>), FsError> {
@@ -83,6 +143,7 @@ impl VibraFs {
             let name = core::str::from_utf8(&bytes[offset + 1..offset + 1 + name_len])
                 .map_err(|_| FsError::InvalidPath)?;
             validate_name(name)?;
+            if entries.iter().any(|entry: &Entry| entry.name == name) { return Err(FsError::InvalidPath); }
             let start = le64(&bytes, offset + 48);
             let sectors = le32(&bytes, offset + 56);
             let size = le32(&bytes, offset + 60);
@@ -91,16 +152,19 @@ impl VibraFs {
             { return Err(FsError::InvalidPath); }
             entries.push(Entry { name: name.to_string(), start, sectors, size });
         }
+        let mut ranges: Vec<(u64, u64)> = entries.iter().map(|entry| (entry.start, entry.start + entry.sectors as u64)).collect();
+        ranges.sort_unstable_by_key(|range| range.0);
+        if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) { return Err(FsError::InvalidPath); }
         Ok((sequence, entries))
     }
 
-    fn publish(&mut self, entries: &[Entry]) -> Result<(), FsError> {
+    fn publish_shared(disk: &FsHandle, sequence: &mut u64, active_root: &mut u64, entries: &[Entry]) -> Result<(), FsError> {
         if entries.len() > ROOT_CAPACITY { return Err(FsError::DiskFull); }
-        let target = if self.active_root == ROOT_A { ROOT_B } else { ROOT_A };
+        let target = if *active_root == ROOT_A { ROOT_B } else { ROOT_A };
         let mut bytes = [0u8; ROOT_SECTORS as usize * SECTOR_SIZE];
         bytes[..8].copy_from_slice(ROOT_MAGIC);
-        let sequence = self.sequence.checked_add(1).ok_or(FsError::ResourceLimit)?;
-        put64(&mut bytes, 8, sequence);
+        let next_sequence = sequence.checked_add(1).ok_or(FsError::ResourceLimit)?;
+        put64(&mut bytes, 8, next_sequence);
         put32(&mut bytes, 16, entries.len() as u32);
         for (index, entry) in entries.iter().enumerate() {
             let offset = 24 + index * ENTRY_SIZE;
@@ -111,61 +175,76 @@ impl VibraFs {
             put32(&mut bytes, offset + 60, entry.size);
         }
         for index in 0..ROOT_SECTORS {
-            self.disk.0.with(|disk| disk.write(target + index, &bytes[index as usize * SECTOR_SIZE..(index as usize + 1) * SECTOR_SIZE]))?;
+            disk.0.with(|device| device.write(target + index, &bytes[index as usize * SECTOR_SIZE..(index as usize + 1) * SECTOR_SIZE]))?;
         }
-        self.disk.0.with(|disk| disk.flush())?;
+        disk.0.with(|device| device.flush())?;
         let mut sb = [0u8; SECTOR_SIZE];
         sb[..8].copy_from_slice(MAGIC);
         put32(&mut sb, 8, VERSION);
-        put64(&mut sb, 16, sequence);
+        put64(&mut sb, 16, next_sequence);
         put64(&mut sb, 24, target);
-        self.disk.0.with(|disk| disk.write(SUPERBLOCK, &sb))?;
-        self.disk.0.with(|disk| disk.flush())?;
-        self.sequence = sequence;
-        self.active_root = target;
-        self.entries = entries.to_vec();
+        disk.0.with(|device| device.write(SUPERBLOCK, &sb))?;
+        disk.0.with(|device| device.flush())?;
+        *sequence = next_sequence;
+        *active_root = target;
         Ok(())
     }
 
-    fn allocate_extent(&self, count: u32) -> Result<u64, FsError> {
-        let mut start = DATA_START;
-        let mut used: Vec<(u64, u64)> = self.entries.iter()
-            .map(|entry| (entry.start, entry.start + entry.sectors as u64)).collect();
+    fn allocate_shared(disk: &FsHandle, capacity: u64, count: u32) -> Result<u64, FsError> {
+        let roots = disk.0.with(|device| {
+            let root_a = Self::read_root(device.as_mut(), ROOT_A, capacity);
+            let root_b = Self::read_root(device.as_mut(), ROOT_B, capacity);
+            Ok([root_a, root_b])
+        })?;
+        let mut used = Vec::new();
+        for root in roots {
+            let Ok((_, entries)) = root else {
+                // A torn root can contain extents newer than the surviving root.
+                // Reusing an unknown extent could overwrite committed file data.
+                return Err(FsError::InvalidPath);
+            };
+            for entry in entries {
+                used.push((entry.start, entry.start.checked_add(entry.sectors as u64).ok_or(FsError::InvalidPath)?));
+            }
+        }
         used.sort_unstable_by_key(|range| range.0);
+        let mut start = DATA_START;
         for (from, to) in used {
             if start.checked_add(count as u64).ok_or(FsError::DiskFull)? <= from { break; }
             start = start.max(to);
         }
-        if start.checked_add(count as u64).ok_or(FsError::DiskFull)? > self.sectors { return Err(FsError::DiskFull); }
+        if start.checked_add(count as u64).ok_or(FsError::DiskFull)? > capacity { return Err(FsError::DiskFull); }
         Ok(start)
     }
 
-    fn lookup(&self, path: &str) -> Result<&Entry, FsError> {
+    fn lookup(&self, path: &str) -> Result<Entry, FsError> {
         let name = normalize(path)?;
-        self.entries.iter().find(|entry| entry.name == name).ok_or(FsError::NotFound)
+        self.disk.1.lock().entries.iter().find(|entry| entry.name == name).cloned().ok_or(FsError::NotFound)
     }
 
-    fn store_shared(disk: &FsHandle, sectors_total: u64, sequence: &mut u64, active_root: &mut u64,
+    fn store_shared_locked(disk: &FsHandle, sectors_total: u64, sequence: &mut u64, active_root: &mut u64,
         current: &mut Vec<Entry>, name: &str, data: &[u8]) -> Result<(), FsError> {
         if data.len() > u32::MAX as usize { return Err(FsError::ResourceLimit); }
         let sector_count = ((data.len().max(1) + SECTOR_SIZE - 1) / SECTOR_SIZE) as u32;
-        let mut used: Vec<(u64, u64)> = current.iter().map(|entry| (entry.start, entry.start + entry.sectors as u64)).collect();
-        used.sort_unstable_by_key(|range| range.0);
-        let mut start = DATA_START;
-        for (from, to) in used {
-            if start.checked_add(sector_count as u64).ok_or(FsError::DiskFull)? <= from { break; }
-            start = start.max(to);
+        let mut entries = current.clone();
+        entries.retain(|entry| entry.name != name);
+        if current.iter().all(|entry| entry.name != name) && entries.len() >= ROOT_CAPACITY {
+            return Err(FsError::DiskFull);
         }
-        if start.checked_add(sector_count as u64).ok_or(FsError::DiskFull)? > sectors_total { return Err(FsError::DiskFull); }
+        let start = Self::allocate_shared(disk, sectors_total, sector_count)?;
         let mut padded = alloc::vec![0u8; sector_count as usize * SECTOR_SIZE];
         padded[..data.len()].copy_from_slice(data);
         for (index, chunk) in padded.chunks_exact(SECTOR_SIZE).enumerate() {
             disk.0.with(|device| device.write(start + index as u64, chunk))?;
         }
         disk.0.with(|device| device.flush())?;
-        let mut entries = current.clone();
-        entries.retain(|entry| entry.name != name);
-        entries.push(Entry { name: name.to_string(), start, sectors: sector_count, size: data.len() as u32 });
+        let updated_entry = Entry { name: name.to_string(), start, sectors: sector_count, size: data.len() as u32 };
+        let replacing = entries.iter_mut().find(|entry| entry.name == name);
+        if let Some(entry) = replacing {
+            *entry = updated_entry;
+        } else {
+            entries.push(updated_entry);
+        }
         let target = if *active_root == ROOT_A { ROOT_B } else { ROOT_A };
         if entries.len() > ROOT_CAPACITY { return Err(FsError::DiskFull); }
         let mut root = [0u8; ROOT_SECTORS as usize * SECTOR_SIZE];
@@ -204,7 +283,7 @@ impl FileSystem for VibraFs {
     fn mount(&mut self) -> Result<(), FsError> { self.mounted = true; Ok(()) }
     fn unmount(&mut self) -> Result<(), FsError> { self.disk.0.with(|disk| disk.flush())?; self.mounted = false; Ok(()) }
     fn open(&self, path: &str) -> Result<Box<dyn File>, FsError> {
-        let entry = self.lookup(path)?.clone();
+        let entry = self.lookup(path)?;
         let len = entry.size as usize;
         let mut data = alloc::vec![0; len];
         if len > 0 { self.disk.0.with(|disk| disk.read(entry.start, &mut data))?; }
@@ -212,39 +291,74 @@ impl FileSystem for VibraFs {
     }
     fn create(&mut self, path: &str) -> Result<Box<dyn File>, FsError> {
         let name = normalize(path)?;
-        if self.entries.iter().any(|entry| entry.name == name) { return Err(FsError::AlreadyExists); }
-        Self::store_shared(&self.disk, self.sectors, &mut self.sequence, &mut self.active_root, &mut self.entries, &name, &[])?;
+        let _mutation = MutationGuard::acquire(&self.disk.2)?;
+        let mut pending = VibraPending { disk: self.disk.clone(), sectors: self.sectors, name: name.clone(), data: Vec::new(), replace: false };
+        pending.commit_inner_locked(false)?;
         self.open(path)
     }
     fn stage(&self, path: &str, replace: bool) -> Result<Box<dyn PendingWrite>, FsError> {
         let name = normalize(path)?;
-        let exists = self.entries.iter().any(|entry| entry.name == name);
-        if exists && !replace { return Err(FsError::AlreadyExists); }
+        let metadata = self.disk.1.lock();
+        if metadata.write_failed { return Err(FsError::IoError); }
+        let exists = metadata.entries.iter().any(|entry| entry.name == name);
+        if exists != replace {
+            return Err(if replace { FsError::NotFound } else { FsError::AlreadyExists });
+        }
         Ok(Box::new(VibraPending { disk: self.disk.clone(), sectors: self.sectors,
-            sequence: self.sequence, active_root: self.active_root, entries: self.entries.clone(), name,
-            data: Vec::new() }))
+            name,
+            data: Vec::new(), replace }))
     }
     fn remove(&mut self, path: &str) -> Result<(), FsError> {
         let name = normalize(path)?;
-        let mut entries = self.entries.clone();
+        let _mutation = MutationGuard::acquire(&self.disk.2)?;
+        let metadata = self.disk.1.lock();
+        if metadata.write_failed { return Err(FsError::IoError); }
+        let entries = &metadata.entries;
         let index = entries.iter().position(|entry| entry.name == name).ok_or(FsError::NotFound)?;
-        entries.remove(index);
-        self.publish(&entries)
+        let mut updated = entries.clone();
+        updated.remove(index);
+        let mut sequence = metadata.sequence;
+        let mut active_root = metadata.active_root;
+        drop(metadata);
+        if let Err(error) = Self::publish_shared(&self.disk, &mut sequence, &mut active_root, &updated) {
+            if publication_uncertain(error) { self.disk.1.lock().write_failed = true; }
+            return Err(error);
+        }
+        let mut metadata = self.disk.1.lock();
+        metadata.sequence = sequence;
+        metadata.active_root = active_root;
+        metadata.entries = updated;
+        Ok(())
     }
     fn rename(&mut self, source: &str, dest: &str) -> Result<(), FsError> {
         let from = normalize(source)?;
         let to = normalize(dest)?;
-        if self.entries.iter().any(|entry| entry.name == to) { return Err(FsError::AlreadyExists); }
-        let mut entries = self.entries.clone();
+        let _mutation = MutationGuard::acquire(&self.disk.2)?;
+        let metadata = self.disk.1.lock();
+        if metadata.write_failed { return Err(FsError::IoError); }
+        if metadata.entries.iter().any(|entry| entry.name == to) { return Err(FsError::AlreadyExists); }
+        let mut entries = metadata.entries.clone();
         let entry = entries.iter_mut().find(|entry| entry.name == from).ok_or(FsError::NotFound)?;
         entry.name = to;
-        self.publish(&entries)
+        let mut sequence = metadata.sequence;
+        let mut active_root = metadata.active_root;
+        drop(metadata);
+        if let Err(error) = Self::publish_shared(&self.disk, &mut sequence, &mut active_root, &entries) {
+            if publication_uncertain(error) { self.disk.1.lock().write_failed = true; }
+            return Err(error);
+        }
+        let mut metadata = self.disk.1.lock();
+        if metadata.write_failed { return Err(FsError::IoError); }
+        metadata.sequence = sequence;
+        metadata.active_root = active_root;
+        metadata.entries = entries;
+        Ok(())
     }
     fn mkdir(&mut self, _path: &str) -> Result<(), FsError> { Err(FsError::NotSupported) }
     fn rmdir(&mut self, _path: &str) -> Result<(), FsError> { Err(FsError::NotSupported) }
     fn readdir(&mut self, path: &str) -> Result<Vec<DirEntry>, FsError> {
         if !path.is_empty() && path != "/" { return Err(FsError::NotADirectory); }
-        Ok(self.entries.iter().map(|entry| DirEntry {
+        Ok(self.disk.1.lock().entries.iter().map(|entry| DirEntry {
             name: entry.name.clone(), file_type: FileType::File, size: entry.size as usize,
             permissions: Permissions::new(0o644), uid: 0, gid: 0,
         }).collect())
@@ -254,24 +368,6 @@ impl FileSystem for VibraFs {
         let entry = self.lookup(path)?;
         Ok(FileMetadata { name: entry.name.clone(), file_type: FileType::File, size: entry.size as usize,
             permissions: Permissions::new(0o644), uid: 0, gid: 0, created: 0, modified: 0 })
-    }
-}
-
-impl VibraFs {
-    fn store(&mut self, name: &str, data: &[u8]) -> Result<(), FsError> {
-        if data.len() > u32::MAX as usize { return Err(FsError::ResourceLimit); }
-        let sectors = ((data.len().max(1) + SECTOR_SIZE - 1) / SECTOR_SIZE) as u32;
-        let start = self.allocate_extent(sectors)?;
-        let mut bytes = alloc::vec![0u8; sectors as usize * SECTOR_SIZE];
-        bytes[..data.len()].copy_from_slice(data);
-        for index in 0..sectors as usize {
-            self.disk.0.with(|disk| disk.write(start + index as u64, &bytes[index * SECTOR_SIZE..(index + 1) * SECTOR_SIZE]))?;
-        }
-        self.disk.0.with(|disk| disk.flush())?;
-        let mut entries = self.entries.clone();
-        entries.retain(|entry| entry.name != name);
-        entries.push(Entry { name: name.to_string(), start, sectors, size: data.len() as u32 });
-        self.publish(&entries)
     }
 }
 
@@ -312,9 +408,7 @@ struct VibraPending {
     data: Vec<u8>,
     disk: FsHandle,
     sectors: u64,
-    sequence: u64,
-    active_root: u64,
-    entries: Vec<Entry>,
+    replace: bool,
 }
 
 impl PendingWrite for VibraPending {
@@ -323,12 +417,38 @@ impl PendingWrite for VibraPending {
         self.data.extend_from_slice(data);
         Ok(data.len())
     }
-    fn commit(self: Box<Self>) -> Result<(), FsError> {
-        let mut sequence = self.sequence;
-        let mut root = self.active_root;
-        let mut entries = self.entries;
-        VibraFs::store_shared(&self.disk, self.sectors, &mut sequence, &mut root, &mut entries, &self.name, &self.data)
+    fn commit(mut self: Box<Self>) -> Result<(), FsError> {
+        self.commit_inner(self.replace)
     }
     fn abort(self: Box<Self>) -> Result<(), FsError> { Ok(()) }
+}
+
+impl VibraPending {
+    fn commit_inner(&mut self, replace: bool) -> Result<(), FsError> {
+        let _mutation = MutationGuard::acquire(&self.disk.2)?;
+        self.commit_inner_locked(replace)
+    }
+
+    fn commit_inner_locked(&mut self, replace: bool) -> Result<(), FsError> {
+        let metadata = self.disk.1.lock();
+        if metadata.write_failed { return Err(FsError::IoError); }
+        let exists = metadata.entries.iter().any(|entry| entry.name == self.name);
+        if replace != exists {
+            return Err(if replace { FsError::NotFound } else { FsError::AlreadyExists });
+        }
+        let mut sequence = metadata.sequence;
+        let mut active_root = metadata.active_root;
+        let mut entries = metadata.entries.clone();
+        drop(metadata);
+        if let Err(error) = VibraFs::store_shared_locked(&self.disk, self.sectors, &mut sequence, &mut active_root, &mut entries, &self.name, &self.data) {
+            if publication_uncertain(error) { self.disk.1.lock().write_failed = true; }
+            return Err(error);
+        }
+        let mut metadata = self.disk.1.lock();
+        metadata.sequence = sequence;
+        metadata.active_root = active_root;
+        metadata.entries = entries;
+        Ok(())
+    }
 }
 

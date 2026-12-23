@@ -8,6 +8,7 @@ pub use std::println;
 mod exfat_image_write;
 mod ext2_image_write;
 mod file_operations;
+mod vibrafs;
 #[path = "../../kernel/src/boot_log/append.rs"]
 mod log_append;
 #[path = "../../kernel/src/drivers/ahci_protocol.rs"]
@@ -23,7 +24,7 @@ mod log_policy;
 #[path = "../../kernel/src/commands/ls.rs"]
 mod ls;
 mod ls_metadata;
-mod memdisk;
+pub mod memdisk;
 #[path = "../mount_args.rs"]
 mod mount_args;
 #[path = "../../kernel/src/commands/mv.rs"]
