@@ -102,11 +102,11 @@ impl<'a> Parser<'a> {
         let cond = self.expr()?;
         self.expect(&Token::LBrace)?;
         let mut then_body = Vec::new();
-        loop { match self.peek() { Token::RBrace | Token::Eof => { self.advance(); break; }, Token::Newline => { self.advance(); }, _ => then_body.push(self.stmt()?) } }
+        loop { match self.peek() { Token::RBrace => { self.advance(); break; }, Token::Eof => return Err(String::from("Unclosed if block")), Token::Newline | Token::Semicolon => { self.advance(); }, _ => then_body.push(self.stmt()?) } }
         let else_body = if self.peek() == Token::Else {
             self.advance(); self.expect(&Token::LBrace)?;
             let mut eb = Vec::new();
-            loop { match self.peek() { Token::RBrace | Token::Eof => { self.advance(); break; }, Token::Newline => { self.advance(); }, _ => eb.push(self.stmt()?) } }
+            loop { match self.peek() { Token::RBrace => { self.advance(); break; }, Token::Eof => return Err(String::from("Unclosed else block")), Token::Newline | Token::Semicolon => { self.advance(); }, _ => eb.push(self.stmt()?) } }
             eb
         } else { Vec::new() };
         Ok(Stmt::If { cond, then_body, else_body })

@@ -26,3 +26,7 @@ path = "../kernel_registry.rs"
 [[test]]
 name = "net_ip"
 path = "../net_ip.rs"
+
+[[test]]
+name = "vibra_script"
+path = "../vibra_script.rs"
