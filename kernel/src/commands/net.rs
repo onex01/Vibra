@@ -66,3 +66,32 @@ pub fn ifconfig(_args: &[&str], console: &mut Console) -> CmdResult {
 
     CmdResult::Ok
 }
+
+/// Show recognized Intel Wireless 7260/7265/8260 hardware and readiness.
+pub fn wifi(args: &[&str], console: &mut Console) -> CmdResult {
+    if !args.is_empty() && args != ["status"] {
+        console.print_colored("Usage: wifi status\n", COLOR_YELLOW);
+        console.print("Wi-Fi association is not implemented yet.\n");
+        return CmdResult::Ok;
+    }
+
+    let adapters = crate::drivers::iwlwifi::supported_adapters();
+    if adapters.is_empty() {
+        console.print("No supported Intel 7260/7265/8260 adapter detected.\n");
+        return CmdResult::Ok;
+    }
+
+    for adapter in adapters {
+        console.print(&alloc::format!(
+            "Intel {:?} [{:04X}:{:04X}] at {:02X}:{:02X}.{}; firmware {}; data path unavailable\n",
+            adapter.family,
+            adapter.pci.vendor_id,
+            adapter.pci.device_id,
+            adapter.pci.bus,
+            adapter.pci.dev,
+            adapter.pci.func,
+            adapter.firmware_requirement,
+        ));
+    }
+    CmdResult::Ok
+}

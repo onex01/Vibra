@@ -383,7 +383,6 @@ fn parse_gpt(disk: &mut dyn DiskIo, capacity: u64) -> Result<Option<Vec<Partitio
         if first < primary.first_usable || first > last || last > primary.last_usable {
             return Err(FsError::InvalidPath);
         }
-
         // GPT хранит LBA в логических секторах устройства. Внутри ядра все
         // разделы живут в 512-байтных единицах, поэтому на 4Kn умножаем на 8.
         let start_lba = first.checked_mul(ratio).ok_or(FsError::InvalidPath)?;
@@ -441,6 +440,8 @@ pub fn read_partitions(disk: &mut dyn DiskIo, capacity: u64) -> Result<Vec<Parti
         }
     };
     if parts.iter().any(|p| !p.fits(capacity)) { return Err(FsError::InvalidPath); }
+    // GPT entries are untrusted even when their CRC is valid. Reject aliases
+    // here just like MBR/EBR so mount windows cannot expose the same sectors twice.
     for (i, p) in parts.iter().enumerate() {
         if parts[..i].iter().any(|q| {
             p.start_lba < q.start_lba + q.sectors && q.start_lba < p.start_lba + p.sectors

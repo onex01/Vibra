@@ -192,6 +192,19 @@ fn gpt_rejects_a_corrupt_backup_header() {
 }
 
 #[test]
+fn gpt_rejects_overlapping_partitions_after_validating_table_crcs() {
+    let mut disk = gpt_disk(512, &[(0, 100, 109), (1, 110, 120)]);
+    assert_eq!(read_partitions(&mut disk, GPT_BLOCKS as u64).unwrap().len(), 2);
+
+    let mut disk = gpt_disk(512, &[(0, 100, 110), (1, 105, 120)]);
+    assert!(matches!(read_partitions(&mut disk, GPT_BLOCKS as u64), Err(FsError::InvalidPath)));
+
+    // Adjacent half-open extents remain valid.
+    let mut disk = gpt_disk(512, &[(0, 100, 109), (1, 110, 120)]);
+    assert_eq!(read_partitions(&mut disk, GPT_BLOCKS as u64).unwrap().len(), 2);
+}
+
+#[test]
 fn ebr_cannot_read_a_metadata_block_inside_an_earlier_data_partition() {
     for block_size in [512, 4096] {
         let ratio = (block_size / 512) as u64;

@@ -104,7 +104,7 @@ ifeq ($(ENABLE_USB),1)
 QEMU_FLAGS += $(USB_FLAGS)
 endif
 
-.PHONY: all build build-release run-release kernel smoke run clean setup install-kernel iso iso-release iso-smoke usb uefi-usb install-usb-image run-iso run-bios qemu-usb fs-test keyboard-test uhci-test clock-test ramfs-test ro-mount-test bad-fs-test nvme-test big-fs-test iso-test usb3-test ehci-test shell-test noserial-test serial-input-test check dist release-notes debug-variants iso-debug-noserial usb-debug-noserial build-script-test boot-log-kernel boot-log-test usb-storage-test usb-debug iso-debug read-boot-log vktst-test debug-image-test iso-debug-test iso-debug-noserial-test
+.PHONY: all build build-release run-release kernel smoke run clean setup install-kernel iso iso-release iso-smoke usb uefi-usb install-usb-image install-to-disk run-iso run-bios qemu-usb fs-test keyboard-test uhci-test clock-test ramfs-test ro-mount-test bad-fs-test nvme-test big-fs-test iso-test usb3-test ehci-test shell-test noserial-test serial-input-test check dist release-notes debug-variants iso-debug-noserial usb-debug-noserial build-script-test boot-log-kernel boot-log-test usb-storage-test usb-debug iso-debug read-boot-log vktst-test debug-image-test iso-debug-test iso-debug-noserial-test
 
 all: run
 
@@ -546,6 +546,11 @@ install-usb-image: boot-log-kernel
 	@USB_DEBUG_SIZE_MB="$(USB_DEBUG_SIZE_MB)" USB_DEBUG_ESP_MB="$(USB_DEBUG_ESP_MB)" \
 		USB_DEBUG_KERNEL_MB="$(USB_DEBUG_KERNEL_MB)" KERNEL_ELF="$(KERNEL_ELF)" \
 		bash scripts/build-installer-image.sh "$(abspath $(INSTALL_USB_IMAGE))"
+
+# Explicitly writes the built image to a physical whole-disk device.
+install-to-disk: install-usb-image
+	@test -n "$(INSTALL_TARGET)" || { echo "Usage: make install-to-disk INSTALL_TARGET=/dev/sdX" >&2; exit 2; }
+	@bash scripts/install-to-disk.sh "$(abspath $(INSTALL_USB_IMAGE))" "$(INSTALL_TARGET)"
 
 # Гибридный ISO (UEFI+BIOS) + приложенный раздел VIBRALOG (xorriso).
 #

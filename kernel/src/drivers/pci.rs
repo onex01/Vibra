@@ -445,6 +445,15 @@ pub fn find_device_by_id(vendor: u16, device: u16) -> Option<PciDevice> {
     devices.iter().find(|d| d.vendor_id == vendor && d.device_id == device).copied()
 }
 
+/// Find every device from a PCI vendor, preserving enumeration order.
+pub fn find_all_devices_by_vendor(vendor: u16) -> Vec<PciDevice> {
+    PCI_DEVICES.lock()
+        .iter()
+        .filter(|device| device.vendor_id == vendor)
+        .copied()
+        .collect()
+}
+
 /// Записать 16-битное значение в PCI конфигурационное пространство
 pub unsafe fn pci_write_u16_config(bus: u8, dev: u8, func: u8, offset: u8, value: u16) {
     pci_write_u16(bus, dev, func, offset, value);
