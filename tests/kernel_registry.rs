@@ -5,6 +5,8 @@ pub use std::println;
 
 #[path = "../kernel/src/kernel/device.rs"]
 mod device;
+#[path = "../kernel/src/kernel/driver.rs"]
+mod driver;
 #[path = "../kernel/src/kernel/module.rs"]
 mod module;
 
@@ -31,4 +33,13 @@ fn module_registry_returns_full_builtin_metadata() {
             && entry.description == "Kernel task scheduler"
             && entry.state == module::ModuleState::Initialized
     }));
+}
+
+#[test]
+fn driver_registry_lists_owned_registration_metadata() {
+    let id = driver::register("registry-test-driver", "1", &[device::DeviceType::Disk]);
+    let drivers = driver::list();
+    let entry = drivers.iter().find(|entry| entry.id == id).unwrap();
+    assert_eq!(entry.name, "registry-test-driver");
+    assert_eq!(entry.supported_types, [device::DeviceType::Disk]);
 }

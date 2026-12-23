@@ -46,30 +46,42 @@ pub struct DriverInfo {
     pub bound_devices: Vec<DeviceId>,
 }
 
+impl Clone for DriverInfo {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            name: self.name.clone(),
+            version: self.version.clone(),
+            supported_types: self.supported_types.clone(),
+            bound_devices: self.bound_devices.clone(),
+        }
+    }
+}
+
 static DRIVERS: Mutex<Vec<DriverInfo>> = Mutex::new(Vec::new());
-static mut NEXT_DRIVER_ID: DriverId = 1;
+static NEXT_DRIVER_ID: Mutex<DriverId> = Mutex::new(1);
 
 pub fn init() {
     crate::println!("[KERNEL] Driver subsystem initialized");
 }
 
 pub fn register(name: &str, version: &str, types: &[DeviceType]) -> DriverId {
-    unsafe {
-        let id = NEXT_DRIVER_ID;
-        NEXT_DRIVER_ID += 1;
-        
-        let info = DriverInfo {
-            id,
-            name: String::from(name),
-            version: String::from(version),
-            supported_types: types.to_vec(),
-            bound_devices: Vec::new(),
-        };
-        
-        DRIVERS.lock().push(info);
-        crate::println!("[KERNEL] Registered driver: {} v{} (id={})", name, version, id);
-        id
-    }
+    let mut next_id = NEXT_DRIVER_ID.lock();
+    let id = *next_id;
+    *next_id = next_id.checked_add(1).expect("driver ID space exhausted");
+    DRIVERS.lock().push(DriverInfo {
+        id,
+        name: String::from(name),
+        version: String::from(version),
+        supported_types: types.to_vec(),
+        bound_devices: Vec::new(),
+    });
+    crate::println!("[KERNEL] Registered driver: {} v{} (id={})", name, version, id);
+    id
+}
+
+pub fn list() -> Vec<DriverInfo> {
+    DRIVERS.lock().iter().map(Clone::clone).collect()
 }
 
 pub fn count() -> usize {
