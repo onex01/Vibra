@@ -234,10 +234,13 @@ impl UsbDisk {
                         Ok(Sense { codes: (0x05, asc @ (0x20 | 0x24), 0), deferred: false }) if flush => Some(asc),
                         _ => None,
                     };
-                    // Unsupported opcode for CACHE(10) is not a verdict on
-                    // CACHE(16). Never fall back after deferred sense, a BOT
-                    // failure, or any uncertain command outcome.
-                    let try_16 = op == SYNCHRONIZE_CACHE && rejected == Some(0x20);
+                    // An explicit current rejection of the whole-LUN
+                    // CACHE(10) does not establish whether its whole-LUN
+                    // CACHE(16) equivalent is supported. Try it only after
+                    // valid current sense, never after deferred sense, a BOT
+                    // failure, or an uncertain command outcome.
+                    let try_16 = op == SYNCHRONIZE_CACHE
+                        && matches!(rejected, Some(0x20 | 0x24));
                     if flush {
                         *self.last_flush.lock() = Some(match rejected {
                             Some(asc) if !try_16 => FlushOutcome::Rejected(op, asc),
@@ -263,7 +266,11 @@ impl UsbDisk {
                     if mutating && matches!(sense, Ok(Sense { codes: (0x07, 0x27, _), deferred: false })) {
                         return Err(FsError::ReadOnly);
                     }
-                    if let Some(asc) = rejected { return Err(FsError::UsbCacheRejected(asc)); }
+                    if let Some(asc) = rejected {
+                        // `flush()` may retry this explicitly rejected command
+                        // using the whole-LUN CACHE(16) equivalent.
+                        return Err(FsError::UsbCacheRejected(asc));
+                    }
                     if mutating || attempt >= MAX_ATTEMPTS || !matches!(sense, Ok(Sense { codes: (0x02 | 0x06, _, _), deferred: false })) {
                         return Err(FsError::IoError);
                     }
@@ -486,7 +493,7 @@ impl DiskIo for UsbDisk {
         self.check_cache_rejection()?;
         if !self.cache_16.load(Ordering::Acquire) {
             match self.execute(&read10_cdb(SYNCHRONIZE_CACHE, 0, 0), None, false) {
-                Err(FsError::UsbCacheRejected(0x20)) => self.cache_16.store(true, Ordering::Release),
+                Err(FsError::UsbCacheRejected(0x20 | 0x24)) => self.cache_16.store(true, Ordering::Release),
                 result => return result,
             }
         }
@@ -712,8 +719,10 @@ mod tests {
             let model = state.as_mut().unwrap();
             model.attention_on = Some(0x35);
             model.sense = Some([5, asc, 0]);
+            model.reject_cache_16 = true;
+            model.cache_16_sense = Some([5, asc, 0]);
         });
-        fail_cache(0x24); // Invalid field in the CDB, even for whole LUN
+        fail_cache(0x24);
         assert!(disk.write(2, &[42; 512]).is_ok());
         assert!(matches!(disk.flush(), Err(FsError::UsbCacheRejected(0x24))));
         assert!(matches!(info.open().flush(), Err(FsError::UsbCacheRejected(0x24))));
@@ -722,7 +731,7 @@ mod tests {
         BOT.with(|state| {
             let state = state.borrow();
             let model = state.as_ref().unwrap();
-            assert_eq!(model.commands, [0, 0x12, 0x25, 0x2a, 0x35, 3]);
+            assert_eq!(model.commands, [0, 0x12, 0x25, 0x2a, 0x35, 3, 0x91, 3]);
             assert_eq!(model.cache_commands, [[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0]]);
         });
     }
@@ -759,7 +768,8 @@ mod tests {
                 let mut state = state.borrow_mut();
                 let model = state.as_mut().unwrap();
                 model.attention_on = Some(SYNCHRONIZE_CACHE);
-                model.reject_cache_16 = asc == 0x20;
+                model.reject_cache_16 = true;
+                model.cache_16_sense = Some([5, asc, 0]);
                 model.sense = Some([5, asc, 0]);
             });
             let error = info.open().flush().unwrap_err();
@@ -771,7 +781,7 @@ mod tests {
             BOT.with(|state| {
                 let state = state.borrow();
                 let cmds = &state.as_ref().unwrap().commands;
-                let tail = if asc == 0x20 { &[0x91, 3, 0x28][..] } else { &[0x28][..] };
+                let tail = &[0x91, 3, 0x28][..];
                 assert_eq!(&cmds[..5], [0, 0x12, 0x25, SYNCHRONIZE_CACHE, 3]);
                 assert_eq!(&cmds[5..], tail);
             });
@@ -809,6 +819,51 @@ mod tests {
         assert!(!info.is_live());
         BOT.with(|state| assert_eq!(state.borrow().as_ref().unwrap().commands,
             [0, 0x12, 0x25, 0x35, 3, 0x91, 0x91, 0x91]));
+    }
+
+    #[test]
+    fn invalid_field_cache_10_uses_only_a_successful_whole_lun_cache_16_barrier() {
+        use crate::drivers::usb::BOT;
+        let (mut disk, info) = UsbDisk::new(&transport(127, None)).unwrap();
+        BOT.with(|state| {
+            let mut state = state.borrow_mut();
+            let model = state.as_mut().unwrap();
+            model.attention_on = Some(SYNCHRONIZE_CACHE);
+            model.reject_cache_10 = true;
+            model.sense = Some([5, 0x24, 0]);
+        });
+
+        assert!(disk.flush().is_ok());
+        assert!(info.is_live());
+        assert_eq!(info.flush_status(), "SYNCHRONIZE CACHE(16): OK");
+        BOT.with(|state| {
+            let state = state.borrow();
+            let model = state.as_ref().unwrap();
+            assert_eq!(model.commands, [0, 0x12, 0x25, SYNCHRONIZE_CACHE, 3, SYNCHRONIZE_CACHE_16]);
+            assert_eq!(model.cache_commands, [[SYNCHRONIZE_CACHE, 0, 0, 0, 0, 0, 0, 0, 0, 0]]);
+        });
+    }
+
+    #[test]
+    fn cache_16_rejection_after_cache_10_invalid_field_remains_a_failure() {
+        use crate::drivers::usb::BOT;
+        let (mut disk, info) = UsbDisk::new(&transport(127, None)).unwrap();
+        BOT.with(|state| {
+            let mut state = state.borrow_mut();
+            let model = state.as_mut().unwrap();
+            model.attention_on = Some(SYNCHRONIZE_CACHE);
+            model.reject_cache_10 = true;
+            model.reject_cache_16 = true;
+            model.sense = Some([5, 0x24, 0]);
+        });
+
+        assert_eq!(disk.flush(), Err(FsError::UsbCacheRejected(0x20)));
+        assert!(info.is_live());
+        assert!(info.flush_status().contains("barrier rejected, read-only until reconnect"));
+        BOT.with(|state| assert_eq!(
+            state.borrow().as_ref().unwrap().commands,
+            [0, 0x12, 0x25, SYNCHRONIZE_CACHE, 3, SYNCHRONIZE_CACHE_16, 3]
+        ));
     }
 
     #[test]

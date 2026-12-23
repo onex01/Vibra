@@ -40,8 +40,10 @@ pub struct BotModel {
     pub sense_reply: Option<Vec<u8>>,
     pub commands: Vec<u8>,
     pub cache_commands: Vec<[u8; 10]>,
+    pub reject_cache_10: bool,
     pub reject_ranged_cache: bool,
     pub reject_cache_16: bool,
+    pub cache_16_sense: Option<[u8; 3]>,
     pub no_memory_stage: Option<usize>, // CBW=0, data=1, CSW=2
     pub timeout_on_csw: Option<u8>,
     pub fail_reset: bool,
@@ -111,7 +113,9 @@ impl BotModel {
             self.commands.push(op);
             if op == 0x35 {
                 self.cache_commands.push(data[15..25].try_into().unwrap());
-                if self.reject_ranged_cache && (data[17..21] != [0; 4] || data[22..24] != [0; 2]) {
+                if self.reject_cache_10
+                    || (self.reject_ranged_cache && (data[17..21] != [0; 4] || data[22..24] != [0; 2]))
+                {
                     self.sense = Some([5, 0x24, 0]); // INVALID FIELD IN CDB
                     fail = true;
                 }
@@ -121,7 +125,7 @@ impl BotModel {
                 assert_eq!(data[16..31], [0; 15]); // whole LUN, no IMMED or range
                 assert_eq!(len, 0);
                 fail |= self.reject_cache_16;
-                if self.reject_cache_16 { self.sense = Some([5, 0x20, 0]); }
+                if self.reject_cache_16 { self.sense = Some(self.cache_16_sense.unwrap_or([5, 0x20, 0])); }
             }
             self.pending = Some((op, data[4..8].try_into().unwrap(), len, len != 0, fail));
         }
