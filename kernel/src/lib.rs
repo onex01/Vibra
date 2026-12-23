@@ -222,10 +222,12 @@ pub fn init() -> BootConsole {
     boot_log::checkpoint();
 
     println!("[BOOT] Step 7.5: Network");
-    if let Some(mac) = crate::drivers::e1000::get_mac() {
+    if let Some(mac) = crate::drivers::e1000::get_mac()
+        .or_else(crate::drivers::rtl8139::get_mac)
+    {
         crate::net::init(mac);
     } else {
-        println!("[NET] e1000 not found; network not initialized");
+        println!("[NET] supported Ethernet controller not found; network not initialized");
     }
 
     println!("[BOOT] Step 8: Timer (RTC)");

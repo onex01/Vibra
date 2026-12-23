@@ -110,7 +110,9 @@ pub fn send_ethernet(dst: [u8; 6], ether_type: u16, payload: &[u8]) {
     frame[12..14].copy_from_slice(&ether_type.to_be_bytes());
     frame[14..].copy_from_slice(payload);
 
-    if crate::drivers::e1000::send_packet(&frame) {
+    let sent = crate::drivers::e1000::send_packet(&frame)
+        || crate::drivers::rtl8139::send_packet(&frame);
+    if sent {
         TX_PACKETS.fetch_add(1, Ordering::Relaxed);
         TX_BYTES.fetch_add(frame.len() as u64, Ordering::Relaxed);
     }
@@ -165,7 +167,7 @@ pub fn poll_recv_once() {
     }
 
     let mut buf = [0u8; 2048];
-    while let Some(len) = crate::drivers::e1000::recv_packet(&mut buf) {
+    while let Some(len) = recv_driver_packet(&mut buf) {
         handle_ethernet(&buf[..len]);
     }
 }
@@ -177,7 +179,7 @@ pub fn poll_recv() {
     }
 
     let mut buf = [0u8; 2048];
-    if let Some(len) = crate::drivers::e1000::recv_packet(&mut buf) {
+    if let Some(len) = recv_driver_packet(&mut buf) {
         handle_ethernet(&buf[..len]);
     }
 }
@@ -192,8 +194,13 @@ pub fn poll_recv_static() {
     }
 
     unsafe {
-        if let Some(len) = crate::drivers::e1000::recv_packet(&mut NET_BUF) {
+        if let Some(len) = recv_driver_packet(&mut NET_BUF) {
             handle_ethernet(&NET_BUF[..len]);
         }
     }
+}
+
+fn recv_driver_packet(buf: &mut [u8]) -> Option<usize> {
+    crate::drivers::e1000::recv_packet(buf)
+        .or_else(|| crate::drivers::rtl8139::recv_packet(buf))
 }
