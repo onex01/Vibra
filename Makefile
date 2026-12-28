@@ -27,6 +27,7 @@ UEFI_IMG ?= $(BUILD_DIR)/vibra-uefi_$(BUILD_DATE)_$(VERSION).img
 USB_IMG ?= $(BUILD_DIR)/vibra-usb_$(BUILD_DATE)_$(VERSION).img
 USB_DEBUG_IMG ?= $(BUILD_DIR)/vibra-usb-debug_$(BUILD_DATE)_$(VERSION).img
 INSTALL_USB_IMAGE ?= $(BUILD_DIR)/vibra-installer.img
+INSTALL_ISO_IMAGE ?= $(BUILD_DIR)/vibra-installer.iso
 
 # Загрузчик и прошивку можно закрепить на конкретной версии и SHA256.
 # По умолчанию поведение прежнее (latest), но для воспроизводимой сборки:
@@ -104,7 +105,7 @@ ifeq ($(ENABLE_USB),1)
 QEMU_FLAGS += $(USB_FLAGS)
 endif
 
-.PHONY: all build build-release run-release kernel smoke run clean setup install-kernel iso iso-release iso-smoke usb uefi-usb install-usb-image install-to-disk run-iso run-bios qemu-usb fs-test keyboard-test uhci-test clock-test ramfs-test ro-mount-test bad-fs-test nvme-test big-fs-test iso-test usb3-test ehci-test shell-test noserial-test serial-input-test check dist release-notes debug-variants iso-debug-noserial usb-debug-noserial build-script-test boot-log-kernel boot-log-test usb-storage-test usb-debug iso-debug read-boot-log vktst-test debug-image-test iso-debug-test iso-debug-noserial-test
+.PHONY: all build build-release run-release kernel smoke run clean setup install-kernel iso iso-release install-iso iso-smoke usb uefi-usb install-usb-image install-to-disk run-iso run-bios qemu-usb fs-test keyboard-test uhci-test clock-test ramfs-test ro-mount-test bad-fs-test nvme-test big-fs-test iso-test usb3-test ehci-test shell-test noserial-test serial-input-test check dist release-notes debug-variants iso-debug-noserial usb-debug-noserial build-script-test boot-log-kernel boot-log-test usb-storage-test usb-debug iso-debug read-boot-log vktst-test debug-image-test iso-debug-test iso-debug-noserial-test
 
 all: run
 
@@ -546,6 +547,13 @@ install-usb-image: boot-log-kernel
 	@USB_DEBUG_SIZE_MB="$(USB_DEBUG_SIZE_MB)" USB_DEBUG_ESP_MB="$(USB_DEBUG_ESP_MB)" \
 		USB_DEBUG_KERNEL_MB="$(USB_DEBUG_KERNEL_MB)" KERNEL_ELF="$(KERNEL_ELF)" \
 		bash scripts/build-installer-image.sh "$(abspath $(INSTALL_USB_IMAGE))"
+
+# Compact UEFI-only installer ISO: release kernel, RAM-only logs, no VIBRALOG.
+install-iso:
+	@$(MAKE) RELEASE=1 SERIAL_DEBUG=0 kernel
+	@KERNEL_ELF="$(abspath target/$(TARGET)/release/$(KERNEL_NAME))" \
+		LIMINE_DIR="$(abspath $(LIMINE_DIR))" \
+		bash scripts/build-install-iso.sh "$(abspath $(INSTALL_ISO_IMAGE))"
 
 # Explicitly writes the built image to a physical whole-disk device.
 install-to-disk: install-usb-image

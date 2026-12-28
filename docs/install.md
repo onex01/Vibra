@@ -4,6 +4,18 @@
 GPT image containing `VIBRA-ESP`, `VIBRA` (kernel), and `VIBRALOG` partitions.
 The target image path must not already exist.
 
+For a compact UEFI installer ISO, use:
+
+```sh
+make install-iso
+```
+
+This creates `build/vibra-installer.iso` from a release kernel. Override the
+output with `INSTALL_ISO_IMAGE=build/another-name.iso`; an existing file is
+never overwritten. The ISO boots Vibra in UEFI mode and keeps logs in RAM.
+It does not install anything on boot. For whole-disk installation, use the
+raw GPT image below. See the [hardware test instructions](hardware/rc26-acceptance.md).
+
 To write the whole image to a removable disk, first inspect device names with
 `lsblk`, then validate the intended target without writing:
 
