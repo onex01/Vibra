@@ -1412,11 +1412,18 @@ impl Fat32Fs {
             return Err(FsError::IsADirectory);
         }
         if slot.entry.attributes & 1 != 0 { return Err(FsError::ReadOnly); }
-        self.check_mutation(false)?;
+        self.check_mutation(true)?;
+        let (_, buf) = prepare_entry(&self.disk, &slot, 0, 0)?;
+        if crate::poll_cancel() { return Err(FsError::Cancelled); }
         self.revisions.watch(&slot).advance();
-        set_entry(&self.disk, &slot, 0, 0)?;
-        barrier(&self.disk)?;
+        self.publish_directory_sector(slot.sector, &buf)?;
         self.reclaim(slot.entry.get_cluster())
+    }
+
+    fn publish_directory_sector(&self, sector: u64, buf: &[u8; SECTOR_SIZE]) -> Result<(), FsError> {
+        let result = write_sector(&self.disk, sector, buf).and_then(|_| barrier(&self.disk));
+        if result.is_err() { self.uncertain.store(true, Ordering::Release); }
+        result
     }
 
     fn unlink_entry(&self, slot: &DirSlot) -> Result<(), FsError> {
@@ -1439,8 +1446,7 @@ impl Fat32Fs {
             let begin = if index == 0 { first } else { 0 };
             let end = if index == last { slot.offset + 32 } else { SECTOR_SIZE };
             for offset in (begin..end).step_by(32) { buf[offset] = 0xe5; }
-            write_sector(&self.disk, sector, &buf)?;
-            barrier(&self.disk)?;
+            self.publish_directory_sector(sector, &buf)?;
         }
         self.reclaim(slot.entry.get_cluster())
     }
@@ -1805,17 +1811,42 @@ impl FileSystem for Fat32Fs {
         if self.lookup(dest)?.is_some() { return Err(FsError::NotSupported); }
         let (from, _) = parent_cluster(&self.disk, &self.geo, source)?;
         let (to, name) = parent_cluster(&self.disk, &self.geo, dest)?;
-        // Только переименование в одном каталоге без изменения LFN-цепочки.
-        if from != to || slot.lfn_count != 0 { return Err(FsError::NotSupported); }
-        let name = to_83(&name).ok_or(FsError::NotSupported)?;
+        if from != to { return Err(FsError::NotSupported); }
+        let Some(first) = slot.offset.checked_sub(usize::from(slot.lfn_count) * 32) else {
+            // Changing more than one directory sector could expose an orphan
+            // LFN or two aliases pointing to the same chain after a crash.
+            return Err(FsError::NotSupported);
+        };
+        let alias = short_alias(self, to, &name)?;
+        let records = if to_83(&name).is_some() { Vec::new() } else { lfn_records(&name, &alias)? };
+        let needed = (records.len() + 1) * 32;
+        if needed > SECTOR_SIZE { return Err(FsError::NotSupported); }
         self.check_mutation(true)?;
         let mut buf = [0; SECTOR_SIZE];
         read_sector(&self.disk, slot.sector, &mut buf)?;
+        let mut entry = entry_bytes(&slot.entry);
+        if buf[slot.offset..slot.offset + 32] != entry { return Err(FsError::Busy); }
+        // Mark the old span free in memory. Reuse any contiguous run in this
+        // sector, including the old name. Never expose stale bytes past EOF.
+        for offset in (first..=slot.offset).step_by(32) { buf[offset] = 0xe5; }
+        let end = (0..SECTOR_SIZE).step_by(32).find(|&i| buf[i] == 0).unwrap_or(SECTOR_SIZE);
+        let start = (0..=SECTOR_SIZE - needed).step_by(32).find(|&start| {
+            let after = start + needed;
+            // Preserve a local end marker if the replacement consumes EOF.
+            (after <= end || after < SECTOR_SIZE)
+                && (start..after.min(end)).step_by(32).all(|i| buf[i] == 0xe5)
+        }).ok_or(FsError::NotSupported)?;
+        for (target, record) in buf[start..].chunks_exact_mut(32).zip(&records) {
+            target.copy_from_slice(record);
+        }
+        let after = start + needed;
+        entry[..11].copy_from_slice(&alias);
+        entry[12] &= !0x18; // clear the previous alias's lowercase flags
+        buf[after - 32..after].copy_from_slice(&entry);
+        if after > end { buf[after] = 0; }
         if crate::poll_cancel() { return Err(FsError::Cancelled); }
         self.revisions.watch(&slot).advance();
-        buf[slot.offset..slot.offset + 11].copy_from_slice(&name);
-        write_sector(&self.disk, slot.sector, &buf)?;
-        barrier(&self.disk)
+        self.publish_directory_sector(slot.sector, &buf)
     }
 
     fn remove(&mut self, path: &str) -> Result<(), FsError> {

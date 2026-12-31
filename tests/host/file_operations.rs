@@ -933,6 +933,64 @@ fn fat_lfn_aliases_unicode_limits_and_invalid_records() {
 }
 
 #[test]
+fn fat_rename_changes_only_one_sector_and_preserves_the_chain() {
+    let disk = MemDisk::fat32();
+    let mut fs = Fat32Fs::new_rw(Box::new(disk.clone())).unwrap();
+    fs.create("/REPORT~1.TXT").unwrap().write(b"neighbor").unwrap();
+    let mut old = fs.create("/A.TXT").unwrap();
+    old.write(&[42; 1150]).unwrap();
+    let (cluster, size, slot) = fs.lookup("/A.TXT").unwrap().unwrap();
+    let mut src = "/A.TXT";
+    for dst in ["/Report with spaces.txt", "/Отчёт за год 😀.txt", "/B.TXT"] {
+        let before = disk.snapshot();
+        let writes = disk.0.lock().unwrap().writes;
+        fs.rename(src, dst).unwrap();
+        assert_eq!(disk.0.lock().unwrap().writes, writes + 1);
+        let after = disk.snapshot();
+        let base = slot.sector as usize * 512;
+        assert_eq!(before[..base + 32], after[..base + 32]);
+        assert_eq!(before[base + 512..], after[base + 512..]);
+        assert_eq!(old.write(b"!"), Err(FsError::Busy));
+        let ro = Fat32Fs::new(Box::new(disk.clone())).unwrap();
+        assert!(!ro.exists(src));
+        let (head, bytes, _) = ro.lookup(dst).unwrap().unwrap();
+        assert_eq!((head, bytes), (cluster, size));
+        if dst.starts_with("/Report") { assert!(ro.same_file(dst, "/REPORT~2.TXT").unwrap()); }
+        src = dst;
+    }
+    let before = disk.snapshot();
+    assert_eq!(fs.rename(src, "/REPORT~1.TXT"), Err(FsError::NotSupported));
+    assert_eq!(fs.rename(src, "/bad?name"), Err(FsError::InvalidPath));
+    assert_eq!(fs.rename(src, &format!("/{}", "a".repeat(255))), Err(FsError::NotSupported));
+    assert_eq!(before, disk.snapshot());
+}
+
+#[test]
+fn fat_uncertain_directory_write_retires_mutations() {
+    for op in ["rename", "remove", "truncate"] {
+        for flush in [false, true] {
+            let disk = MemDisk::fat32();
+            let mut fs = Fat32Fs::new_rw(Box::new(disk.clone())).unwrap();
+            fs.create("/A").unwrap().write(b"file").unwrap();
+            {
+                let mut state = disk.0.lock().unwrap();
+                if flush { state.fail_flush = Some(state.flushes + 1); }
+                else { state.fail_after_write = Some(2); }
+            }
+            let result = match op {
+                "rename" => fs.rename("/A", "/new long name"),
+                "remove" => fs.remove("/A"),
+                _ => fs.truncate("/A"),
+            };
+            assert_eq!(result, Err(FsError::IoError));
+            let writes = disk.0.lock().unwrap().writes;
+            assert_eq!(fs.mkdir("/NEW"), Err(FsError::IoError));
+            assert_eq!(disk.0.lock().unwrap().writes, writes);
+        }
+    }
+}
+
+#[test]
 fn fat_lfn_staged_suffix_is_hidden_if_publication_fails() {
     let disk = MemDisk::fat32();
     let mut fs = Fat32Fs::new_rw(Box::new(disk.clone())).unwrap();
@@ -971,13 +1029,14 @@ fn fat_lfn_external_image() {
     let mut fs = Fat32Fs::new_rw(Box::new(Image(file))).unwrap();
     fs.mkdir("/Test directory").unwrap();
     fs.create("/Test directory/Long file name.txt").unwrap().write(b"vibra").unwrap();
+    fs.rename("/Test directory/Long file name.txt", "/Test directory/Renamed file with spaces.txt").unwrap();
     fs.create(&format!("/{}", "x".repeat(255))).unwrap();
     fs.sync("/").unwrap();
-    let out = Command::new("mtype").arg("-i").arg(&path).arg("::/Test directory/Long file name.txt").output().unwrap();
+    let out = Command::new("mtype").arg("-i").arg(&path).arg("::/Test directory/Renamed file with spaces.txt").output().unwrap();
     assert!(out.status.success());
     assert_eq!(out.stdout, b"vibra");
     assert!(Command::new("fsck.fat").arg("-n").arg(&path).status().unwrap().success());
-    fs.remove("/Test directory/Long file name.txt").unwrap();
+    fs.remove("/Test directory/Renamed file with spaces.txt").unwrap();
     fs.rmdir("/Test directory").unwrap();
     fs.remove(&format!("/{}", "x".repeat(255))).unwrap();
     fs.unmount().unwrap();
