@@ -491,6 +491,15 @@ pub unsafe fn pci_write_u32_config(bus: u8, dev: u8, func: u8, offset: u8, value
     pci_write_u32(bus, dev, func, offset & 0xFC, value);
 }
 
+/// Enable port I/O and bus mastering for a device with an I/O BAR.
+pub unsafe fn enable_io_bus_master(bus: u8, dev: u8, func: u8) {
+    config_io(|| {
+        outl(CONFIG_ADDR, config_address(bus, dev, func, 0x04));
+        let command = inl(CONFIG_DATA) as u16;
+        outw(CONFIG_DATA, command | 5);
+    });
+}
+
 /// Включить Bus Master (bit 2) для PCI устройства — необходимо для DMA
 pub unsafe fn enable_bus_master(bus: u8, dev: u8, func: u8) {
     // 0x04 — command (16 бит) + status (16 бит, W1C). Читать/писать 32 бита
