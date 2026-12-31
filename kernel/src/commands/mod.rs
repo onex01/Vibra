@@ -17,6 +17,7 @@ pub mod pwd;
 pub mod uptime;
 pub mod quit;
 pub mod diag;
+mod field;
 pub mod diag_hw;
 pub mod diag_usb;
 pub mod log;

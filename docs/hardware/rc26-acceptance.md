@@ -7,7 +7,8 @@
 
 ## Первый проход — только чтение
 
-Для UEFI собрать `make install-iso` и записать `sha256sum build/vibra-installer.iso`.
+Для ThinkPad T450 подготовлен [отдельный образ без COM1](t450/field.md)
+с проверкой чтения USB через `diag field`. Для остальных проверок UEFI собрать `make install-iso` и записать `sha256sum build/vibra-installer.iso`.
 Загрузить ISO с отдельного тестового носителя через разовое меню загрузки UEFI
 (либо как виртуальный CD, если сервер это умеет). Образ оставляет журналы в RAM.
 Для отдельного прогона с CSM/BIOS использовать `make iso-release` и записать

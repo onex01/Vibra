@@ -108,6 +108,7 @@ FAT32-том с BPB-меткой `VIBRALOG` доступен в VFS только
 | `diag heap-test`, `diag heap-check`, `diag heap-big [MiB]` | стресс, целостность free-list, рост кучи |
 | `diag timer` | источники времени, RTC, частота IRQ |
 | `diag keyboard` | состояние 8042, scan set, очереди PS/2 и USB HID |
+| `diag field` | [краткий отчёт](hardware/t450/field.md) и чтение PROBE.BIN на единственном USB FAT32 разделе VIBRA-CHECK |
 | `diag usb` | контроллеры xHCI/EHCI/UHCI, корневые порты (CCS/PED/speed/`PORTSC`), устройства, storage |
 | `diag blk` (алиас `diag disk`) | порты AHCI, IDE/NVMe, сигнатуры ФС, DMA-ошибки |
 | `diag apic` | LAPIC/IOAPIC и маршрутизация |

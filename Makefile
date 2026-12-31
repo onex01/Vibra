@@ -665,3 +665,14 @@ install-test:
 http-test:
 	@$(MAKE) kernel RELEASE=1 SERIAL_DEBUG=1
 	@QEMU="$(QEMU)" python3 scripts/qemu-http-test.py
+
+# Diagnostic UEFI stick with RAM logging and a known, unaligned test file.
+FIELD_IMG ?= $(BUILD_DIR)/vibra-field-$(shell git rev-parse --short HEAD).img
+.PHONY: field-image field-test
+field-image:
+	@$(MAKE) kernel RELEASE=1 SERIAL_DEBUG=0
+	@FIELD_CHECK=1 UEFI_USB_OVERWRITE=0 USB_SIZE_MB=128 UEFI_USB_IMAGE="$(FIELD_IMG)" \
+		KERNEL_ELF=target/$(TARGET)/release/$(KERNEL_NAME) bash scripts/build-uefi-usb.sh
+
+field-test:
+	@QEMU="$(QEMU)" python3 scripts/qemu-field-test.py "$(FIELD_IMG)"
