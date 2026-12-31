@@ -79,8 +79,10 @@ def test():
         run_guest(work, disk, iso, [
             ('mount /src iso9660 sr0', 'OK (iso9660, ro)'),
             ('mount /dst fat32 sda1 rw', 'OK (fat32, rw)'),
+            ('df', 'Block devices:'),
             ('hostname first', 'Hostname set to: first'),
             ('install /src /dst', 'UEFI installation verified on /dst (AC121234)'),
+            ('fsck /dst', 'Unreferenced clusters=0'),
             ('umount /dst', 'Unmounted /dst')])
 
         def read_file(name):

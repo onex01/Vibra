@@ -15,6 +15,7 @@ pub enum FsError {
     NotFound,
     PermissionDenied,
     IoError,
+    CrossLink(u32),
     InvalidPath,
     AlreadyExists,
     NotEmpty,
@@ -40,6 +41,7 @@ impl fmt::Display for FsError {
             FsError::NotFound => write!(f, "File or directory not found"),
             FsError::PermissionDenied => write!(f, "Permission denied"),
             FsError::IoError => write!(f, "I/O error"),
+            FsError::CrossLink(cluster) => write!(f, "Multiple owners or a cycle at cluster {cluster}"),
             FsError::InvalidPath => write!(f, "Invalid path"),
             FsError::AlreadyExists => write!(f, "File already exists"),
             FsError::NotEmpty => write!(f, "Directory not empty"),
@@ -193,11 +195,25 @@ impl CommitError {
     }
 }
 
+/// Allocation units from the on-disk allocation table. Orphans require a tree walk.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AllocationReport {
+    pub unit_bytes: u32,
+    pub total: u32,
+    pub free: u32,
+    pub bad: u32,
+    pub orphans: Option<u32>,
+    pub free_hint: Option<u32>,
+}
+
 /// Трейт для файловой системы
 pub trait FileSystem: Send + Sync {
     /// Preflight sibling names before merging into an existing directory.
     fn check_merge_names(&self, _dir: &str, _entries: &[DirEntry]) -> Result<(), FsError> { Ok(()) }
     fn name(&self) -> &str;
+    fn allocation_report(&self, _check_owners: bool) -> Result<AllocationReport, FsError> {
+        Err(FsError::NotSupported)
+    }
     fn mount(&mut self) -> Result<(), FsError>;
     fn unmount(&mut self) -> Result<(), FsError>;
     fn is_unavailable_usb(&self) -> bool { false }

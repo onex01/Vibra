@@ -470,6 +470,13 @@ fn resolve_fs(path: &str) -> Result<(mount::FsHandle, String, bool), FsError> {
     Ok((handle, relative_path, readonly))
 }
 
+/// Inspect an exact mount without holding the mount table across disk I/O.
+pub fn allocation_report(path: &str, check_owners: bool) -> Result<AllocationReport, FsError> {
+    let path = resolve_path(&get_current_dir(), path);
+    let (handle, _) = VFS_MANAGER.mount_table.lock().exact_handle(&path)?;
+    handle.with(|fs| fs.allocation_report(check_owners))
+}
+
 /// Попытаться найти и открыть файл через VFS.
 pub fn vfs_open(path: &str) -> Result<Box<dyn File>, FsError> {
     let (handle, target, readonly) = resolve_fs(path)?;

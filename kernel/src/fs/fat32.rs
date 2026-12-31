@@ -348,6 +348,15 @@ fn alloc_cluster(
     Err(FsError::DiskFull)
 }
 
+fn fsinfo_count(buf: &[u8; SECTOR_SIZE]) -> Option<u32> {
+    if buf[..4] != 0x4161_5252u32.to_le_bytes()
+        || buf[484..488] != 0x6141_7272u32.to_le_bytes()
+        || buf[508..512] != [0, 0, 0x55, 0xaa] {
+        return None;
+    }
+    Some(u32::from_le_bytes(buf[488..492].try_into().ok()?))
+}
+
 /// FSInfo: подсказка ОС о числе свободных кластеров и следующем свободном.
 /// Ошибки игнорируются — это лишь оптимизация, том остаётся консистентным.
 fn update_fsinfo(
@@ -361,15 +370,7 @@ fn update_fsinfo(
     }
     let mut buf = [0u8; SECTOR_SIZE];
     read_sector(disk, geo.fs_info_sector as u64, &mut buf)?;
-    if u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) != 0x4161_5252 {
-        return Ok(());
-    }
-    if u32::from_le_bytes([buf[484], buf[485], buf[486], buf[487]]) != 0x6141_7272 {
-        return Ok(());
-    }
-
-    if buf[508..512] != [0, 0, 0x55, 0xaa] { return Ok(()); }
-    let free = u32::from_le_bytes([buf[488], buf[489], buf[490], buf[491]]);
+    let Some(free) = fsinfo_count(&buf) else { return Ok(()) };
     if free != u32::MAX {
         let adjusted = if free > geo.total_clusters { None }
             else if released { free.checked_add(1).filter(|&v| v <= geo.total_clusters) }
@@ -627,6 +628,12 @@ impl FatReader<'_> {
 /// storage still referenced by a directory entry. Include directories and
 /// allocated file tails beyond EOF. Ignore only actual FAT dot records.
 fn validate_ownership(disk: &IoSlot<Box<dyn DiskIo>>, geo: &Fat32Geo, cancel: bool) -> Result<(), FsError> {
+    ownership_bitmap(disk, geo, cancel, false).map(|_| ())
+}
+
+fn ownership_bitmap(
+    disk: &IoSlot<Box<dyn DiskIo>>, geo: &Fat32Geo, cancel: bool, diagnostic: bool,
+) -> Result<Vec<u8>, FsError> {
     // Keep a bounded budget on a kernel with a 64 MiB heap. Refuse writes
     // when ownership cannot be established within it. RO needs no bitmap.
     const MAX_BITMAP_BYTES: usize = 8 * 1024 * 1024;
@@ -640,7 +647,9 @@ fn validate_ownership(disk: &IoSlot<Box<dyn DiskIo>>, geo: &Fat32Geo, cancel: bo
         let index = (cluster - 2) as usize;
         let bit = 1 << (index % 8);
         let byte = &mut seen[index / 8];
-        if *byte & bit != 0 { return Err(FsError::IoError); }
+        if *byte & bit != 0 {
+            return Err(if diagnostic { FsError::CrossLink(cluster) } else { FsError::IoError });
+        }
         *byte |= bit;
         Ok(())
     };
@@ -652,7 +661,7 @@ fn validate_ownership(disk: &IoSlot<Box<dyn DiskIo>>, geo: &Fat32Geo, cancel: bo
     dirs.try_reserve(1).map_err(|_| FsError::ResourceLimit)?;
     dirs.push(geo.root_cluster);
     while let Some(start) = dirs.pop() {
-        visit_dir(disk, geo, start, cancel, false, |slot, _| {
+        visit_dir(disk, geo, start, cancel, diagnostic, |slot, _| {
             if is_dot_entry(&slot) { return Ok(()); }
             fat.entry_chain(&slot, cancel, &mut mark)?;
             if slot.entry.is_directory() {
@@ -663,7 +672,7 @@ fn validate_ownership(disk: &IoSlot<Box<dyn DiskIo>>, geo: &Fat32Geo, cancel: bo
             Ok(())
         })?;
     }
-    Ok(())
+    Ok(seen)
 }
 
 fn find_in_dir(
@@ -1663,6 +1672,38 @@ impl File for Fat32File {
 impl FileSystem for Fat32Fs {
     fn name(&self) -> &str {
         "fat32"
+    }
+
+    fn allocation_report(&self, check_owners: bool) -> Result<AllocationReport, FsError> {
+        let geo = &self.geo;
+        let owners = check_owners.then(|| ownership_bitmap(&self.disk, geo, true, true)).transpose()?;
+        let mut report = AllocationReport {
+            unit_bytes: geo.cluster_size,
+            total: geo.total_clusters,
+            orphans: check_owners.then_some(0),
+            ..AllocationReport::default()
+        };
+        let mut fat = FatReader::new(&self.disk, geo);
+        fat.check_mirrors = true;
+        for index in 0..geo.total_clusters {
+            if index % 128 == 0 && crate::poll_cancel() { return Err(FsError::Cancelled); }
+            match fat.get(index + 2)? {
+                FAT_FREE => report.free += 1,
+                0x0fff_fff7 => report.bad += 1,
+                link if is_end_of_chain(link) || geo.cluster_to_sector(link).is_some() => {
+                    if let (Some(map), Some(lost)) = (&owners, &mut report.orphans) {
+                        if map[index as usize / 8] & (1 << (index % 8)) == 0 { *lost += 1; }
+                    }
+                }
+                _ => return Err(FsError::IoError),
+            }
+        }
+        if check_owners && !matches!(geo.fs_info_sector, 0 | 0xffff) {
+            let mut buf = [0; SECTOR_SIZE];
+            read_sector(&self.disk, u64::from(geo.fs_info_sector), &mut buf)?;
+            report.free_hint = fsinfo_count(&buf).filter(|&n| n != u32::MAX);
+        }
+        Ok(report)
     }
 
     fn mount(&mut self) -> Result<(), FsError> {

@@ -85,6 +85,7 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "edit",    help: "edit/create file contents",  func: edit::run },
     Command { name: "echo",    help: "print text to screen",       func: echo::run },
     Command { name: "rm",      help: "remove file or directory",   func: rm::run },
+    Command { name: "fsck",    help: "inspect FAT32 allocation without repairs", func: df::fsck },
     Command { name: "df",      help: "show disk/filesystem usage", func: df::run },
     Command { name: "uptime",  help: "show system uptime",         func: uptime::run },
     Command { name: "neofetch", help: "system info (logo + info)",  func: neofetch::run },

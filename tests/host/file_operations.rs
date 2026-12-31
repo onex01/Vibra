@@ -1105,6 +1105,10 @@ fn fat_fsinfo_requires_all_signatures_and_preserves_unknown_counts() {
         let mut fs = Fat32Fs::new_rw(Box::new(disk.clone())).unwrap();
         fs.mkdir("/test").unwrap();
         let read = |offset| u32::from_le_bytes(disk.snapshot()[offset..offset+4].try_into().unwrap());
+        let report = fs.allocation_report(true).unwrap();
+        assert_eq!(report.free_hint, (valid && expected != u32::MAX).then_some(expected));
+        assert_eq!(report.free, 123);
+        assert_eq!(report.orphans, Some(0));
         assert_eq!(read(1000usize), expected);
         assert_eq!(read(1004), if valid { 4 } else { 0 });
         fs.rmdir("/test").unwrap();
@@ -1206,4 +1210,42 @@ fn recycled_identical_directory_record_invalidates_old_writer_and_replacement() 
     let mut data = [0; 3];
     fs.open("/A").unwrap().read(&mut data).unwrap();
     assert_eq!(&data, b"new");
+}
+
+#[test]
+fn fat_allocation_report_counts_orphans_bad_clusters_and_crosslinks_without_changes() {
+    let disk = MemDisk::fat32();
+    let mut fs = Fat32Fs::new_rw(Box::new(disk.clone())).unwrap();
+    fs.create("/A").unwrap().write(&[1; 700]).unwrap();
+    fs.create("/B").unwrap().write(&[2; 512]).unwrap();
+    let (_, _, b) = fs.lookup("/B").unwrap().unwrap();
+    drop(fs);
+    {
+        let mut state = disk.0.lock().unwrap();
+        state.image[536..540].copy_from_slice(&7u32.to_le_bytes());
+        state.image[540..544].copy_from_slice(&0x0fff_ffffu32.to_le_bytes());
+        state.image[544..548].copy_from_slice(&0x0fff_fff7u32.to_le_bytes());
+        state.read_only = true;
+        state.writes = 0;
+    }
+    let root = "/fsck-report";
+    mount_fat32(root, Box::new(disk.clone())).unwrap();
+    let before = disk.snapshot();
+    let expected = AllocationReport { total: 126, free: 119, bad: 1, unit_bytes: 512,
+        orphans: Some(2), free_hint: None };
+    assert_eq!(allocation_report(root, true).unwrap(), expected);
+    assert_eq!(allocation_report(root, false).unwrap(), AllocationReport { orphans: None, ..expected });
+    assert_eq!(allocation_report("/fsck-report/A", true), Err(FsError::NotFound));
+    for check in [false, true] {
+        CANCEL_AFTER.set(Some(0));
+        assert_eq!(allocation_report(root, check), Err(FsError::Cancelled));
+    }
+    assert_eq!(disk.snapshot(), before);
+    let offset = b.sector as usize * 512 + b.offset + 26;
+    disk.0.lock().unwrap().image[offset..offset+2].copy_from_slice(&4u16.to_le_bytes());
+    assert_eq!(allocation_report(root, true), Err(FsError::CrossLink(4)));
+    disk.0.lock().unwrap().image[528..532].copy_from_slice(&3u32.to_le_bytes());
+    assert!(allocation_report(root, true).is_err());
+    assert_eq!(disk.0.lock().unwrap().writes, 0);
+    vfs_unmount(root).unwrap();
 }
