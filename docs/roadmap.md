@@ -53,8 +53,8 @@ FAT32 (rw), ext2/3/4 (ro, extents/64bit/htree), NTFS (ro, MFT/index),
 **Ввод.** PS/2 (Set 1/2, polling fallback), USB HID boot keyboard на xHCI,
 UHCI-клавиатуры, PS/2 мышь (базово).
 
-**Сеть.** e1000 (RX/TX, ARP, IPv4, ICMP), RTL8139 (инициализация),
-`ping`, `ifconfig`; DHCP/TCP/UDP нет.
+**Сеть.** e1000 и RTL8139 в QEMU, ARP, IPv4, ICMP, UDP, ping,
+ifconfig и udpecho. Адрес статический. DHCP, TCP, DNS и HTTP отсутствуют.
 
 **Диагностика и UX.** `vktst`, `diag` (21 подкоманда), `top`, `free`, `tree`,
 `ls -l/-a`, `mount/umount/sync`, история, Tab, `Ctrl+C/Ctrl+Z`,
@@ -89,7 +89,8 @@ DMA-адрес из таблиц страниц, read-only по умолчани
 - [x] `detect_fs_type` различает FAT12/16/32 по BPB; маленькие FAT32-тома
   не путаются с FAT16.
 - [x] FAT32 создаёт длинные имена файлов и каталогов. См. [аудит](network-storage-usb-audit.md).
-- [ ] FAT32: корректный FSInfo и обновление free_clusters.
+- [x] FAT32 проверяет сигнатуры FSInfo и границы счётчика свободных кластеров.
+- [ ] Сверка правдоподобного, но устаревшего счётчика с полной FAT.
 - [ ] FAT32: порядок записи «данные → размер → FAT» зафиксировать
   тестом `power-loss` (обрыв QEMU через `quit`/SIGKILL на разных этапах).
 - [ ] `fsck`-lite: проверка цепочки кластеров, потерянных кластеров и
@@ -835,15 +836,15 @@ Read-only база есть; серия добавляет безопасную 
 ### 0.4.2 — запись: FAT32 и общая модель
 
 - [ ] Явный write-path в VFS: `open(O_RDWR)`, `flush`, `fsync`, `truncate`.
-- [ ] FAT32: LFN-создание, переименование, `mkdir/rmdir`, `free_clusters`,
-  зеркалирование FAT.
+- [x] Создание и удаление файлов и каталогов FAT32 с длинными именами.
+- [ ] Прямое переименование LFN и проверка восстановления после разбежки копий FAT.
 - [ ] Порядок записи и crash-consistency: журнал намерений в свободных
   кластерах (мини-FAT-journal) либо чётко задокументированный «last write
   wins».
 - [ ] `mount rw` требует отдельного подтверждения на устройстве без метки
   тестового носителя (сейчас просто `rw`).
-- [ ] Тест: `make write-test` — 100 циклов записи и `fsck.fat` после
-  каждого; обрыв питания на каждом этапе.
+- [x] [make write-test](testing.md) выполняет 100 циклов записи на образе с fsck.fat и mtype.
+- [ ] Обрыв питания на каждом этапе с проверкой восстановления.
 
 ### 0.4.3 — запись по одной ФС: exFAT, затем ext и NTFS
 
@@ -932,9 +933,11 @@ Read-only база есть; серия добавляет безопасную 
 ### 0.6.2 — IPv4
 
 - [ ] DHCP client (discover/offer/request/ack, lease, renew).
-- [ ] ARP cache с таймаутами, gratuitous ARP, proxy ARP не нужен.
+- [x] Кэш ARP ограничен 64 записями со сроком жизни 60 секунд.
+- [ ] Gratuitous ARP.
 - [ ] IP fragmentation/reassembly (минимум для ping большого размера).
-- [ ] UDP: сокеты, checksum, порты.
+- [x] UDP/IPv4 с привязкой порта, очередью, проверкой суммы и ограничением MTU.
+- [x] make udp-test проверяет полный обмен с хостом на e1000 и [RTL8139](rtl8139.md).
 - [ ] ICMP: echo, unreachable, time exceeded.
 
 ### 0.6.3 — TCP и приложения
@@ -1068,7 +1071,7 @@ Read-only база есть; серия добавляет безопасную 
 - [!] Нет SMP, per-CPU данных и TLB shootdown.
 - [!] Нет userland ABI: per-process CR3, ELF, fork/exec, сигналов.
 - [!] FPU/SIMD-контекст не сохраняется между задачами.
-- [!] Нет DHCP/UDP/TCP/DNS; сеть — статический адрес QEMU.
+- [!] Нет DHCP/TCP/DNS; сеть — статический адрес QEMU.
 - [!] Нет backtrace с символами в panic.
 - [!] Нет `umount`-защиты от открытых файлов (файлы не отслеживаются).
 - [!] Нет проверки целостности ФС при монтировании.

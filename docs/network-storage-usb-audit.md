@@ -1,119 +1,77 @@
-# Audit and implementation path: storage, USB, and networking
+# План работ по файловым системам, USB и сети
 
-This audit compares `docs/roadmap.md` with the current source tree and the
-recent hardware reports. Roadmap status is treated as a claim to verify, not
-as proof of real-hardware support.
+Исходная ревизия cca02e6. Сверка опирается на историю Git, исходный код,
+[дорожную карту](roadmap.md), [матрицу оборудования](hardware/matrix.md)
+и отчёты о T450. Подтверждения на физической машине для новых изменений нет.
 
-## Current state
+## Что работает и где проходят границы
 
-### Filesystems and storage
+| Область | Реализация и пробелы | Ближайшая проверка |
+|---|---|---|
+| FAT32, rc.11 и 0.4.2 | Явный rw, цепочки кластеров и их владельцы, зеркала FAT, замена через stage/commit, создание и удаление LFN. Прямой rename ограничен 8.3 внутри каталога | Обрыв питания до и после каждого барьера, fsck и повторное чтение |
+| VFS | Есть File и PendingWrite. Не хватает единой модели режимов открытия, fsync, truncate и учёта открытых дескрипторов | Удерживать файл при umount, проверять Busy, после закрытия повторять операцию |
+| VibraFS | В репозитории уже есть отдельный RW-драйвер с плоским каталогом на 31 запись и подготовкой содержимого в памяти. Это расходится с правилом AGENTS.md о записи только на FAT32 | Отдельно согласовать режим допуска, перейти к потоковой записи. Текущая работа не расширяет допуск |
+| Другие ФС, 0.4.3 | exFAT и ext2 имеют эксперименты замены на хосте. NTFS имеет проверку допуска без записи. В ядре эти драйверы, ext3/4 и Btrfs читают. ISO9660 остаётся RO | Проверять каждый новый формат на одноразовых образах до допуска к записи на носитель |
+| USB, rc.30 и 0.5.1 | xHCI, EHCI, UHCI, BOT и HID частично реализованы. has_uas_interface распознаёт протокол, транспорта UAS нет. OHCI и перечисления за хабом нет | Два USB-диска, отключение одного во время I/O, повторное подключение без оживления старых окон |
+| Сеть, 0.6 | e1000 и RTL8139 обмениваются UDP в QEMU. Статический IPv4, ARP, ICMP. Wi-Fi status показывает оборудование, ассоциации и передачи данных нет | DHCP с продлением аренды, DNS на локальной зоне, затем TCP с потерями и HTTP GET с побайтовой сверкой |
 
-- FAT32 has an explicit, opt-in read/write mount. It supports staged file
-  replacement, cluster ownership checks, FAT mirror handling, and flushes.
-  LFN creation works. Direct rename and removal still reject long names.
-  FSInfo is advisory. VibraFS already has a separate flat RW implementation
-  with 31 entries and in-memory staging (see vibrafs.md). It diverges from
-  the FAT32-only rule in AGENTS.md. This work does not extend that exception.
-- ext2/ext3/ext4, NTFS, exFAT, ISO9660, and Btrfs are read-only in the kernel.
-  Host-side image experiments for ext2/exFAT are narrow experiments, not kernel
-  write support. Do not enable RW mounts based on those experiments.
-- The VFS has file read/write/seek and staged replacement interfaces, but no
-  complete open-flags/fsync/truncate contract. FAT32 provides some operations
-  outside a uniform VFS open-mode model.
-- The roadmap's FAT32 power-loss, `fsck`-lite, repeated-cycle and open-file
-  unmount checks remain important acceptance gaps.
+При поиске заглушек важно, что naked_stub в task и syscall служат точками
+входа. Конечная запись индекса NTFS отмечает конец ключей. Реальные пробелы
+видны по NotSupported в драйверах, маршрутизации пакетов и тестам операций.
 
-### USB
+## FAT32
 
-- xHCI and EHCI BOT/SCSI paths, hotplug, USB storage and xHCI boot keyboard
-  exist. This is substantial functionality, not a placeholder-only subsystem.
-- UAS is identified but unsupported. Device enumeration behind hubs is not
-  implemented. USB storage identity/re-numbering and multi-device stability
-  remain roadmap gaps. Controller recovery after command timeout also needs
-  dedicated tests and conservative DMA-stop guarantees.
-- QEMU coverage does not establish support for all host controllers or
-  physical devices. T450 logs show USB storage can enumerate/read, while one
-  device rejects cache synchronization and must remain ineligible for writes.
+В начале работы тест создания Long file name.txt возвращал NotSupported в
+Fat32Fs::stage. Создание и mkdir теперь выбирают свободный псевдоним ~n,
+кодируют до 255 единиц UTF-16 и проверяют последовательность записей,
+тип, кластер и контрольную сумму. Поиск использует Unicode uppercase из
+Rust без таблицы OEM конкретной ОС. Имена 8.3 сохраняются в верхнем регистре.
+Удалённые серии повторно используются внутри сектора. При росте каталога
+сначала присоединяется обнулённый кластер. За старым концом каталога
+пишутся хвост имени и псевдоним. Барьер предшествует публикации первого
+сектора. При отказе может остаться пустое место в каталоге. Журнала нет.
 
-### Networking
+При удалении драйвер запоминает физические секторы имени, включая переходы
+между несмежными кластерами. Сначала удаляет псевдоним, в конце освобождает
+цепочку. Повреждённая последовательность LFN останавливает обход с ошибкой I/O.
+После прерывания многосекторного удаления может потребоваться внешний fsck.
+FSInfo не определяет размещение. Сигнатуры и границы проверяются, но
+устаревший правдоподобный счётчик пока не сверяется с полной FAT.
 
-- e1000 is connected to the existing ARP/IPv4/ICMP path. RTL8139 was recently
-  added to the data path. DHCP, UDP sockets, TCP, DNS, fragmentation and HTTP
-  are absent; Wi-Fi discovery is not a Wi-Fi data path.
-- Initial networking should stay synchronous/polling until buffers, packet
-  validation and timeouts are covered; interrupts/MSI and asynchronous work
-  belong after a safe event/ownership model exists.
+[Хостовые проверки](testing.md) включают make file-operations-test и
+make write-test. Второй тест выполняет 100 циклов на образе с проверками
+fsck.fat и mtype. Он не покрывает потерю питания и команду cp в QEMU.
 
-## Recommended implementation order
+## Последовательность расширения RW
 
-1. FAT32 LFN creation and mutations. Keep explicit RW opt-in. Test UTF-16 LFN
-   encoding, short-name aliases, case-insensitive collisions, record runs,
-   directory growth, and injected write/flush failures; validate disk images
-   with `fsck.fat` and reopen them through the kernel driver.
-2. FAT32 FSInfo validation/update and allocation accounting. Treat unknown or
-   invalid counters as unknown; never let a stale hint decide correctness.
-3. FAT32 crash behavior and read-only consistency reporting: deterministic
-   write-failure injection, power-cut snapshots, chain ownership/cross-link
-   checks, then repeated host/QEMU cycles. Define exact limits and refusal
-   behavior for large volumes.
-4. VFS write lifecycle: explicit open mode, flush/fsync, truncate, and open
-   handle tracking so `umount` refuses active files. Port FAT32 first, keeping
-   RO drivers' write behavior explicit.
-5. Filesystem expansion only after image-level crash protocol and kernel
-   integration tests: exFAT, then ext2; ext4 and NTFS require separate design
-   decisions for journal/recovery semantics and metadata checksums. Until then
-   retain read-only behavior and clear `NotSupported` errors.
-6. USB reliability: command timeout recovery with proven controller/DMA
-   quiescence, then stable device identities/multiple devices, then hub
-   descriptor and port state handling, bounded recursive enumeration, and
-   finally UAS only if a suitable test transport is available.
-7. Network foundations: packet parser/checksum tests, link state and NIC
-   receive/transmit behavior per supported controller, ARP cache, DHCP and
-   UDP, then TCP retransmission/close/window handling, DNS and HTTP. Add QEMU
-   user-net fixtures and physical-hardware records at every driver milestone.
+1. Закрыть учёт открытых файлов в VFS и запретить замену через устаревшие
+   дескрипторы. Зафиксировать три исхода записи — отказ до публикации,
+   подтверждённая публикация и неизвестный результат. Проверять снимки при
+   каждом отказе и блокировать новые записи при неопределённости.
+2. Для [exFAT](exfat-image-write.md) начать с создания файла. Проверять
+   bitmap, FAT, NoFatChain, контрольную сумму набора записей и состояние
+   тома после каждого шага. Затем рост, усечение, удаление и переименование.
+3. Для [ext2](ext2-image-write.md) сверять счётчики групп, bitmap блоков
+   и inode, ссылки и каталоги через e2fsck -fn. Допуск ext3/4 требует
+   восстановления JBD2, проверки feature flags, extents и metadata_csum.
+4. Для [NTFS](ntfs-image-admission.md) согласовать MFT, индексы, bitmap,
+   журнал и восстановление. Для Btrfs нужен отдельный протокол публикации
+   деревьев и проверки контрольных сумм. До изменения политики проекта
+   новые драйверы RW проверять только на образах.
 
-Each completed item requires tests and matching documentation. Make one Git
-commit per independently verified function; never mark hardware validation as
-complete from QEMU alone.
+## USB и сеть
 
-## Сверка с кодом и критерии следующего шага
-
-- **rc.11, 0.4.2.** Изначально тест создания длинного имени возвращал
-  NotSupported в Fat32Fs::stage. Теперь создание и mkdir выбирают свободный
-  псевдоним ~n, кодируют до 255 единиц UTF-16 и проверяют порядок записей,
-  тип, кластер и контрольную сумму. Поиск использует Unicode uppercase из
-  Rust без таблицы OEM конкретной ОС. Имена 8.3 сохраняются в верхнем регистре.
-  Удалённые серии повторно используются внутри сектора. При росте каталога
-  сначала присоединяется обнулённый кластер. За старым концом каталога
-  пишутся хвост имени и псевдоним. Барьер предшествует публикации первого
-  сектора. При отказе может остаться пустое место в каталоге. Журнала нет.
-  Повреждённая последовательность LFN останавливает обход с ошибкой I/O.
-- **0.4.3.** Для exFAT начать с создания на одноразовом образе, проверять
-  состояние после каждой записи bitmap, FAT, записей каталога и контрольной
-  суммы. Для ext2 сверять счётчики групп, bitmap блоков и inode, ссылки и
-  каталоги через e2fsck -fn. Для ext3/4 нужны восстановление JBD2 и допуск
-  по feature flags, для NTFS согласование MFT, индексов, bitmap и журнала.
-  ISO9660 оставить для чтения. До изменения политики проекта новые драйверы
-  RW проверять только на образах.
-- **rc.30, 0.5.1.** В usb/storage.rs функция discover отказывает при предельном
-  ответе READ CAPACITY(10) и блоках вне 512 Б. В usb/xhci.rs и usb/ehci.rs
-  распознавание UAS ограничено диагностикой. Проверять BOT на двух дисках,
-  отключение во время I/O, запрет старого дескриптора после переподключения,
-  затем дочерние порты хаба и маршрутизацию. Отказ SYNCHRONIZE CACHE
-  нельзя превращать в успешный flush.
-- **0.6.1–3.** RTL8139 уже участвует в RX/TX. В net/arp.rs таблица росла
-  без ограничения, в net/ip.rs контрольная сумма считалась по 20 байтам
-  даже при IHL > 5, фрагменты передавались в ICMP. Проверять доставку UDP
-  через QEMU, выдачу и продление аренды, DNS на локальной зоне, затем TCP
-  с потерями и HTTP GET с побайтовой сверкой тела. Ассемблерные naked_stub
-  в task и syscall служат точками входа.
-
-## Воспроизведение проверки FAT32
-
-Из корня выполнить make file-operations-test, затем
-
-    PATH="$PATH:/usr/sbin" bash scripts/host-test.sh fat_lfn_external_image -- --ignored
-
-Тест создаёт отдельный образ 64 МиБ, проверяет содержимое через mtype
-и структуру через fsck.fat -n. Хостовые тесты моделируют отказ публикации,
-повреждённые записи, пересечение границы UTF-16 и коллизии.
+- В usb/storage.rs исходный discover отказывал при 0xffffffff. Теперь
+  [BOT](usb_progress.md) запрашивает READ CAPACITY(16), использует длинные
+  команды при выходе за 32 бита и отказывает при размере блока вне 512 Б.
+  Следующие шаги после проверки нескольких дисков — восстановление после
+  таймаута с гарантированной остановкой DMA, маршрутизация дочерних портов
+  хаба, затем отдельный транспорт UAS. Отказ SYNCHRONIZE CACHE остаётся
+  запретом записи. Повторное подключение требует новой регистрации.
+- RTL8139 участвовал в RX/TX с f6ec639, но тест на шлюзе выявил отказ ARP.
+  Изменения [драйвера](rtl8139.md) проверены обменом с локальным сервером.
+  ARP теперь опрашивает RX во время ожидания, хранит до 64 записей по 60 с.
+  IPv4 проверяет всю длину заголовка, отбрасывает фрагменты до реализации
+  сборки. UDP поддерживает 16 портов, по 8 сообщений до 1472 байт на порт.
+  При полной очереди теряется новый пакет. Команда [udpecho](commands.md)
+  сверяет отправителя и данные. Запуск интеграционной проверки — make udp-test.
