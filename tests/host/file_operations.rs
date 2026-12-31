@@ -1,6 +1,22 @@
 use crate::{cp, framebuffer::Console, fs::*, memdisk::MemDisk, mv, touch, CANCEL_AFTER};
 
 #[test]
+fn fat32_creates_and_reopens_long_file_names() {
+    let disk = MemDisk::fat32();
+    let mut fs = Fat32Fs::new_rw(Box::new(disk.clone())).unwrap();
+
+    let mut file = fs.create("/Long file name.txt").unwrap();
+    assert_eq!(file.write(b"long-name-data"), Ok(14));
+    fs.sync("/").unwrap();
+
+    let reopened = Fat32Fs::new(Box::new(disk)).unwrap();
+    let mut file = reopened.open("/Long file name.txt").unwrap();
+    let mut contents = [0; 14];
+    assert_eq!(file.read(&mut contents), Ok(contents.len()));
+    assert_eq!(&contents, b"long-name-data");
+}
+
+#[test]
 fn fat32_rw_mount_requires_a_working_barrier_before_any_write() {
     let disk = MemDisk::fat32();
     let before = disk.snapshot();
@@ -882,4 +898,78 @@ fn mounted_not_found_does_not_fall_back() {
     assert_eq!(read_file("/covered/private").unwrap(), b"hidden");
     assert!(!dir_exists("/covered/private"));
     assert_eq!(vfs_unmount("/covered/.."), Err(FsError::PermissionDenied));
+}
+
+#[test]
+fn fat_lfn_aliases_unicode_limits_and_invalid_records() {
+    let disk = MemDisk::fat32();
+    let mut fs = Fat32Fs::new_rw(Box::new(disk.clone())).unwrap();
+    fs.create("/LONGFI~1.TXT").unwrap();
+    fs.create("/Long file name.txt").unwrap();
+    assert!(fs.same_file("/LONGFI~2.TXT", "/Long file name.txt").unwrap());
+    fs.mkdir("/Документы 2026").unwrap();
+    let path = format!("/документы 2026/{}😀{}", "a".repeat(12), "b".repeat(241));
+    fs.create(&path).unwrap();
+    assert!(fs.exists(&path));
+    assert!(matches!(fs.create(&path.to_uppercase()), Err(FsError::AlreadyExists)));
+    let before = disk.snapshot();
+    for invalid in ["/bad?name", "/tail.", "/tail ", "/bad|name", &format!("{path}x")] {
+        assert!(matches!(fs.create(invalid), Err(FsError::InvalidPath)));
+    }
+    assert_eq!(disk.snapshot(), before);
+    for byte in [0, 12, 13, 26] {
+        disk.0.lock().unwrap().image[2 * 512 + 32 + byte] ^= 1;
+        assert!(matches!(fs.open("/LONGFI~2.TXT"), Err(FsError::IoError)));
+        disk.0.lock().unwrap().image[2 * 512 + 32 + byte] ^= 1;
+    }
+}
+
+#[test]
+fn fat_lfn_staged_suffix_is_hidden_if_publication_fails() {
+    let disk = MemDisk::fat32();
+    let mut fs = Fat32Fs::new_rw(Box::new(disk.clone())).unwrap();
+    let path = format!("/{}", "x".repeat(255));
+    disk.0.lock().unwrap().fail_write = Some(2);
+    assert!(fs.create(&path).is_err());
+    disk.0.lock().unwrap().fail_write = None;
+    let mut reopened = Fat32Fs::new_rw(Box::new(disk)).unwrap();
+    assert!(reopened.readdir("/").unwrap().is_empty());
+    reopened.create(&path).unwrap();
+    assert!(reopened.exists(&path));
+}
+
+#[test]
+#[ignore = "requires mkfs.fat, mtype and fsck.fat"]
+fn fat_lfn_external_image() {
+    use std::{fs::File, os::unix::fs::FileExt, process::Command};
+    struct Image(File);
+    impl DiskIo for Image {
+        fn read(&mut self, sector: u64, data: &mut [u8]) -> Result<(), FsError> {
+            self.0.read_exact_at(data, sector * 512).map_err(|_| FsError::IoError)
+        }
+        fn write(&mut self, sector: u64, data: &[u8]) -> Result<(), FsError> {
+            self.0.write_all_at(data, sector * 512).map_err(|_| FsError::IoError)
+        }
+        fn flush(&mut self) -> Result<(), FsError> {
+            self.0.sync_data().map_err(|_| FsError::IoError)
+        }
+    }
+    let tmp = std::env::temp_dir().join(format!("vibra-lfn-{}", std::process::id()));
+    std::fs::create_dir(&tmp).unwrap();
+    let path = tmp.join("volume.img");
+    let file = File::create_new(&path).unwrap();
+    file.set_len(64 << 20).unwrap();
+    assert!(Command::new("mkfs.fat").args(["-F", "32"]).arg(&path).status().unwrap().success());
+    let mut fs = Fat32Fs::new_rw(Box::new(Image(file))).unwrap();
+    fs.mkdir("/Test directory").unwrap();
+    fs.create("/Test directory/Long file name.txt").unwrap().write(b"vibra").unwrap();
+    fs.create(&format!("/{}", "x".repeat(255))).unwrap();
+    fs.sync("/").unwrap();
+    let out = Command::new("mtype").arg("-i").arg(&path).arg("::/Test directory/Long file name.txt").output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"vibra");
+    assert!(Command::new("fsck.fat").arg("-n").arg(&path).status().unwrap().success());
+    drop(fs);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(tmp).unwrap();
 }

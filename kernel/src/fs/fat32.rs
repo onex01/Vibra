@@ -508,6 +508,8 @@ fn visit_dir(
     let len = fat.walk(dir_cluster, cancel, |_| Ok(()))?;
     let mut lfn = [[0u16; 13]; MAX_LFN_ENTRIES];
     let mut lfn_len = 0;
+    let mut expected = 0;
+    let mut checksum = 0;
     let mut name = String::new();
     if decode_names {
         name.try_reserve_exact(MAX_LFN_ENTRIES * 13 * 3).map_err(|_| FsError::ResourceLimit)?;
@@ -525,14 +527,26 @@ fn visit_dir(
                     unsafe { core::ptr::read(buf[offset..].as_ptr() as *const FatDirEntry) };
 
                 if entry.is_end() {
+                    if lfn_len != 0 { return Err(FsError::IoError); }
                     return Ok(());
                 }
                 if entry.is_free() {
-                    lfn_len = 0;
+                    if lfn_len != 0 { return Err(FsError::IoError); }
                     continue;
                 }
                 if entry.is_long_name() {
-                    if lfn_len == MAX_LFN_ENTRIES { return Err(FsError::IoError); }
+                    let ordinal = buf[offset];
+                    if lfn_len == 0 {
+                        expected = ordinal ^ 0x40;
+                        checksum = buf[offset + 13];
+                        if expected > MAX_LFN_ENTRIES as u8 { return Err(FsError::IoError); }
+                    }
+                    if expected == 0 || ordinal != (expected | if lfn_len == 0 { 0x40 } else { 0 })
+                        || buf[offset + 12] != 0 || buf[offset + 13] != checksum
+                        || buf[offset + 26..offset + 28] != [0, 0] {
+                        return Err(FsError::IoError);
+                    }
+                    expected -= 1;
                     if decode_names {
                         for (i, position) in [(1usize, 11usize), (14, 26), (28, 32)]
                             .into_iter().flat_map(|(from, to)| (from..to).step_by(2)).enumerate()
@@ -547,12 +561,22 @@ fn visit_dir(
                 }
 
                 let has_lfn = lfn_len != 0;
+                if has_lfn && (expected != 0 || checksum != lfn_checksum(&entry.name)) {
+                    return Err(FsError::IoError);
+                }
                 if decode_names {
                     name.clear();
-                    for &c in lfn[..lfn_len].iter().rev().flatten() {
-                        if c != 0 && c != 0xffff { name.push(char::from_u32(c as u32).unwrap_or('?')); }
-                    }
-                    if name.is_empty() { entry.append_name(&mut name); }
+                    if has_lfn {
+                        let mut units = lfn[..lfn_len].iter().rev().flatten().copied();
+                        let mut length = 0;
+                        for c in char::decode_utf16(units.by_ref().take_while(|&u| u != 0)) {
+                            let c = c.map_err(|_| FsError::IoError)?;
+                            length += c.len_utf16();
+                            name.push(c);
+                        }
+                        if length <= (lfn_len - 1) * 13 || length > 255 || units.any(|u| u != 0xffff)
+                            || validate_name(&name).is_err() { return Err(FsError::IoError); }
+                    } else { entry.append_name(&mut name); }
                 }
                 lfn_len = 0;
 
@@ -564,6 +588,7 @@ fn visit_dir(
         }
         cluster = fat.get(cluster)?;
     }
+    if lfn_len != 0 { return Err(FsError::IoError); }
     Ok(())
 }
 
@@ -641,7 +666,7 @@ fn find_in_dir(
     let short = to_83(name);
     let mut found = None;
     visit_dir(disk, geo, dir_cluster, false, true, |slot, entry_name| {
-        if entry_name.eq_ignore_ascii_case(name) || Some(slot.entry.name) == short {
+        if same_name(entry_name, name) || Some(slot.entry.name) == short {
             if found.replace(slot).is_some() { return Err(FsError::IoError); }
         }
         Ok(())
@@ -746,6 +771,78 @@ fn to_83(name: &str) -> Option<[u8; 11]> {
     Some(out)
 }
 
+fn validate_name(name: &str) -> Result<(), FsError> {
+    if name.is_empty() || name.ends_with(['.', ' ']) || name.encode_utf16().count() > 255
+        || name.chars().any(|c| c < ' ' || "/\\:*?\"<>|".contains(c) || c as u32 == 0xffff) {
+        return Err(FsError::InvalidPath);
+    }
+    Ok(())
+}
+
+fn same_name(a: &str, b: &str) -> bool {
+    a.chars().flat_map(char::to_uppercase).eq(b.chars().flat_map(char::to_uppercase))
+}
+
+fn short_alias(fs: &Fat32Fs, dir: u32, name: &str) -> Result<[u8; 11], FsError> {
+    validate_name(name)?;
+    if let Some(raw) = to_83(name) { return Ok(raw); }
+    let (stem, ext) = name.rsplit_once('.').filter(|(s, _)| !s.is_empty()).unwrap_or((name, ""));
+    let sanitize = |c: char| {
+        if matches!(c, ' ' | '.') { return None; }
+        Some(if c.is_ascii() && is_valid_83(c as u8) { c.to_ascii_uppercase() } else { '_' })
+    };
+    let mut base: String = stem.chars().filter_map(sanitize).take(6).collect();
+    if base.is_empty() { base.push('_'); }
+    let ext: String = ext.chars().filter_map(sanitize).take(3).collect();
+    for n in 1..=999999 {
+        if crate::poll_cancel() { return Err(FsError::Cancelled); }
+        let suffix = alloc::format!("~{n}");
+        let mut alias = String::from(&base[..base.len().min(8 - suffix.len())]);
+        alias.push_str(&suffix);
+        if !ext.is_empty() { alias.push('.'); alias.push_str(&ext); }
+        if find_in_dir(&fs.disk, &fs.geo, dir, &alias)?.is_none() {
+            return to_83(&alias).ok_or(FsError::InvalidPath);
+        }
+    }
+    Err(FsError::ResourceLimit)
+}
+
+fn lfn_checksum(short_name: &[u8; 11]) -> u8 {
+    short_name.iter().fold(0u8, |sum, byte| sum.rotate_right(1).wrapping_add(*byte))
+}
+
+fn lfn_records(name: &str, short_name: &[u8; 11]) -> Result<Vec<[u8; 32]>, FsError> {
+    const POSITIONS: [usize; 13] = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+    validate_name(name)?;
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let count = units.len().div_ceil(13);
+    let mut records = Vec::new();
+    records.try_reserve_exact(count).map_err(|_| FsError::ResourceLimit)?;
+    let checksum = lfn_checksum(short_name);
+    for ordinal in (1..=count).rev() {
+        let mut record = [0xff; 32];
+        record[0] = ordinal as u8 | if ordinal == count { 0x40 } else { 0 };
+        record[11] = FatDirEntry::ATTR_LONG_NAME;
+        record[12] = 0;
+        record[13] = checksum;
+        record[26] = 0;
+        record[27] = 0;
+        let start = (ordinal - 1) * 13;
+        for i in 0..13 {
+            let unit = if start + i < units.len() {
+                units[start + i]
+            } else if start + i == units.len() {
+                0
+            } else {
+                0xffff
+            };
+            record[POSITIONS[i]..POSITIONS[i] + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        records.push(record);
+    }
+    Ok(records)
+}
+
 fn is_valid_83(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b"!#$%&'()-@^_`{}~".contains(&byte)
 }
@@ -814,20 +911,27 @@ struct PreparedDirSlot {
     sector: u64,
     offset: usize,
     buf: [u8; SECTOR_SIZE],
+    prefix: Vec<(u64, [u8; SECTOR_SIZE])>,
     // An extension is kept unlinked until the new entry is durable.
     growth: Option<(u32, u32)>, // (previous tail, new cluster)
 }
 
 impl PreparedDirSlot {
     fn existing(sector: u64, offset: usize, buf: [u8; SECTOR_SIZE]) -> Self {
-        Self { sector, offset, buf, growth: None }
+        Self { sector, offset, buf, prefix: Vec::new(), growth: None }
     }
 
     fn publish(self, fs: &Fat32Fs, staged: u32, cancel: bool) -> Result<(), CommitError> {
         let writing = "publishing destination; outcome uncertain";
         let mut started = false;
         let result: Result<(), CommitError> = (|| {
-            if self.growth.is_some() {
+            // Multi-sector LFN suffixes stay hidden behind the original EOF.
+            if !self.prefix.is_empty() {
+                for (sector, buf) in self.prefix.iter().skip(1) {
+                    write_sector(&fs.disk, *sector, buf).map_err(|e| CommitError::new(e, "staging LFN"))?;
+                }
+                write_sector(&fs.disk, self.sector, &self.buf).map_err(|e| CommitError::new(e, "staging alias"))?;
+            } else if self.growth.is_some() {
                 // Nothing can reach this sector until the FAT link is written.
                 write_sector(&fs.disk, self.sector, &self.buf)
                     .map_err(|e| CommitError::new(e, "initializing directory extension"))?;
@@ -844,7 +948,8 @@ impl PreparedDirSlot {
                 result.map_err(|e| CommitError::new(e, if started { writing } else { "before publishing destination" }))?;
             } else {
                 begin().map_err(|e| CommitError::new(e, "before publishing destination"))?;
-                write_sector(&fs.disk, self.sector, &self.buf)
+                let (sector, buf) = self.prefix.first().map_or((self.sector, &self.buf), |(s, b)| (*s, b));
+                write_sector(&fs.disk, sector, buf)
                     .map_err(|e| CommitError::new(e, writing))?;
             }
             barrier(&fs.disk).map_err(|e| CommitError::new(e, writing))
@@ -859,6 +964,71 @@ impl PreparedDirSlot {
             error
         })
     }
+}
+
+// Reuse deleted runs within one sector. For longer runs, keep the first
+// EOF intact until all subsequent sectors and the new EOF are durable.
+fn prepare_name(fs: &Fat32Fs, dir: u32, name: &str, alias: [u8; 11]) -> Result<PreparedDirSlot, FsError> {
+    if to_83(name).is_some() { return find_free_slot(fs, dir); }
+    let records = lfn_records(name, &alias)?;
+    let mut prefix = Vec::new();
+    prefix.try_reserve_exact(2).map_err(|_| FsError::ResourceLimit)?;
+    let mut cluster = dir;
+    let mut eof = false;
+    let mut used = 0;
+    let mut fat = FatReader::new(&fs.disk, &fs.geo);
+    let len = fat.walk(dir, true, |_| Ok(()))?;
+    for index in 0..len + 2 {
+        let base = fs.geo.cluster_to_sector(cluster).ok_or(FsError::IoError)?;
+        for i in 0..u64::from(fs.geo.sectors_per_cluster) {
+            if crate::poll_cancel() { return Err(FsError::Cancelled); }
+            let sector = base + i;
+            let mut buf = [0; SECTOR_SIZE];
+            read_sector(&fs.disk, sector, &mut buf)?;
+            for offset in (0..SECTOR_SIZE).step_by(32) {
+                if !eof && buf[offset] == 0xe5 && offset + (records.len() + 1) * 32 <= SECTOR_SIZE
+                    && (0..=records.len()).all(|k| buf[offset + k * 32] == 0xe5) {
+                    for (dest, record) in buf[offset..].chunks_exact_mut(32).zip(&records) {
+                        dest.copy_from_slice(record);
+                    }
+                    return Ok(PreparedDirSlot::existing(sector, offset + records.len() * 32, buf));
+                }
+                eof |= buf[offset] == 0;
+                if !eof { continue; }
+                if used == records.len() {
+                    if offset + 32 < SECTOR_SIZE { buf[offset + 32] = 0; }
+                    else {
+                        let next = if i + 1 < u64::from(fs.geo.sectors_per_cluster) { Some(sector + 1) }
+                            else { fs.geo.cluster_to_sector(fat.get(cluster)?) };
+                        if let Some(next) = next { write_sector(&fs.disk, next, &[0; SECTOR_SIZE])?; }
+                    }
+                    return Ok(PreparedDirSlot { sector, offset, buf, prefix, growth: None });
+                }
+                buf[offset..offset + 32].copy_from_slice(&records[used]);
+                used += 1;
+            }
+            if eof { prefix.push((sector, buf)); }
+        }
+        if index + 1 < len { cluster = fat.get(cluster)?; }
+        else {
+            // Link only a fully zeroed extension. A failure after linking can
+            // leave spare directory capacity, never a reachable partial name.
+            let new = alloc_cluster(&fs.disk, &fs.geo, &fs.uncertain, None)?;
+            let start = fs.geo.cluster_to_sector(new).ok_or(FsError::IoError)?;
+            let init = (|| {
+                for i in 0..u64::from(fs.geo.sectors_per_cluster) {
+                    write_sector(&fs.disk, start + i, &[0; SECTOR_SIZE])?;
+                }
+                barrier(&fs.disk)
+            })();
+            if let Err(e) = init { fs.discard(new)?; return Err(e); }
+            fat_set(&fs.disk, &fs.geo, &fs.uncertain, cluster, new)?;
+            barrier(&fs.disk)?;
+            cluster = new;
+            fat = FatReader::new(&fs.disk, &fs.geo);
+        }
+    }
+    Err(FsError::DiskFull)
 }
 
 /// Находит свободный слот или готовит ещё не привязанный кластер каталога.
@@ -925,7 +1095,7 @@ fn find_free_slot(
             return Err(error);
         }
     }
-    Ok(PreparedDirSlot { sector: base, offset: 0, buf: zeros, growth: Some((last, new)) })
+    Ok(PreparedDirSlot { sector: base, offset: 0, buf: zeros, prefix: Vec::new(), growth: Some((last, new)) })
 }
 
 /// FAT32-том: геометрия + диск. Один экземпляр на монтирование.
@@ -1231,8 +1401,10 @@ impl FatWrite {
             }
             (None, None) => {
                 let (dir, name) = parent_cluster(&fs.disk, &fs.geo, &self.path)?;
-                let name = to_83(&name).ok_or(FsError::NotSupported)?;
-                (find_free_slot(fs, dir)?, FatDirEntry {
+                let alias = short_alias(fs, dir, &name)?;
+                let prepared = prepare_name(fs, dir, &name, alias)?;
+                let name = alias;
+                (prepared, FatDirEntry {
                     name, attributes: 0x20, reserved: 0, creation_time_tenths: 0,
                     creation_time: time, creation_date: date, last_access_date: date,
                     first_cluster_high: 0, first_cluster_low: 0, write_time: time,
@@ -1476,7 +1648,7 @@ impl FileSystem for Fat32Fs {
             // long spelling and its short alias, even after case folding.
             let mut claimed = false;
             for (incoming_name, short, seen) in &mut incoming {
-                if name.eq_ignore_ascii_case(incoming_name) || Some(slot.entry.name) == *short {
+                if same_name(name, incoming_name) || Some(slot.entry.name) == *short {
                     if claimed || *seen { return Err(FsError::AlreadyExists); }
                     *seen = true;
                     claimed = true;
@@ -1514,7 +1686,7 @@ impl FileSystem for Fat32Fs {
             if slot.entry.attributes & 1 != 0 { return Err(FsError::ReadOnly); }
         } else {
             let (_, name) = parent_cluster(&self.disk, &self.geo, path)?;
-            to_83(&name).ok_or(FsError::NotSupported)?;
+            validate_name(&name)?;
         }
         self.check_mutation(self.label() != LOG_VOLUME_LABEL)?;
         Ok(Box::new(FatWrite {
@@ -1572,7 +1744,7 @@ impl FileSystem for Fat32Fs {
         }
 
         let (dir_cluster, name) = parent_cluster(&self.disk, &self.geo, path)?;
-        let name83 = to_83(&name).ok_or(FsError::NotSupported)?;
+        let name83 = short_alias(self, dir_cluster, &name)?;
 
         // Уже существует (файл или каталог) — это не ошибка драйвера, но и не
         // повод перезаписывать чужую цепочку кластеров.
@@ -1625,7 +1797,7 @@ impl FileSystem for Fat32Fs {
             for index in 1..self.geo.sectors_per_cluster as u64 {
                 write_sector(&self.disk, base + index, &zeros)?;
             }
-            find_free_slot(self, dir_cluster)
+            prepare_name(self, dir_cluster, &name, name83)
         })();
         let mut prepared = match prepared {
             Ok(value) => value,
