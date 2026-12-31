@@ -41,27 +41,68 @@ multi-file rollback or automatic overwrite of another bootloader.
     config save /dst
     umount /dst
 
-The installer saves the current hostname and IPv4 DNS server. Later changes
-stay in RAM until saved explicitly. Use config reload /dst to read from a
+The installer saves the hostname, IPv4 DNS server and selected network
+profile. Later changes stay in RAM until saved explicitly. Use config reload /dst to read from a
 mounted FAT32 volume, including a read-only mount. Use config reset to return
 to the defaults in memory. The hostname is one ASCII label of 1–63 letters,
 digits or internal hyphens. The DNS address must be unicast. The shell prompt
 still reads vibra. The hostname command reads /cfg/hostname.
+
+### Selecting IPv4 settings for boot
+
+To request a fresh lease at each boot, run the following before install.
+On an installed system, mount the target read-write and use config save /dst
+after selecting a profile.
+
+    config network dhcp
+    config apply
+    ifconfig
+
+The selection lives in RAM. The install and config save commands persist it.
+The config apply command switches the running interface immediately. It is
+optional when preparing another machine. The dhcp command alone does not
+select a boot profile. Neither the lease nor its remaining time is saved.
+A DHCP acknowledgement replaces the current DNS server. If the server is
+unreachable at boot, the shell remains usable with IPv4 unconfigured. Retry
+with dhcp. Lease renewal currently requires dhcp renew.
+
+A static example for a QEMU user network follows. Use an available host
+address, a prefix of 1 to 30 and a distinct gateway in the same subnet.
+
+    config network static 10.0.2.24/24 10.0.2.2
+    config dns 10.0.2.3
+    config apply
+    ping 10.0.2.2 1
+    config save /dst
+
+Use config network default to select the original QEMU address 10.0.2.15/24
+and gateway 10.0.2.2. After config reload or config reset the hostname and
+DNS take effect in memory. Use config apply to change the running address.
+
+### Settings file and recovery
 
 The generated Limine command line uses log=ram and config=XXXXXXXX (eight
 hex digits from the FAT32 volume ID). With no config argument no disk is
 scanned for settings. At boot a read-only probe requires a unique matching
 registered FAT32 volume. Missing, ambiguous or invalid settings leave the
 RAM defaults in place. A canonical record contains a version, volume ID,
-hostname, DNS server and CRC32. Its maximum size is 160 bytes. A CRC detects
+hostname, DNS server and CRC32. VIBRA1 is retained for the default profile.
+VIBRA2 includes a DHCP or static profile. Records are limited to 192 bytes.
+A CRC detects
 corruption but provides no authentication. Saving refuses invalid or foreign
 records. Neither a writable mount nor disk logging is enabled by loading it.
 
 Run make install-test with sfdisk, mtools and dosfstools to exercise an
 existing FAT32 ESP on a disposable GPT disk in QEMU. The test checks file
-contents, fsck.fat, every byte outside the ESP and two cold boots without
-the ISO. A third boot checks fallback after deliberately damaging the
-settings file and verifies the original damaged bytes remain on disk.
+contents, fsck.fat, every byte outside the ESP and cold boots with static
+addressing, DHCP and a silent LAN. A final boot checks fallback after
+deliberately damaging the settings file and verifies the damaged bytes
+remain on disk.
+
+To exercise the exact release ISO without COM1, run the script below with
+the path produced by make install-iso. QEMU uses a temporary GPT image.
+
+    python3 scripts/qemu-install-noserial-test.py build/vibra-installer.iso
 
 ## Whole-disk image workflow
 
