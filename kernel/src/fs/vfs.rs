@@ -213,6 +213,8 @@ pub trait FileSystem: Send + Sync {
     fn touch(&mut self, _path: &str) -> Result<(), FsError> {
         Err(FsError::NotSupported)
     }
+    /// Persistent FAT32 serial from the extended BPB, independent of the device registration.
+    fn fat_serial(&self) -> Option<u32> { None }
     /// Идентичность одного тома при нескольких монтированиях в этой загрузке.
     fn volume_id(&self) -> Option<(usize, u64)> { None }
     fn same_file(&self, source: &str, dest: &str) -> Result<bool, FsError> {

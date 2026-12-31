@@ -655,3 +655,8 @@ write-test:
 
 udp-test: build
 	@python3 scripts/qemu-udp-test.py
+
+.PHONY: install-test
+install-test:
+	@$(MAKE) kernel RELEASE=1 SERIAL_DEBUG=1
+	@QEMU="$(QEMU)" python3 scripts/qemu-install-test.py

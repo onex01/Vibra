@@ -33,6 +33,7 @@ pub mod id;
 pub mod free;
 pub mod ps;
 pub mod hostname;
+pub mod install;
 pub mod date;
 pub mod lspci;
 pub mod beep;
@@ -102,6 +103,8 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "su",       help: "switch user",               func: su::run },
     Command { name: "free",     help: "show memory usage",         func: free::run },
     Command { name: "ps",       help: "show running processes",    func: ps::run },
+    Command { name: "install", help: "install UEFI files from RO media to a FAT32 rw mount", func: install::install },
+    Command { name: "config", help: "show or persist hostname and DNS", func: install::config },
     Command { name: "hostname", help: "show/set system hostname",  func: hostname::run },
     Command { name: "date",     help: "show current time",        func: date::run },
     Command { name: "lspci",   help: "list PCI devices",          func: lspci::run },

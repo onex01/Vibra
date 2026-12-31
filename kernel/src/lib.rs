@@ -251,11 +251,19 @@ pub fn init() -> BootConsole {
     // The log sink and VFS must share the same physical disk registration.
     // Attach before VFS init so that early filesystem diagnostics can be saved.
     fs::init_block_devices();
+    // Probe settings read-only before a dedicated log writer takes leases.
+    let settings = boot_log::usb::CMDLINE.response()
+        .map_or(Ok(None), |r| fs::settings::load(r.cmdline()));
     crate::boot_log::usb::attach();
 
     println!("[BOOT] Step 9: Filesystem");
     // init_filesystem сам монтирует единственный корневой RamFS в VFS.
     fs::init_filesystem();
+    match settings.and_then(|record| record.map(|s| s.apply()).transpose()) {
+        Ok(Some(())) => println!("[CONFIG] Settings restored"),
+        Ok(None) => (),
+        Err(e) => println!("[CONFIG] Using defaults ({:?})", e),
+    }
     boot_log::checkpoint();
     boot_log::init();
 

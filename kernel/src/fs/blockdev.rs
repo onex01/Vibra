@@ -339,7 +339,14 @@ fn register(
         return 0;
     }
     let Ok(mut view) = shared.open_ro(0, sectors) else { return 0; };
-    let parts = match read_partitions(&mut view, sectors) {
+    // Hybrid installer CDs carry a 512-byte GPT for USB boot. On a
+    // read-only ATAPI CD the 2048-byte ISO volume is the whole medium.
+    // Never create partition windows from that alternate geometry.
+    let optical_iso = meta.driver == "atapi" && shared.is_read_only()
+        && meta.sector_size == 2048 && detect_fs_type(&mut view) == "iso9660";
+    let partitions = if optical_iso { Ok(alloc::vec::Vec::new()) }
+        else { read_partitions(&mut view, sectors) };
+    let parts = match partitions {
         Ok(parts) => parts,
         Err(error) => {
             crate::println!("[BLK] {disk_name}: cannot register invalid/unreadable partitions ({error:?})");

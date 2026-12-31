@@ -1116,6 +1116,7 @@ fn find_free_slot(
 /// FAT32-том: геометрия + диск. Один экземпляр на монтирование.
 #[derive(Clone)]
 pub struct Fat32Fs {
+    serial: Option<u32>,
     id: Option<(usize, u64)>,
     device_ro: bool,
     disk: Arc<IoSlot<Box<dyn DiskIo>>>,
@@ -1241,6 +1242,8 @@ impl Fat32Fs {
             .unwrap_or(0);
 
         Ok(Self {
+            serial: (boot._boot_signature == 0x29 && boot._volume_id != 0 && buf[510..] == [0x55, 0xaa])
+                .then_some(boot._volume_id),
             id, device_ro,
             disk: shared,
             geo: Fat32Geo {
@@ -1671,6 +1674,8 @@ impl FileSystem for Fat32Fs {
         self.stage(path, false)?.commit()?;
         self.open(path)
     }
+
+    fn fat_serial(&self) -> Option<u32> { self.serial }
 
     fn volume_id(&self) -> Option<(usize, u64)> { self.id }
 

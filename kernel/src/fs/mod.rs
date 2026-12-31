@@ -1,5 +1,7 @@
 pub(crate) mod slot;
 mod operations;
+pub(crate) mod settings;
+pub(crate) mod install;
 pub use operations::*;
 mod transfer;
 #[cfg_attr(not(test), allow(dead_code))] // No production backend uses the contract yet.

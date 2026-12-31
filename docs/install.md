@@ -1,5 +1,67 @@
 # Installing Vibra to a disk
 
+## Install from the Vibra shell to an existing FAT32 volume
+
+Build with make install-iso and boot the resulting UEFI ISO. Use a trusted
+source. The installer checks basic ELF and MZ signatures and compares both
+copies byte for byte. It does not authenticate the binaries. Use disks to
+identify the CD and a backed-up FAT32 EFI System Partition with a nonzero
+volume ID. Replace the device names below with the ones on your machine.
+
+    disks
+    mount /src iso9660 sr0
+    mount /dst fat32 sda1 rw
+    hostname workstation
+    config dns 10.0.2.3
+    install /src /dst
+    umount /dst
+
+The source can also be one read-only FAT32 mount containing /kernel.elf and
+/EFI/BOOT/BOOTX64.EFI. Both files must be on the same source volume. The
+three-partition diagnostic USB layout separates them. The target must be
+an exact writable FAT32 mount. The command leaves partition tables, format
+and UEFI NVRAM alone. It uses the fallback boot path. Firmware must support
+booting that volume. It refuses existing kernel, settings, fallback loader
+or conflicting Limine configuration files before writing. Other existing
+files and directories are retained. Boot the target without the ISO after
+successful verification and unmount.
+
+Each file is staged independently, flushed and read back. The EFI loader is
+published last. Cancellation, power loss or a disk error can leave a partial
+installation. Check the filesystem and inspect /kernel.elf, /VIBRA.CFG,
+/limine/limine.conf and /EFI/BOOT/BOOTX64.EFI before retrying. There is no
+multi-file rollback or automatic overwrite of another bootloader.
+
+### Saving changes on the installed system
+
+    config show
+    hostname lab
+    config dns 10.0.2.3
+    mount /dst fat32 sda1 rw
+    config save /dst
+    umount /dst
+
+The installer saves the current hostname and IPv4 DNS server. Later changes
+stay in RAM until saved explicitly. Use config reload /dst to read from a
+mounted FAT32 volume, including a read-only mount. Use config reset to return
+to the defaults in memory. The hostname is one ASCII label of 1–63 letters,
+digits or internal hyphens. The DNS address must be unicast. The shell prompt
+still reads vibra. The hostname command reads /cfg/hostname.
+
+The generated Limine command line uses log=ram and config=XXXXXXXX (eight
+hex digits from the FAT32 volume ID). With no config argument no disk is
+scanned for settings. At boot a read-only probe requires a unique matching
+registered FAT32 volume. Missing, ambiguous or invalid settings leave the
+RAM defaults in place. A canonical record contains a version, volume ID,
+hostname, DNS server and CRC32. Its maximum size is 160 bytes. A CRC detects
+corruption but provides no authentication. Saving refuses invalid or foreign
+records. Neither a writable mount nor disk logging is enabled by loading it.
+
+Run make install-test for an isolated QEMU test on an existing FAT32 image,
+including byte comparison, fsck.fat and two cold boots without the ISO.
+
+## Whole-disk image workflow
+
 `make install-usb-image` creates `build/vibra-installer.img`, a bootable UEFI
 GPT image containing `VIBRA-ESP`, `VIBRA` (kernel), and `VIBRALOG` partitions.
 The target image path must not already exist.

@@ -59,7 +59,7 @@ impl Partition {
 // CRC32 (нужен для проверки GPT)
 // ==========================================
 
-fn crc32(data: &[u8]) -> u32 {
+pub(super) fn crc32(data: &[u8]) -> u32 {
     !crc32_update(u32::MAX, data)
 }
 

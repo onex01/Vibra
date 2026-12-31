@@ -1,0 +1,96 @@
+"""Install from the actual installer ISO, then boot the writable image alone."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def run_guest(work, disk, iso, commands, boot_marker=None):
+    serial = work / 'serial.log'
+    argv = [os.environ.get('QEMU', 'qemu-system-x86_64'), '-m', '512M', '-M', 'q35',
+            '-display', 'none', '-monitor', 'none', '-serial', 'stdio', '-no-reboot',
+            '-drive', f'if=pflash,format=raw,file={ROOT}/OVMF.fd,readonly=on',
+            '-drive', f'file={disk},format=raw,if=none,id=dst',
+            '-device', 'ide-hd,drive=dst,bus=ide.0,bootindex=2']
+    if iso:
+        argv += ['-drive', f'file={iso},format=raw,media=cdrom,if=none,id=cd,readonly=on',
+                 '-device', 'ide-cd,drive=cd,bus=ide.1,bootindex=1']
+    with serial.open('wb') as log, subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=log,
+                                                    stderr=log) as guest:
+        def wait_for(marker, start=0, timeout=60):
+            deadline = time.monotonic() + timeout
+            while guest.poll() is None and time.monotonic() < deadline:
+                data = serial.read_bytes()[start:]
+                if marker in data:
+                    return
+                if b'KERNEL PANIC' in data or b'install failed:' in data or b'FAILED:' in data:
+                    break
+                time.sleep(0.1)
+            raise RuntimeError(f'missing {marker!r}\n{serial.read_text(errors="replace")[-10000:]}')
+
+        try:
+            wait_for(b'vibra:/>')
+            if boot_marker:
+                wait_for(boot_marker, timeout=2)
+            time.sleep(0.5)
+            for command, expected in commands:
+                pos = serial.stat().st_size
+                for c in (command + '\r').encode():
+                    guest.stdin.write(bytes([c]))
+                    guest.stdin.flush()
+                    time.sleep(0.035)
+                wait_for(expected.encode(), pos, 240 if command.startswith('install ') else 10)
+                print(command, expected, flush=True)
+        finally:
+            guest.terminate()
+            guest.wait(timeout=10)
+
+
+def test():
+    with tempfile.TemporaryDirectory() as temp:
+        work = Path(temp)
+        disk, iso = work / 'existing.img', work / 'installer.iso'
+        with disk.open('xb') as image:
+            image.truncate(256 * 1024 * 1024)
+        subprocess.run(['mkfs.fat', '-F', '32', '-s', '4', '-i', 'AC121234', '-n', 'TESTESP', disk], check=True)
+        subprocess.run(['mcopy', '-i', disk, '-', '::/KEEP.TXT'], input=b'preserve me', check=True)
+        elf = ROOT / 'target/x86_64-unknown-none/release/vibra'
+        subprocess.run(['bash', ROOT / 'scripts/build-install-iso.sh', iso], check=True,
+                       env=dict(os.environ, KERNEL_ELF=str(elf)))
+        run_guest(work, disk, iso, [
+            ('mount /src iso9660 sr0', 'OK (iso9660, ro)'),
+            ('mount /dst fat32 sda rw', 'OK (fat32, rw)'),
+            ('hostname first', 'Hostname set to: first'),
+            ('install /src /dst', 'UEFI installation verified on /dst (AC121234)'),
+            ('umount /dst', 'Unmounted /dst')])
+
+        def read_file(name):
+            return subprocess.check_output(['mtype', '-i', disk, '::/' + name])
+
+        def verify():
+            subprocess.run(['fsck.fat', '-n', disk], check=True)
+            assert read_file('KEEP.TXT') == b'preserve me'
+            assert read_file('kernel.elf') == elf.read_bytes()
+            assert read_file('EFI/BOOT/BOOTX64.EFI') == (ROOT / 'limine-bin/BOOTX64.EFI').read_bytes()
+
+        verify()
+        run_guest(work, disk, None, [
+            ('config', 'hostname=first dns=10.0.2.3'),
+            ('mount /dst fat32 sda rw', 'OK (fat32, rw)'),
+            ('hostname second', 'Hostname set to: second'),
+            ('config dns 10.0.2.2', 'DNS server set to 10.0.2.2'),
+            ('config save /dst', 'Settings saved and verified'),
+            ('config reset', 'Settings reset in RAM'),
+            ('config reload /dst', 'Settings loaded'),
+            ('config', 'hostname=second dns=10.0.2.2'),
+            ('umount /dst', 'Unmounted /dst')], b'[CONFIG] Settings restored')
+        verify()
+        run_guest(work, disk, None, [('config', 'hostname=second dns=10.0.2.2')], b'[CONFIG] Settings restored')
+        print('UEFI installation, existing data and settings across two cold boots OK')
+
+
+if __name__ == '__main__':
+    test()
