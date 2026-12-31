@@ -57,8 +57,11 @@ hostname, DNS server and CRC32. Its maximum size is 160 bytes. A CRC detects
 corruption but provides no authentication. Saving refuses invalid or foreign
 records. Neither a writable mount nor disk logging is enabled by loading it.
 
-Run make install-test for an isolated QEMU test on an existing FAT32 image,
-including byte comparison, fsck.fat and two cold boots without the ISO.
+Run make install-test with sfdisk, mtools and dosfstools to exercise an
+existing FAT32 ESP on a disposable GPT disk in QEMU. The test checks file
+contents, fsck.fat, every byte outside the ESP and two cold boots without
+the ISO. A third boot checks fallback after deliberately damaging the
+settings file and verifies the original damaged bytes remain on disk.
 
 ## Whole-disk image workflow
 
