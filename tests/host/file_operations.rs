@@ -969,7 +969,50 @@ fn fat_lfn_external_image() {
     assert!(out.status.success());
     assert_eq!(out.stdout, b"vibra");
     assert!(Command::new("fsck.fat").arg("-n").arg(&path).status().unwrap().success());
+    fs.remove("/Test directory/Long file name.txt").unwrap();
+    fs.rmdir("/Test directory").unwrap();
+    fs.remove(&format!("/{}", "x".repeat(255))).unwrap();
+    fs.unmount().unwrap();
     drop(fs);
+    let open = || Box::new(Image(File::options().read(true).write(true).open(&path).unwrap()));
+    let name = "/Repeated replacement.bin";
+    for cycle in 0..100u8 {
+        let mut fs = Fat32Fs::new_rw(open()).unwrap();
+        fs.mount().unwrap();
+        let mut pending = fs.stage(name, true).unwrap();
+        let content = [cycle; 1025];
+        assert_eq!(pending.write(&content).unwrap(), content.len());
+        pending.commit().unwrap();
+        fs.sync("/").unwrap();
+        fs.unmount().unwrap();
+        drop(fs);
+        let check = Command::new("fsck.fat").arg("-n").arg(&path).output().unwrap();
+        assert!(check.status.success(), "cycle {cycle}: {check:?}");
+        let out = Command::new("mtype").arg("-i").arg(&path).arg(format!("::{name}")).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, content, "cycle {cycle}");
+    }
+
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(tmp).unwrap();
+}
+
+#[test]
+fn fat_lfn_delete_across_three_sectors_preserves_neighbors() {
+    let disk = MemDisk::fat32();
+    let mut fs = Fat32Fs::new_rw(Box::new(disk.clone())).unwrap();
+    for n in 0..15 { fs.create(&format!("/F{n}")).unwrap(); }
+    let name = format!("/{}", "x".repeat(255));
+    fs.mkdir(&name).unwrap();
+    let child = format!("{name}/long child name");
+    fs.create(&child).unwrap().write(b"content").unwrap();
+    fs.create("/after").unwrap();
+    assert_eq!(fs.rmdir(&name), Err(FsError::NotEmpty));
+    fs.remove(&child).unwrap();
+    fs.rmdir(&name).unwrap();
+    fs.sync("/").unwrap();
+    let mut reopened = Fat32Fs::new(Box::new(disk)).unwrap();
+    assert_eq!(reopened.readdir("/").unwrap().len(), 16);
+    assert!(reopened.exists("/F14") && reopened.exists("/after"));
+    assert!(!reopened.exists(&name));
 }

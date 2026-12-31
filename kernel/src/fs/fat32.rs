@@ -481,7 +481,9 @@ fn write_range(
 #[derive(Clone, Copy)]
 pub struct DirSlot {
     entry: FatDirEntry,
-    has_lfn: bool,
+    // At most twenty LFN entries and the alias span three 512-byte sectors.
+    lfn_count: u8,
+    name_sectors: [u64; 3],
     pub sector: u64,
     pub offset: usize,
 }
@@ -508,6 +510,8 @@ fn visit_dir(
     let len = fat.walk(dir_cluster, cancel, |_| Ok(()))?;
     let mut lfn = [[0u16; 13]; MAX_LFN_ENTRIES];
     let mut lfn_len = 0;
+    let mut name_sectors = [0; 3];
+    let mut sector_index = 0;
     let mut expected = 0;
     let mut checksum = 0;
     let mut name = String::new();
@@ -534,6 +538,9 @@ fn visit_dir(
                     if lfn_len != 0 { return Err(FsError::IoError); }
                     continue;
                 }
+                if lfn_len == 0 { sector_index = 0; }
+                else if offset == 0 { sector_index += 1; }
+                *name_sectors.get_mut(sector_index).ok_or(FsError::IoError)? = sector;
                 if entry.is_long_name() {
                     let ordinal = buf[offset];
                     if lfn_len == 0 {
@@ -560,7 +567,8 @@ fn visit_dir(
                     continue;
                 }
 
-                let has_lfn = lfn_len != 0;
+                let lfn_count = lfn_len as u8;
+                let has_lfn = lfn_count != 0;
                 if has_lfn && (expected != 0 || checksum != lfn_checksum(&entry.name)) {
                     return Err(FsError::IoError);
                 }
@@ -582,7 +590,7 @@ fn visit_dir(
 
                 // 0x08 = volume label: в листинг не попадает.
                 if entry.attributes & FatDirEntry::ATTR_VOLUME_ID == 0 {
-                    visit(DirSlot { entry, sector, offset, has_lfn }, &name)?;
+                    visit(DirSlot { entry, sector, offset, lfn_count, name_sectors }, &name)?;
                 }
             }
         }
@@ -593,7 +601,7 @@ fn visit_dir(
 }
 
 fn is_dot_entry(slot: &DirSlot) -> bool {
-    slot.entry.is_directory() && !slot.has_lfn
+    slot.entry.is_directory() && slot.lfn_count == 0
         && matches!(&slot.entry.name, b".          " | b"..         ")
 }
 
@@ -697,7 +705,8 @@ fn find_path(
                 first_cluster_low: (geo.root_cluster & 0xFFFF) as u16,
                 file_size: 0,
             },
-            has_lfn: false,
+            lfn_count: 0,
+            name_sectors: [0; 3],
             sector: 0,
             offset: 0,
         }));
@@ -1293,7 +1302,7 @@ impl Fat32Fs {
     }
 
     pub(crate) fn check_log_name(&self, slot: &DirSlot, name: &str) -> Result<(), FsError> {
-        if slot.has_lfn || Some(slot.entry.name) != to_83(name) {
+        if slot.lfn_count != 0 || Some(slot.entry.name) != to_83(name) {
             return Err(FsError::InvalidPath);
         }
         self.writable_log_slot(slot)
@@ -1362,6 +1371,31 @@ impl Fat32Fs {
         self.check_mutation(false)?;
         set_entry(&self.disk, &slot, 0, 0)?;
         barrier(&self.disk)?;
+        self.reclaim(slot.entry.get_cluster())
+    }
+
+    fn unlink_entry(&self, slot: &DirSlot) -> Result<(), FsError> {
+        let count = usize::from(slot.lfn_count);
+        let first = (slot.offset + 2 * SECTOR_SIZE - count * 32) % SECTOR_SIZE;
+        let last = (first + count * 32) / SECTOR_SIZE;
+        // Remove the alias first. Never free data until the alias deletion
+        // is durable. A later error can leave orphan records requiring fsck.
+        for index in (0..=last).rev() {
+            let sector = slot.name_sectors[index];
+            let mut buf = [0; SECTOR_SIZE];
+            read_sector(&self.disk, sector, &mut buf)?;
+            if index == last {
+                if sector != slot.sector || buf[slot.offset..slot.offset + 32] != entry_bytes(&slot.entry) {
+                    return Err(FsError::Busy);
+                }
+                if crate::poll_cancel() { return Err(FsError::Cancelled); }
+            }
+            let begin = if index == 0 { first } else { 0 };
+            let end = if index == last { slot.offset + 32 } else { SECTOR_SIZE };
+            for offset in (begin..end).step_by(32) { buf[offset] = 0xe5; }
+            write_sector(&self.disk, sector, &buf)?;
+            barrier(&self.disk)?;
+        }
         self.reclaim(slot.entry.get_cluster())
     }
 
@@ -1662,7 +1696,6 @@ impl FileSystem for Fat32Fs {
         if self.read_only { return Err(FsError::ReadOnly); }
         let slot = find_path(&self.disk, &self.geo, path)?.ok_or(FsError::NotFound)?;
         if slot.entry.attributes & 1 != 0 { return Err(FsError::ReadOnly); }
-        if slot.has_lfn { return Err(FsError::NotSupported); }
         Ok(())
     }
 
@@ -1703,7 +1736,7 @@ impl FileSystem for Fat32Fs {
         let (from, _) = parent_cluster(&self.disk, &self.geo, source)?;
         let (to, name) = parent_cluster(&self.disk, &self.geo, dest)?;
         // Только переименование в одном каталоге без изменения LFN-цепочки.
-        if from != to || slot.has_lfn { return Err(FsError::NotSupported); }
+        if from != to || slot.lfn_count != 0 { return Err(FsError::NotSupported); }
         let name = to_83(&name).ok_or(FsError::NotSupported)?;
         self.check_mutation(true)?;
         let mut buf = [0; SECTOR_SIZE];
@@ -1725,17 +1758,9 @@ impl FileSystem for Fat32Fs {
             return Err(FsError::IsADirectory);
         }
 
-        if slot.has_lfn { return Err(FsError::NotSupported); }
         if slot.entry.attributes & 1 != 0 { return Err(FsError::ReadOnly); }
         self.check_mutation(true)?;
-        // 0xE5 = удалённая запись (имя сохраняется для восстановления).
-        let mut buf = [0u8; SECTOR_SIZE];
-        read_sector(&self.disk, slot.sector, &mut buf)?;
-        if crate::poll_cancel() { return Err(FsError::Cancelled); }
-        buf[slot.offset] = 0xE5;
-        write_sector(&self.disk, slot.sector, &buf)?;
-        barrier(&self.disk)?;
-        self.reclaim(slot.entry.get_cluster())
+        self.unlink_entry(&slot)
     }
 
     fn mkdir(&mut self, path: &str) -> Result<(), FsError> {
@@ -1837,17 +1862,9 @@ impl FileSystem for Fat32Fs {
             if is_dot_entry(&entry) { Ok(()) } else { Err(FsError::NotEmpty) }
         })?;
 
-        if slot.has_lfn { return Err(FsError::NotSupported); }
         if slot.entry.attributes & 1 != 0 { return Err(FsError::ReadOnly); }
         self.check_mutation(true)?;
-        // 0xE5 = удалённая запись (имя сохраняется для восстановления).
-        let mut buf = [0u8; SECTOR_SIZE];
-        read_sector(&self.disk, slot.sector, &mut buf)?;
-        if crate::poll_cancel() { return Err(FsError::Cancelled); }
-        buf[slot.offset] = 0xE5;
-        write_sector(&self.disk, slot.sector, &buf)?;
-        barrier(&self.disk)?;
-        self.reclaim(slot.entry.get_cluster())
+        self.unlink_entry(&slot)
     }
 
     fn readdir(&mut self, path: &str) -> Result<Vec<DirEntry>, FsError> {

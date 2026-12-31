@@ -648,3 +648,7 @@ read-boot-log:
 .PHONY: btrfs-test
 btrfs-test: build
 	@QEMU="$(QEMU)" python3 scripts/qemu-btrfs-test.py
+
+.PHONY: write-test
+write-test:
+	@PATH="$$PATH:/usr/sbin" bash scripts/host-test.sh --lib fat_lfn_external_image -- --ignored
