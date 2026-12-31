@@ -257,3 +257,60 @@ fn ebr_rejects_new_data_covering_an_already_read_metadata_block() {
     assert_eq!(parts.len(), 1);
     assert_eq!((parts[0].start_lba, parts[0].sectors), (40, 10));
 }
+
+#[test]
+fn gpt_reads_each_copy_once_and_excludes_last_block_padding() {
+    for ss in [512, 2048, 4096] {
+        let capacity = (GPT_BLOCKS * ss / 512) as u64;
+        let mut disk = gpt_disk(ss, &[(256, 100, 110)]);
+        let bytes = ENTRIES * ENTRY_BYTES;
+        let end = BACKUP_TABLE * ss + bytes;
+        disk.0.lock().unwrap().image[end] ^= 0xff;
+        let parts = read_partitions(&mut disk, capacity).unwrap();
+        assert_eq!(parts[0].start_lba, 100 * (ss / 512) as u64);
+        assert_eq!(disk.0.lock().unwrap().reads, 3 + 2 * bytes.div_ceil(ss));
+        disk.0.lock().unwrap().image[end - 1] ^= 0xff;
+        assert!(matches!(read_partitions(&mut disk, capacity), Err(FsError::InvalidPath)));
+        disk.0.lock().unwrap().fail_read = Some((BACKUP_TABLE * ss / 512) as u64);
+        assert!(matches!(read_partitions(&mut disk, capacity), Err(FsError::IoError)));
+        assert_eq!(disk.0.lock().unwrap().writes, 0);
+    }
+}
+
+#[test]
+fn gpt_rejects_mismatched_disk_guid_and_identical_corrupt_arrays() {
+    let mut disk = gpt_disk(512, &[]);
+    {
+        let mut state = disk.0.lock().unwrap();
+        let header = header_at(&mut state.image, 512, BACKUP_HEADER);
+        header[56] ^= 1;
+        seal_header(header);
+    }
+    assert!(matches!(read_partitions(&mut disk, GPT_BLOCKS as u64), Err(FsError::InvalidPath)));
+    assert_eq!(disk.0.lock().unwrap().reads, 3);
+    let mut disk = gpt_disk(512, &[(0, 100, 110)]);
+    for lba in [PRIMARY_TABLE, BACKUP_TABLE] {
+        disk.0.lock().unwrap().image[lba * 512 + 56] ^= 1;
+    }
+    assert!(matches!(read_partitions(&mut disk, GPT_BLOCKS as u64), Err(FsError::InvalidPath)));
+}
+
+#[test]
+fn gpt_entries_spanning_blocks_are_fully_compared() {
+    let mut disk = gpt_disk(512, &[(8, 123, 125)]);
+    {
+        let image = &mut disk.0.lock().unwrap().image;
+        let sum = crc32(&image[PRIMARY_TABLE * 512..][..16384]);
+        for lba in [PRIMARY_HEADER, BACKUP_HEADER] {
+            let header = header_at(image, 512, lba);
+            put32(header, 80, 16);
+            put32(header, 84, 1024);
+            put32(header, 88, sum);
+            seal_header(header);
+        }
+    }
+    let parts = read_partitions(&mut disk, GPT_BLOCKS as u64).unwrap();
+    assert_eq!((parts[0].index, parts[0].start_lba), (2, 123));
+    disk.0.lock().unwrap().image[BACKUP_TABLE * 512 + 2047] ^= 1;
+    assert!(matches!(read_partitions(&mut disk, GPT_BLOCKS as u64), Err(FsError::InvalidPath)));
+}
