@@ -16,10 +16,10 @@ use super::disk::DiskIo;
 use super::vfs::*;
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use super::slot::IoSlot;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 
 const SECTOR_SIZE: usize = 512;
@@ -972,7 +972,9 @@ impl PreparedDirSlot {
         result.map_err(|mut error| {
             // Once publication is submitted, neither staged cluster can be
             // freed based on an error: a live directory may now reach them.
-            if !started {
+            if started {
+                fs.uncertain.store(true, Ordering::Release);
+            } else {
                 let growth = self.growth.map_or(Ok(()), |(_, new)| fs.discard(new));
                 error.cleanup = growth.and(fs.discard(staged)).err();
             }
@@ -1113,9 +1115,41 @@ fn find_free_slot(
     Ok(PreparedDirSlot { sector: base, offset: 0, buf: zeros, prefix: Vec::new(), growth: Some((last, new)) })
 }
 
+// A directory slot can be reused with identical bytes (same size, timestamp
+// and cluster). Track revisions while files or pending replacements exist.
+#[derive(Default)]
+struct Revisions(spin::Mutex<Vec<((u64, usize), Weak<AtomicU64>)>>);
+struct Revision {
+    current: Arc<AtomicU64>,
+    seen: u64,
+}
+impl Revisions {
+    fn watch(&self, slot: &DirSlot) -> Revision {
+        let key = (slot.sector, slot.offset);
+        let mut entries = self.0.lock();
+        entries.retain(|(_, weak)| weak.strong_count() != 0);
+        let current = entries.iter().find(|(k, _)| *k == key)
+            .and_then(|(_, weak)| weak.upgrade()).unwrap_or_else(|| {
+                let current = Arc::new(AtomicU64::new(0));
+                entries.push((key, Arc::downgrade(&current)));
+                current
+            });
+        Revision { seen: current.load(Ordering::Acquire), current }
+    }
+}
+impl Revision {
+    fn check(&self) -> Result<(), FsError> {
+        if self.current.load(Ordering::Acquire) == self.seen { Ok(()) } else { Err(FsError::Busy) }
+    }
+    fn advance(&mut self) {
+        self.seen = self.current.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    }
+}
+
 /// FAT32-том: геометрия + диск. Один экземпляр на монтирование.
 #[derive(Clone)]
 pub struct Fat32Fs {
+    revisions: Arc<Revisions>,
     serial: Option<u32>,
     id: Option<(usize, u64)>,
     device_ro: bool,
@@ -1242,6 +1276,7 @@ impl Fat32Fs {
             .unwrap_or(0);
 
         Ok(Self {
+            revisions: Arc::new(Revisions::default()),
             serial: (boot._boot_signature == 0x29 && boot._volume_id != 0 && buf[510..] == [0x55, 0xaa])
                 .then_some(boot._volume_id),
             id, device_ro,
@@ -1378,6 +1413,7 @@ impl Fat32Fs {
         }
         if slot.entry.attributes & 1 != 0 { return Err(FsError::ReadOnly); }
         self.check_mutation(false)?;
+        self.revisions.watch(&slot).advance();
         set_entry(&self.disk, &slot, 0, 0)?;
         barrier(&self.disk)?;
         self.reclaim(slot.entry.get_cluster())
@@ -1399,6 +1435,7 @@ impl Fat32Fs {
                 }
                 if crate::poll_cancel() { return Err(FsError::Cancelled); }
             }
+            if index == last { self.revisions.watch(slot).advance(); }
             let begin = if index == 0 { first } else { 0 };
             let end = if index == last { slot.offset + 32 } else { SECTOR_SIZE };
             for offset in (begin..end).step_by(32) { buf[offset] = 0xe5; }
@@ -1421,6 +1458,7 @@ impl Fat32Fs {
 
 /// До публикации новая цепочка не связана с записью каталога.
 struct FatWrite {
+    revision: Option<Revision>,
     fs: Fat32Fs,
     path: String,
     old: Option<DirSlot>,
@@ -1431,6 +1469,7 @@ struct FatWrite {
 
 impl FatWrite {
     fn prepare(&self) -> Result<PreparedDirSlot, FsError> {
+        if let Some(revision) = &self.revision { revision.check()?; }
         let fs = &self.fs;
         let (date, time) = dos_now();
         let (mut prepared, mut entry) = match (self.old, fs.lookup(&self.path)?) {
@@ -1482,6 +1521,7 @@ impl FatWrite {
         };
         prepared.publish(&self.fs, self.start, cancel)?;
         if let Some(old) = self.old {
+            self.fs.revisions.watch(&old).advance();
             self.fs.reclaim(old.entry.get_cluster())
                 .map_err(|e| CommitError::new(e, "destination published; reclaiming old clusters"))?;
         }
@@ -1491,6 +1531,8 @@ impl FatWrite {
 
 impl PendingWrite for FatWrite {
     fn write(&mut self, data: &[u8]) -> Result<usize, FsError> {
+        if self.fs.uncertain.load(Ordering::Acquire) { return Err(FsError::IoError); }
+        if let Some(revision) = &self.revision { revision.check()?; }
         if data.len() > (u32::MAX - self.size) as usize { return Err(FsError::DiskFull); }
         if data.is_empty() { return Ok(0); }
         // Only this writer can reach the unpublished chain. Keep its head
@@ -1522,6 +1564,7 @@ impl PendingWrite for FatWrite {
 
 /// Последовательное чтение держит только текущий кластер и сектор.
 pub struct Fat32File {
+    revision: Revision,
     disk: Arc<IoSlot<Box<dyn DiskIo>>>,
     geo: Fat32Geo,
     slot: DirSlot,
@@ -1535,6 +1578,7 @@ pub struct Fat32File {
 
 impl File for Fat32File {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, FsError> {
+        self.revision.check()?;
         let len = buf.len().min(self.size.saturating_sub(self.position) as usize);
         let mut done = 0;
         while done < len {
@@ -1567,9 +1611,11 @@ impl File for Fat32File {
         if self.position > self.size || buf.len() as u64 > u32::MAX as u64 - self.position {
             return Err(FsError::InvalidPath);
         }
+        self.revision.check()?;
         check_writable_slot(&self.disk, &self.slot)?;
         if self.uncertain.load(Ordering::Acquire) { return Err(FsError::IoError); }
         validate_ownership(&self.disk, &self.geo, false)?;
+        self.revision.advance();
         let (new_end, _) = write_range(
             &self.disk,
             &self.geo,
@@ -1655,6 +1701,7 @@ impl FileSystem for Fat32Fs {
         FatReader::new(&self.disk, &self.geo).entry_chain(&slot, false, |_| Ok(()))?;
 
         Ok(Box::new(Fat32File {
+            revision: self.revisions.watch(&slot),
             disk: self.disk.clone(),
             geo: self.geo,
             slot,
@@ -1745,6 +1792,7 @@ impl FileSystem for Fat32Fs {
         }
         self.check_mutation(self.label() != LOG_VOLUME_LABEL)?;
         Ok(Box::new(FatWrite {
+            revision: old.map(|v| self.revisions.watch(&v.2)),
             fs: self.clone(), path: String::from(path), old: old.map(|v| v.2), start: 0, tail: 0, size: 0,
         }))
     }
@@ -1764,6 +1812,7 @@ impl FileSystem for Fat32Fs {
         let mut buf = [0; SECTOR_SIZE];
         read_sector(&self.disk, slot.sector, &mut buf)?;
         if crate::poll_cancel() { return Err(FsError::Cancelled); }
+        self.revisions.watch(&slot).advance();
         buf[slot.offset..slot.offset + 11].copy_from_slice(&name);
         write_sector(&self.disk, slot.sector, &buf)?;
         barrier(&self.disk)

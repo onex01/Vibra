@@ -877,6 +877,14 @@ fn failed_directory_write_keeps_both_files() {
     assert_eq!(read_file("/src/file").unwrap(), b"new");
     assert_eq!(read_file("/dst/file").unwrap(), b"old");
     disk.0.lock().unwrap().fail_write = None;
+    // The driver cannot distinguish failure before a sector write from
+    // failure after it. Retry only after reopening and checking the image.
+    let before_retry = disk.snapshot();
+    assert_eq!(move_file("/src/file", "/dst/file"), Err(FsError::IoError));
+    assert_eq!(disk.snapshot(), before_retry);
+    vfs_unmount("/dst").unwrap();
+    mount_fat32_rw("/dst", Box::new(disk.clone())).unwrap();
+    assert_eq!(read_file("/dst/file").unwrap(), b"old");
     move_file("/src/file", "/dst/file").unwrap();
     assert_eq!(read_file("/src/file"), Err(FsError::NotFound));
     assert_eq!(read_file("/dst/file").unwrap(), b"new");
@@ -1086,4 +1094,57 @@ fn staged_append_does_not_rescan_the_chain_for_every_chunk() {
     let mut reopened = Fat32Fs::new(Box::new(disk)).unwrap().open("/STREAM").unwrap();
     assert_eq!(reopened.read(&mut buf), Ok(expected.len()));
     assert_eq!(buf, expected);
+}
+
+#[test]
+fn fat32_stale_reader_never_reads_a_recycled_chain() {
+    let disk = MemDisk::fat32();
+    mount_fat32_rw("/recycled", Box::new(disk)).unwrap();
+    write_file("/recycled/F", b"one").unwrap();
+    let mut reader = vfs_open("/recycled/F").unwrap();
+    write_file("/recycled/F", b"two").unwrap();
+    write_file("/recycled/G", b"new").unwrap();
+    let mut buf = [0; 3];
+    assert_eq!(reader.read(&mut buf), Err(FsError::Busy));
+    assert_eq!(buf, [0; 3]);
+    drop(reader);
+    vfs_unmount("/recycled").unwrap();
+}
+
+#[test]
+fn fat32_failed_directory_publication_blocks_new_and_inflight_writes() {
+    let disk = MemDisk::fat32();
+    let mut fs = Fat32Fs::new_rw(Box::new(disk.clone())).unwrap();
+    let mut pending = fs.stage("/PENDING", false).unwrap();
+    let mut file = fs.create("/FILE").unwrap();
+    let mut writer = fs.stage("/NEW", false).unwrap();
+    writer.write(b"new").unwrap();
+    disk.0.lock().unwrap().fail_after_write = Some(2);
+    assert_eq!(writer.commit(), Err(FsError::IoError));
+    disk.0.lock().unwrap().fail_after_write = None;
+    let before = disk.snapshot();
+    assert_eq!(pending.write(b"pending"), Err(FsError::IoError));
+    assert_eq!(file.write(b"bad"), Err(FsError::IoError));
+    assert_eq!(fs.remove("/NEW"), Err(FsError::IoError));
+    assert!(matches!(fs.stage("/MORE", false), Err(FsError::IoError)));
+    assert_eq!(disk.snapshot(), before);
+}
+
+#[test]
+fn recycled_identical_directory_record_invalidates_old_writer_and_replacement() {
+    let disk = MemDisk::fat32();
+    let mut fs = Fat32Fs::new_rw(Box::new(disk.clone())).unwrap();
+    let mut stale = fs.create("/A").unwrap();
+    stale.write(b"old").unwrap();
+    let mut pending = fs.stage("/A", true).unwrap();
+    pending.write(b"pending").unwrap();
+    let old_record = disk.snapshot()[1024..1056].to_vec();
+    fs.remove("/A").unwrap();
+    fs.create("/A").unwrap().write(b"new").unwrap();
+    assert_eq!(disk.snapshot()[1024..1056], old_record);
+    assert_eq!(stale.write(b"x"), Err(FsError::Busy));
+    assert_eq!(pending.commit(), Err(FsError::Busy));
+    let mut data = [0; 3];
+    fs.open("/A").unwrap().read(&mut data).unwrap();
+    assert_eq!(&data, b"new");
 }
