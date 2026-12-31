@@ -4,6 +4,7 @@ extern crate alloc;
 pub use std::println;
 
 mod net {
+    pub mod profile { include!("../kernel/src/net/profile.rs"); }
     pub mod ip {
         include!("../kernel/src/net/ip.rs");
     }

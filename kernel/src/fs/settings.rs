@@ -1,16 +1,24 @@
 //! Small, versioned settings record. Loading never opens a writable window.
 use super::*;
+use crate::net::profile::Profile;
 use alloc::format;
 use core::net::Ipv4Addr;
 
+static NETWORK: Mutex<Profile> = Mutex::new(Profile::Default);
+
+pub(crate) fn network() -> Profile {
+    *NETWORK.lock()
+}
+
 pub(super) const PATH: &str = "/VIBRA.CFG";
-const LIMIT: usize = 160;
+const LIMIT: usize = 192;
 const HOST: &str = "/cfg/hostname";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Settings {
     pub hostname: String,
     pub dns: Ipv4Addr,
+    pub network: Profile,
 }
 
 impl Settings {
@@ -30,23 +38,27 @@ impl Settings {
         Ok(Self {
             hostname: hostname.into(),
             dns,
+            network: Profile::Default,
         })
     }
 
     pub fn current(dns: Ipv4Addr) -> Result<Self, FsError> {
         let root = ROOT_RAMFS.lock().clone();
         let host = small_file(&root, HOST)?;
-        Self::new(
+        let mut settings = Self::new(
             core::str::from_utf8(&host)
                 .map_err(|_| FsError::InvalidPath)?
                 .trim_end(),
             dns,
-        )
+        )?;
+        settings.network = network();
+        Ok(settings)
     }
 
     pub fn apply(&self) -> Result<(), FsError> {
         let root = ROOT_RAMFS.lock().clone();
         root.write_data(HOST, self.hostname.as_bytes())?;
+        *NETWORK.lock() = self.network;
         #[cfg(not(test))]
         {
             *crate::net::dns::SERVER.lock() = self.dns;
@@ -55,16 +67,24 @@ impl Settings {
     }
 
     pub(super) fn encode(&self, serial: u32) -> String {
-        let body = format!(
-            "VIBRA1 {serial:08X}\nhostname={}\ndns={}\n",
-            self.hostname, self.dns
-        );
+        // Preserve the original representation when no boot profile is set.
+        let body = match self.network {
+            Profile::Default => format!(
+                "VIBRA1 {serial:08X}\nhostname={}\ndns={}\n",
+                self.hostname, self.dns
+            ),
+            profile => format!(
+                "VIBRA2 {serial:08X}\nhostname={}\ndns={}\nnetwork={profile}\n",
+                self.hostname, self.dns
+            ),
+        };
         format!("{body}crc32={:08X}\n", partition::crc32(body.as_bytes()))
     }
 
     fn decode(bytes: &[u8], serial: u32) -> Result<Self, FsError> {
         let text = core::str::from_utf8(bytes).map_err(|_| FsError::InvalidPath)?;
-        let mut lines = text.lines().skip(1);
+        let mut lines = text.lines();
+        let header = lines.next().ok_or(FsError::InvalidPath)?;
         let host = lines
             .next()
             .and_then(|s| s.strip_prefix("hostname="))
@@ -74,7 +94,15 @@ impl Settings {
             .and_then(|s| s.strip_prefix("dns="))
             .and_then(|s| s.parse().ok())
             .ok_or(FsError::InvalidPath)?;
-        let settings = Self::new(host, dns)?;
+        let mut settings = Self::new(host, dns)?;
+        if header.starts_with("VIBRA2 ") {
+            let value = lines
+                .next()
+                .and_then(|s| s.strip_prefix("network="))
+                .ok_or(FsError::InvalidPath)?;
+            let words: Vec<_> = value.split_ascii_whitespace().collect();
+            settings.network = Profile::parse(&words).ok_or(FsError::InvalidPath)?;
+        }
         // Require an exact canonical record including version, volume, CRC and EOF.
         if text != settings.encode(serial) {
             return Err(FsError::IoError);
@@ -251,6 +279,36 @@ mod tests {
         assert!(s.save(mount).is_err());
         assert_eq!(disk.snapshot(), before);
         vfs_unmount(mount).unwrap();
+    }
+
+    #[test]
+    fn boot_profiles_are_canonical_bounded_and_validate_both_hosts() {
+        let mut s = Settings::new(&"a".repeat(63), Ipv4Addr::new(192, 168, 100, 123)).unwrap();
+        assert!(s.encode(11).starts_with("VIBRA1 "));
+        for mode in ["dhcp", "static 192.168.100.252/24 192.168.100.253"] {
+            s.network = Profile::parse(&mode.split(' ').collect::<Vec<_>>()).unwrap();
+            let text = s.encode(11);
+            assert!(text.len() <= LIMIT && text.starts_with("VIBRA2 "));
+            assert_eq!(Settings::decode(text.as_bytes(), 11).unwrap(), s);
+            assert!(Settings::decode(text.as_bytes(), 12).is_err());
+            for i in 0..text.len() {
+                let mut bytes = text.as_bytes().to_vec();
+                bytes[i] ^= 1;
+                assert!(Settings::decode(&bytes, 11).is_err());
+            }
+        }
+        for addr in [
+            "10.0.2.0/24",
+            "10.0.2.255/24",
+            "10.0.2.2/24",
+            "10.1.2.3/24",
+            "10.0.2.3/0",
+            "10.0.2.3/32",
+            "10.0.2.3/255",
+            "127.0.0.1/8",
+        ] {
+            assert!(Profile::parse(&["static", addr, "10.0.2.2"]).is_none());
+        }
     }
 
     #[test]

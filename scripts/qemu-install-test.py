@@ -9,9 +9,11 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def run_guest(work, disk, iso, commands, boot_marker=None):
+def run_guest(work, disk, iso, commands, boot_marker=None, isolated=False):
+    backend = 'hubport,id=net0,hubid=0' if isolated else 'user,id=net0,dhcpstart=10.0.2.31'
     serial = work / 'serial.log'
     argv = [os.environ.get('QEMU', 'qemu-system-x86_64'), '-m', '512M', '-M', 'q35',
+            '-netdev', backend, '-device', 'e1000,netdev=net0',
             '-display', 'none', '-monitor', 'none', '-serial', 'stdio', '-no-reboot',
             '-drive', f'if=pflash,format=raw,file={ROOT}/OVMF.fd,readonly=on',
             '-drive', f'file={disk},format=raw,if=none,id=dst',
@@ -81,6 +83,10 @@ def test():
             ('mount /dst fat32 sda1 rw', 'OK (fat32, rw)'),
             ('df', 'Block devices:'),
             ('hostname first', 'Hostname set to: first'),
+            ('hostname -invalid', 'hostname: expected one ASCII label'),
+            ('config network static 10.0.2.24/24 10.0.2.2', 'Selected network static'),
+            ('config network static 10.0.2.0/24 10.0.2.2', 'config failed: Invalid path'),
+            ('config apply', 'Network active 10.0.2.24'),
             ('install /src /dst', 'UEFI installation verified on /dst (AC121234)'),
             ('fsck /dst', 'Unreferenced clusters=0'),
             ('umount /dst', 'Unmounted /dst')])
@@ -101,23 +107,40 @@ def test():
 
         verify()
         run_guest(work, disk, None, [
-            ('config', 'hostname=first dns=10.0.2.3'),
+            ('config', 'hostname=first dns=10.0.2.3 network=static 10.0.2.24/24 10.0.2.2'),
+            ('ifconfig', '10.0.2.24'),
+            ('ping 10.0.2.2 1', 'PING sent=1 received=1 lost=0'),
             ('mount /dst fat32 sda1 rw', 'OK (fat32, rw)'),
             ('hostname second', 'Hostname set to: second'),
+            ('config network dhcp', 'Selected network dhcp'),
             ('config dns 10.0.2.2', 'DNS server set to 10.0.2.2'),
             ('config save /dst', 'Settings saved and verified'),
             ('config reset', 'Settings reset in RAM'),
             ('config reload /dst', 'Settings loaded'),
-            ('config', 'hostname=second dns=10.0.2.2'),
+            ('config', 'hostname=second dns=10.0.2.2 network=dhcp'),
             ('umount /dst', 'Unmounted /dst')], b'[CONFIG] Settings restored')
         verify()
-        run_guest(work, disk, None, [('config', 'hostname=second dns=10.0.2.2')], b'[CONFIG] Settings restored')
+        run_guest(work, disk, None, [
+            ('config', 'hostname=second dns=10.0.2.3 network=dhcp'),
+            ('ifconfig', 'DHCP lease remaining'),
+            ('ping 10.0.2.2 1', 'PING sent=1 received=1 lost=0')], b'[CONFIG] Network dhcp active 10.0.2.31')
+        # The saved DHCP profile must still reach the shell on a silent LAN.
+        verify()
+        saved = read_file('VIBRA.CFG')
+        run_guest(work, disk, None, [
+            ('config', 'hostname=second dns=10.0.2.2 network=dhcp'),
+            ('ifconfig', '0.0.0.0'),
+            ('config network default', 'Selected network default'),
+            ('config apply', 'Network active 10.0.2.15')],
+            b'[CONFIG] Network setup failed Timeout', isolated=True)
+        verify()
+        assert read_file('VIBRA.CFG') == saved
         subprocess.run(['mcopy', '-o', '-i', f'{disk}@@{mib}', '-', '::/VIBRA.CFG'],
                        input=b'damaged', check=True)
-        run_guest(work, disk, None, [('config', 'hostname=vibra dns=10.0.2.3')], b'[CONFIG] Using defaults')
+        run_guest(work, disk, None, [('config', 'hostname=vibra dns=10.0.2.3 network=default')], b'[CONFIG] Using defaults')
         verify()
         assert read_file('VIBRA.CFG') == b'damaged'
-        print('UEFI install, GPT, two cold boots and damaged settings fallback OK')
+        print('UEFI install, GPT, static, DHCP, silent LAN and damaged settings fallback OK')
 
 
 if __name__ == '__main__':

@@ -20,6 +20,10 @@ pub fn run(args: &[&str], console: &mut Console) -> CmdResult {
     } else {
         // Установить новое имя хоста
         let new_hostname = args[0];
+        if args.len() != 1 || fs::settings::Settings::new(new_hostname, crate::net::dns::server()).is_err() {
+            console.print("hostname: expected one ASCII label of 1-63 letters, digits or internal hyphens\n");
+            return CmdResult::Ok;
+        }
         match fs::write_file("/cfg/hostname", new_hostname.as_bytes()) {
             Ok(()) => {
                 console.print_colored("Hostname set to: ", COLOR_GREEN);

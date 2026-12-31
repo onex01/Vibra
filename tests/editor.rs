@@ -6,6 +6,7 @@ pub use std::println;
 
 #[path = "../kernel/src/commands/edit.rs"]
 mod edit;
+mod net { pub mod profile { include!("../kernel/src/net/profile.rs"); } }
 #[path = "../kernel/src/fs/mod.rs"]
 pub mod fs;
 #[path = "host/memdisk.rs"]

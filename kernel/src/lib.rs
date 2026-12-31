@@ -319,6 +319,20 @@ pub fn init() -> BootConsole {
     // поднимаем LAPIC timer. Делается после interrupts::enable().
     crate::timer::post_init();
 
+    // Disk handles are closed and IRQ clocks are running before DHCP starts.
+    let profile = fs::settings::network();
+    if profile != net::profile::Profile::Default {
+        if !net::is_initialized() {
+            println!("[CONFIG] No network device for {}", profile);
+        } else {
+            match net::apply_profile(profile) {
+                Ok(()) => println!("[CONFIG] Network {} active {}", profile,
+                    core::net::Ipv4Addr::from(net::get_local_ip())),
+                Err(error) => println!("[CONFIG] Network setup failed {:?}", error),
+            }
+        }
+    }
+
     // Диагностическая печать ожидающих клавиш и счётчика IRQ — помогает отладить
     // ситуацию, когда ввод в shell не доходит. Выводится один раз во время boot.
     keyboard::dump_pending();

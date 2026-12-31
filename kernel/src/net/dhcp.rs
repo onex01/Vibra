@@ -1,5 +1,6 @@
 // Foreground DHCPv4 client. Discover/request and explicit lease renewal.
 use super::udp::Socket;
+use super::profile::{unicast, valid_route};
 use alloc::{vec, vec::Vec};
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -34,9 +35,6 @@ struct Reply {
     seconds: Option<u32>,
 }
 
-fn unicast(addr: Addr) -> bool {
-    !matches!(addr[0], 0 | 127 | 224..=255)
-}
 fn parse(data: &[u8], xid: u32, mac: [u8; 6]) -> Option<Reply> {
     if data.len() < 241
         || data[..3] != [2, 1, 6]
@@ -96,21 +94,7 @@ fn lease(r: &Reply) -> Option<Lease> {
         server: r.server?,
         seconds: r.seconds?,
     };
-    let mask = u32::from_be_bytes(l.mask);
-    let ip = u32::from_be_bytes(l.ip);
-    let gateway = u32::from_be_bytes(l.router);
-    if !(1..=30).contains(&mask.leading_ones())
-        || mask.leading_ones() + mask.trailing_zeros() != 32
-        || !unicast(l.ip)
-        || !unicast(l.dns)
-        || !unicast(l.router)
-        || ip == gateway
-        || l.seconds == 0
-        || (ip ^ gateway) & mask != 0
-        || [ip, gateway]
-            .iter()
-            .any(|a| a & !mask == 0 || a & !mask == !mask)
-    {
+    if !valid_route(l.ip, l.mask, l.router) || !unicast(l.dns) || l.seconds == 0 {
         return None;
     }
     Some(l)

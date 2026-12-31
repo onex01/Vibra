@@ -2,6 +2,7 @@
 
 pub mod arp;
 pub mod dhcp;
+pub mod profile;
 pub mod ip;
 pub mod udp;
 pub mod dns;
@@ -118,6 +119,28 @@ pub fn configure_dhcp(renew: bool) -> Result<dhcp::Lease, dhcp::Error> {
     arp::ARP_TABLE.lock().clear();
     *dns::SERVER.lock() = lease.dns.into();
     Ok(lease)
+}
+
+/// Apply a selected profile outside the settings disk operation. Starting
+/// DHCP must not leave the default QEMU address active on a different LAN.
+pub fn apply_profile(profile: profile::Profile) -> Result<(), dhcp::Error> {
+    use profile::Profile;
+    let (ip, mask, router) = match profile {
+        Profile::Default => ([10, 0, 2, 15], [255, 255, 255, 0], [10, 0, 2, 2]),
+        Profile::Static(config) => config.parts(),
+        Profile::Dhcp => ([0; 4], [0; 4], [0; 4]),
+    };
+    {
+        let mut guard = NET_INTERFACE.lock();
+        let iface = guard.as_mut().ok_or(dhcp::Error::Send)?;
+        iface.ip = ip;
+        iface.gateway = router;
+        iface.subnet_mask = mask;
+        iface.lease = None;
+    }
+    arp::ARP_TABLE.lock().clear();
+    if profile == Profile::Dhcp { configure_dhcp(false)?; }
+    Ok(())
 }
 
 /// Получить IP адрес локального интерфейса

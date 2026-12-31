@@ -36,7 +36,7 @@ framebuffer, безопасная память, прерывания, PCI, бл�
 - FAT32 (явный rw, том VIBRALOG зарезервирован для журналов), ext2/3/4 (ro, включая extents и 64bit),
   NTFS (ro), exFAT (ro, включая contiguous-файлы и FAT-цепочки) и ISO9660
   на CD/DVD (ro, Joliet/Rock Ridge);
-- [установка UEFI](docs/install.md) на существующую FAT32 с сохранением имени хоста и DNS
+- [установка UEFI](docs/install.md) на существующую FAT32 с сохранением имени хоста, DNS и сетевого профиля
 - [IPv4](docs/commands.md#сеть), DHCP с ручным продлением, DNS, ping, UDP и TCP для одного HTTP GET
 - RAM-файловая система, встроенная shell, `vktst` и `disks` для диагностики.
 
