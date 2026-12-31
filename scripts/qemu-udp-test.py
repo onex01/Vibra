@@ -33,17 +33,30 @@ def verify(nic):
                 wait_for(b'vibra:/>', 40)
                 time.sleep(1)
                 command = f'udpecho 10.0.2.2 {peer.getsockname()[1]} vibra'
-                for char in [*command, 'ret']:
-                    key = {' ': 'spc', '.': 'dot'}.get(char, char)
-                    proc.stdin.write(f'sendkey {key} 40'.encode() + bytes([10]))
-                    proc.stdin.flush()
-                    time.sleep(0.09)
+                def send(command):
+                    for char in [*command, 'ret']:
+                        key = {' ': 'spc', '.': 'dot', '-': 'minus'}.get(char, char)
+                        proc.stdin.write(f'sendkey {key} 40'.encode() + bytes([10]))
+                        proc.stdin.flush()
+                        time.sleep(0.09)
+                send(command)
                 payload, addr = peer.recvfrom(2048)
                 if payload != b'vibra':
                     raise RuntimeError(f'unexpected payload {payload!r}')
                 peer.sendto(payload, addr)
                 wait_for(b'UDP echo OK 5 bytes', 6)
-                print(nic, 'UDP echo OK', flush=True)
+                for flag, kind, address in [('', 1, '192.0.2.17'), ('-6 ', 28, '2001:db8::17')]:
+                    send(f'nslookup {flag}vibra.test 10.0.2.2 {peer.getsockname()[1]}')
+                    query, addr = peer.recvfrom(2048)
+                    if query[2:] != (bytes([1, 0, 0, 1]) + bytes(6) + b'\x05vibra\x04test\0' + bytes([0, kind, 0, 1])):
+                        raise RuntimeError(f'bad DNS query {query!r}')
+                    data = socket.inet_pton(socket.AF_INET if kind == 1 else socket.AF_INET6, address)
+                    answer = (query[:2] + bytes.fromhex('81800001000100000000') + query[12:]
+                              + bytes([192, 12, 0, kind, 0, 1, 0, 0, 0, 60, 0, len(data)]) + data)
+                    peer.sendto(bytes([answer[0] ^ 1]) + answer[1:], addr)
+                    peer.sendto(answer, addr)
+                    wait_for(f'DNS vibra.test = {address}'.encode(), 6)
+                print(nic, 'UDP echo and DNS A/AAAA OK', flush=True)
             except Exception:
                 if log.exists():
                     print(log.read_text(errors='replace')[-1500:])

@@ -12,6 +12,7 @@ mod net {
     pub fn get_subnet_mask() -> [u8; 4] { [255, 255, 255, 0] }
     pub fn get_local_mac() -> [u8; 6] { [0; 6] }
     pub mod udp { include!("../kernel/src/net/udp.rs"); }
+    pub mod dns { include!("../kernel/src/net/dns.rs"); }
     pub mod arp { include!("../kernel/src/net/arp.rs"); }
     std::thread_local! { pub static FRAME: std::cell::RefCell<Vec<u8>> = Default::default(); }
     pub fn send_ethernet(_: [u8; 6], _: u16, data: &[u8]) -> bool {

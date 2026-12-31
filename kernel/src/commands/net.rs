@@ -1,6 +1,8 @@
 // Команды сети: ping, ifconfig
 
 use super::CmdResult;
+use crate::net::dns::{self, Type};
+use core::net::{IpAddr, Ipv4Addr};
 use crate::framebuffer::{Console, COLOR_CYAN, COLOR_GREEN, COLOR_YELLOW};
 
 /// ping <ip> — ICMP ping
@@ -11,11 +13,27 @@ pub fn ping(args: &[&str], console: &mut Console) -> CmdResult {
     }
 
     if args.is_empty() {
-        console.print_colored("Использование: ping <ip-адрес>\n", COLOR_YELLOW);
+        console.print_colored("Использование: ping <ipv4|host> [count]\n", COLOR_YELLOW);
         return CmdResult::Ok;
     }
 
-    let target_ip = crate::net::ip::parse_ip(args[0]);
+    let target_ip = match args[0].parse::<Ipv4Addr>() {
+        Ok(ip) => ip.octets(),
+        Err(_) if args[0].bytes().all(|c| c.is_ascii_digit() || c == b'.') => {
+            console.print("Invalid IPv4 address\n");
+            return CmdResult::Ok;
+        }
+        Err(_) => match dns::resolve(args[0], Type::A, dns::server(), 53) {
+            Ok(records) => match records.first() {
+                Some(IpAddr::V4(ip)) => ip.octets(),
+                _ => return CmdResult::Ok,
+            },
+            Err(e) => {
+                console.print(&alloc::format!("DNS error {e:?}\n"));
+                return CmdResult::Ok;
+            }
+        },
+    };
     let count = if args.len() > 1 {
         args[1].parse().unwrap_or(4)
     } else {
@@ -49,6 +67,7 @@ pub fn ifconfig(_args: &[&str], console: &mut Console) -> CmdResult {
     console.print(&alloc::format!("{}.{}.{}.{}\n", gw[0], gw[1], gw[2], gw[3]));
     console.print_colored("  Маска: ", COLOR_CYAN);
     console.print(&alloc::format!("{}.{}.{}.{}\n", mask[0], mask[1], mask[2], mask[3]));
+    console.print(&alloc::format!("  DNS: {}\n", dns::server()));
     console.print_colored("  Статус: ", COLOR_CYAN);
     console.print_colored("активен\n", COLOR_GREEN);
 
@@ -131,5 +150,33 @@ pub fn udpecho(args: &[&str], console: &mut Console) -> CmdResult {
         }
     }
     console.print("UDP echo timeout\n");
+    CmdResult::Ok
+}
+
+pub fn nslookup(args: &[&str], console: &mut Console) -> CmdResult {
+    let (ty, args) = match args {
+        ["-6", rest @ ..] => (Type::Aaaa, rest),
+        _ => (Type::A, args),
+    };
+    let endpoint = match args {
+        [_] => Some((dns::server(), 53)),
+        [_, ip] => ip.parse().ok().map(|ip| (ip, 53)),
+        [_, ip, port] => ip.parse().ok().zip(port.parse().ok()),
+        _ => None,
+    };
+    let Some((server, port)) = endpoint.filter(|(_, port)| *port != 0) else {
+        console.print("Usage: nslookup [-6] <host> [server-ipv4 [port]]\n");
+        return CmdResult::Ok;
+    };
+    if !crate::net::is_initialized() {
+        console.print("DNS network unavailable\n");
+        return CmdResult::Ok;
+    }
+    match dns::resolve(args[0], ty, server, port) {
+        Ok(records) => for addr in records {
+            console.print(&alloc::format!("DNS {} = {addr}\n", args[0]));
+        },
+        Err(e) => console.print(&alloc::format!("DNS error {e:?}\n")),
+    }
     CmdResult::Ok
 }

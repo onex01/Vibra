@@ -5,6 +5,7 @@
 pub mod arp;
 pub mod ip;
 pub mod udp;
+pub mod dns;
 pub mod icmp;
 
 use crate::println;

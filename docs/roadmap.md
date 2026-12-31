@@ -944,7 +944,7 @@ Read-only база есть; серия добавляет безопасную 
 
 - [ ] TCP: handshake, retransmit, окно, закрытие; без congestion control
   сверх минимума.
-- [ ] DNS-клиент (A/AAAA через UDP).
+- [x] DNS-клиент (A/AAAA через UDP), nslookup и разрешение имён в ping. Проверка через make udp-test.
 - [ ] `ping`, `nslookup`, `wget` (HTTP/1.0 GET) как проверка стека.
 - [ ] Тест: `ping` шлюза, `wget` локального HTTP-сервера в QEMU user-net.
 
@@ -1071,7 +1071,7 @@ Read-only база есть; серия добавляет безопасную 
 - [!] Нет SMP, per-CPU данных и TLB shootdown.
 - [!] Нет userland ABI: per-process CR3, ELF, fork/exec, сигналов.
 - [!] FPU/SIMD-контекст не сохраняется между задачами.
-- [!] Нет DHCP/TCP/DNS; сеть — статический адрес QEMU.
+- [!] Нет DHCP/TCP; сеть — статический адрес QEMU.
 - [!] Нет backtrace с символами в panic.
 - [!] Нет `umount`-защиты от открытых файлов (файлы не отслеживаются).
 - [!] Нет проверки целостности ФС при монтировании.
