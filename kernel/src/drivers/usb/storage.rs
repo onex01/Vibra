@@ -1,8 +1,8 @@
 // USB Mass Storage — Bulk-Only Transport (BOT) + минимальный SCSI.
 //
 // Поддержаны команды, которых достаточно для FAT32:
-//   INQUIRY, TEST UNIT READY, READ CAPACITY(10),
-//   READ(10), WRITE(10), SYNCHRONIZE CACHE(10/16).
+//   INQUIRY, TEST UNIT READY, READ CAPACITY(10/16),
+//   READ(10/16), WRITE(10/16), SYNCHRONIZE CACHE(10/16).
 //
 // Один SCSI-приказ = CBW (31 байт, bulk OUT) → data stage → CSW (13 байт,
 // bulk IN). Сбой BOT требует Reset + ClearFeature(HALT); ненулевой
@@ -170,11 +170,21 @@ impl UsbDisk {
             return Err(FsError::NotSupported);
         }
 
-        if last_lba == u32::MAX {
-            // Sentinel: the true capacity requires READ CAPACITY(16).
-            return Err(FsError::NotSupported);
-        }
-        let sectors = u64::from(last_lba) + 1;
+        let last = if last_lba == u32::MAX {
+            // SERVICE ACTION IN(16), READ CAPACITY(16), PMI=0.
+            let mut cdb = [0; 16];
+            cdb[..2].copy_from_slice(&[0x9e, 0x10]);
+            let mut reply = [0; 32];
+            cdb[10..14].copy_from_slice(&(reply.len() as u32).to_be_bytes());
+            disk.execute(&cdb, Some(&mut reply), true)?;
+            let last = u64::from_be_bytes(reply[..8].try_into().unwrap());
+            if last < u64::from(u32::MAX) || reply[8..12] != (SECTOR_SIZE as u32).to_be_bytes() {
+                return Err(FsError::NotSupported);
+            }
+            last
+        } else { u64::from(last_lba) };
+        let sectors = last.checked_add(1).filter(|&n| n <= u64::MAX / SECTOR_SIZE as u64)
+            .ok_or(FsError::NotSupported)?;
         disk.sectors = sectors;
         let info = DiskInfo {
             connection: info.connection,
@@ -211,7 +221,7 @@ impl UsbDisk {
         let probing = self.sectors == 0;
         let op = cdb[0];
         let flush = matches!(op, SYNCHRONIZE_CACHE | SYNCHRONIZE_CACHE_16);
-        let mutating = flush || cdb[0] == 0x2a;
+        let mutating = flush || matches!(op, 0x2a | 0x8a);
         let mut attempt = 0u32;
         let mut reset_done = false;
 
@@ -329,7 +339,7 @@ impl UsbDisk {
         println!("[USB-STORAGE] connection {} quarantined; reconnect and remount", self.connection);
     }
 
-    fn check_request(&self, sector: u64, bytes: usize) -> Result<u32, FsError> {
+    fn check_request(&self, sector: u64, bytes: usize) -> Result<u64, FsError> {
         if !self.media_valid.load(Ordering::Acquire) {
             return Err(FsError::IoError);
         }
@@ -337,12 +347,26 @@ impl UsbDisk {
             return Err(FsError::InvalidPath);
         }
         let count = u16::try_from(bytes / SECTOR_SIZE).map_err(|_| FsError::NotSupported)?;
-        let start = u32::try_from(sector).map_err(|_| FsError::IoError)?;
+        let start = sector;
         let end = sector.checked_add(u64::from(count)).ok_or(FsError::IoError)?;
-        if self.sectors == 0 || end > self.sectors || end > u64::from(u32::MAX) + 1 {
+        if self.sectors == 0 || end > self.sectors {
             return Err(FsError::IoError);
         }
         Ok(start)
+    }
+
+    // check_request validates the entire transfer before the first CBW.
+    fn transfer_blocks(&mut self, lba: u64, chunk: &mut [u8], read: bool) -> Result<(), FsError> {
+        let count = (chunk.len() / SECTOR_SIZE) as u16;
+        if lba + u64::from(count) <= (1u64 << 32) {
+            let cdb = read10_cdb(if read { 0x28 } else { 0x2a }, lba as u32, count);
+            return self.execute(&cdb, Some(chunk), read);
+        }
+        let mut cdb = [0; 16];
+        cdb[0] = if read { 0x88 } else { 0x8a };
+        cdb[2..10].copy_from_slice(&lba.to_be_bytes());
+        cdb[10..14].copy_from_slice(&u32::from(count).to_be_bytes());
+        self.execute(&cdb, Some(chunk), read)
     }
 
     fn check_cache_rejection(&self) -> Result<(), FsError> {
@@ -507,10 +531,9 @@ impl DiskIo for UsbDisk {
         let mut done = 0usize;
         while done < buf.len() {
             let sectors = ((buf.len() - done) / SECTOR_SIZE).min(self.sectors_per_cmd);
-            let lba = start + (done / SECTOR_SIZE) as u32;
-            let cdb = read10_cdb(0x28, lba, sectors as u16);
+            let lba = start + (done / SECTOR_SIZE) as u64;
             let chunk = &mut buf[done..done + sectors * SECTOR_SIZE];
-            self.execute(&cdb, Some(chunk), true)?;
+            self.transfer_blocks(lba, chunk, true)?;
             done += sectors * SECTOR_SIZE;
         }
         Ok(())
@@ -526,10 +549,9 @@ impl DiskIo for UsbDisk {
         let mut done = 0usize;
         while done < buf.len() {
             let sectors = ((buf.len() - done) / SECTOR_SIZE).min(self.sectors_per_cmd);
-            let lba = start + (done / SECTOR_SIZE) as u32;
-            let cdb = read10_cdb(0x2A, lba, sectors as u16);
+            let lba = start + (done / SECTOR_SIZE) as u64;
             let mut chunk = buf[done..done + sectors * SECTOR_SIZE].to_vec();
-            self.execute(&cdb, Some(&mut chunk), false)?;
+            self.transfer_blocks(lba, &mut chunk, false)?;
             done += sectors * SECTOR_SIZE;
         }
 
@@ -939,13 +961,39 @@ mod tests {
     }
 
     #[test]
+    fn capacity16_checks_geometry_and_never_wraps_io() {
+        use crate::drivers::usb::BOT;
+        let high = 1u64 << 32;
+        for geometry in [(high, 4096), (123, 512), (u64::MAX, 512), (u64::MAX / 512, 512)] {
+            let device = transport(u32::MAX, None);
+            BOT.with(|s| s.borrow_mut().as_mut().unwrap().capacity16 = Some(geometry));
+            assert!(UsbDisk::new(&device).is_err());
+        }
+        let mut device = transport(u32::MAX, None);
+        device.max_transfer = 1024;
+        BOT.with(|s| s.borrow_mut().as_mut().unwrap().capacity16 = Some((high + 1, 512)));
+        let (mut disk, info) = UsbDisk::new(&device).unwrap();
+        assert_eq!(info.sectors, high + 2);
+        assert!(disk.read(high + 1, &mut [0; 1024]).is_err());
+        assert!(disk.write(u64::MAX, &[0; 512]).is_err());
+        disk.read(high - 1, &mut [0; 1024]).unwrap();
+        disk.write(high + 1, &[1; 512]).unwrap();
+        BOT.with(|s| {
+            let model = s.borrow();
+            let model = model.as_ref().unwrap();
+            assert_eq!(model.commands, [0, 0x12, 0x25, 0x9e, 0x88, 0x8a]);
+            assert_eq!(model.wide_io, [(0x88, high - 1, 2), (0x8a, high + 1, 1)]);
+        });
+    }
+
+    #[test]
     fn capacity_sentinel_and_entire_request_checked_before_cbw() {
         use crate::drivers::usb::BOT;
         assert!(matches!(UsbDisk::new(&transport(u32::MAX, None)), Err(FsError::NotSupported)));
         let (mut disk, info) = UsbDisk::new(&transport(u32::MAX - 1, None)).unwrap();
         let last = u64::from(u32::MAX - 1);
         assert_eq!(info.sectors, last + 1);
-        assert_eq!(disk.check_request(last - 65534, 65535 * 512).unwrap(), last as u32 - 65534);
+        assert_eq!(disk.check_request(last - 65534, 65535 * 512).unwrap(), last - 65534);
         assert!(disk.check_request(0, 65536 * 512).is_err());
         assert!(disk.write(last, &[1; 1024]).is_err());
         assert!(disk.read(last, &mut [0; 1024]).is_err());

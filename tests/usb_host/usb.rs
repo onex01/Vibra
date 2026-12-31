@@ -34,6 +34,8 @@ thread_local! { pub static BOT: std::cell::RefCell<Option<BotModel>> = const { s
 #[derive(Default)]
 pub struct BotModel {
     pub last_lba: u32,
+    pub capacity16: Option<(u64, u32)>,
+    pub wide_io: Vec<(u8, u64, u32)>,
     pub attention_on: Option<u8>,
     pub sense: Option<[u8; 3]>,
     pub deferred_sense: bool,
@@ -75,6 +77,11 @@ impl BotModel {
                                 data[1..4].copy_from_slice(&self.sense.unwrap_or([6, 0x28, 0]));
                             }
                         }
+                        0x9e => {
+                            let (last, size) = self.capacity16.unwrap_or_default();
+                            data[..8].copy_from_slice(&last.to_be_bytes());
+                            data[8..12].copy_from_slice(&size.to_be_bytes());
+                        }
                         0x25 => {
                             data[..4].copy_from_slice(&self.last_lba.to_be_bytes());
                             data[4..8].copy_from_slice(&512u32.to_be_bytes());
@@ -111,6 +118,20 @@ impl BotModel {
             if injected_check { self.attention_on = None; }
             let mut fail = injected_check;
             self.commands.push(op);
+            if op == 0x9e {
+                assert_eq!(data[14], 16);
+                assert_eq!(data[16], 0x10);
+                assert_eq!(&data[25..29], &32u32.to_be_bytes());
+                assert_eq!(len, 32);
+            }
+            if matches!(op, 0x88 | 0x8a) {
+                assert_eq!(data[14], 16);
+                let lba = u64::from_be_bytes(data[17..25].try_into().unwrap());
+                let count = u32::from_be_bytes(data[25..29].try_into().unwrap());
+                assert_eq!(len, count as usize * 512);
+                assert_eq!(data[12], if op == 0x88 { 0x80 } else { 0 });
+                self.wide_io.push((op, lba, count));
+            }
             if op == 0x35 {
                 self.cache_commands.push(data[15..25].try_into().unwrap());
                 if self.reject_cache_10
