@@ -237,21 +237,21 @@ pub trait FileSystem: Send + Sync {
     fn chown(&mut self, _path: &str, _uid: u32, _gid: u32) -> Result<(), FsError> { Err(FsError::NotSupported) }
 }
 
-/// Обёртка файла на read-only томе: чтение/seek разрешены, запись — нет.
-///
-/// Нужна, чтобы флаг `MountPoint.readonly` работал даже для ФС, которые сами
-/// не проверяют режим (ramfs, ext2).
-pub struct ReadOnlyFile {
+/// Pin the mount until close or drop, including while inner.close performs I/O.
+pub(super) struct MountedFile {
     pub inner: Box<dyn File>,
+    pub readonly: bool,
+    pub _mount: super::mount::FsHandle,
 }
 
-impl File for ReadOnlyFile {
+impl File for MountedFile {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, FsError> {
         self.inner.read(buf)
     }
 
-    fn write(&mut self, _buf: &[u8]) -> Result<usize, FsError> {
-        Err(FsError::ReadOnly)
+    fn write(&mut self, buf: &[u8]) -> Result<usize, FsError> {
+        if self.readonly { return Err(FsError::ReadOnly); }
+        self.inner.write(buf)
     }
 
     fn seek(&mut self, pos: SeekFrom) -> Result<u64, FsError> {

@@ -423,7 +423,7 @@ fn write_cluster_range(
 /// Пишет `data` по смещению `offset` в файл, начиная с `*start`.
 ///
 /// Цепочка продлевается аллокацией кластеров; `*start` обновляется, если файл
-/// был пустым. Возвращает новый размер файла (offset + data.len()).
+/// был пустым. Возвращает конечную позицию и последний записанный кластер.
 fn write_range(
     disk: &IoSlot<Box<dyn DiskIo>>,
     geo: &Fat32Geo,
@@ -431,9 +431,9 @@ fn write_range(
     start: &mut u32,
     offset: u64,
     data: &[u8],
-) -> Result<u64, FsError> {
+) -> Result<(u64, u32), FsError> {
     if data.is_empty() {
-        return Ok(offset);
+        return Ok((offset, *start));
     }
     let cluster_size = geo.cluster_size as u64;
 
@@ -475,7 +475,7 @@ fn write_range(
             };
         }
     }
-    Ok(offset + data.len() as u64)
+    Ok((offset + data.len() as u64, cluster))
 }
 
 // ==========================================
@@ -1422,6 +1422,7 @@ struct FatWrite {
     path: String,
     old: Option<DirSlot>,
     start: u32,
+    tail: u32,
     size: u32,
 }
 
@@ -1488,7 +1489,17 @@ impl FatWrite {
 impl PendingWrite for FatWrite {
     fn write(&mut self, data: &[u8]) -> Result<usize, FsError> {
         if data.len() > (u32::MAX - self.size) as usize { return Err(FsError::DiskFull); }
-        write_range(&self.fs.disk, &self.fs.geo, &self.fs.uncertain, &mut self.start, self.size as u64, data)?;
+        if data.is_empty() { return Ok(0); }
+        // Only this writer can reach the unpublished chain. Keep its head
+        // for abort even if the first write fails after allocating a cluster.
+        let (start, offset) = if self.size == 0 {
+            (&mut self.start, 0)
+        } else {
+            let offset = 1 + (self.size as u64 - 1) % self.fs.geo.cluster_size as u64;
+            (&mut self.tail, offset)
+        };
+        let (_, tail) = write_range(&self.fs.disk, &self.fs.geo, &self.fs.uncertain, start, offset, data)?;
+        self.tail = tail;
         self.size += data.len() as u32;
         Ok(data.len())
     }
@@ -1556,7 +1567,7 @@ impl File for Fat32File {
         check_writable_slot(&self.disk, &self.slot)?;
         if self.uncertain.load(Ordering::Acquire) { return Err(FsError::IoError); }
         validate_ownership(&self.disk, &self.geo, false)?;
-        let new_end = write_range(
+        let (new_end, _) = write_range(
             &self.disk,
             &self.geo,
             &self.uncertain,
@@ -1729,7 +1740,7 @@ impl FileSystem for Fat32Fs {
         }
         self.check_mutation(self.label() != LOG_VOLUME_LABEL)?;
         Ok(Box::new(FatWrite {
-            fs: self.clone(), path: String::from(path), old: old.map(|v| v.2), start: 0, size: 0,
+            fs: self.clone(), path: String::from(path), old: old.map(|v| v.2), start: 0, tail: 0, size: 0,
         }))
     }
 

@@ -56,7 +56,9 @@ fn fat32_close_flushes_and_invalidates_old_file_before_remount() {
     let path = "/lease-fat32";
     fs::mount_entry(path, &entry, true, "auto").unwrap();
     fs::write_file("/lease-fat32/test", b"canary").unwrap();
-    let mut old = fs::vfs_open("/lease-fat32/test").unwrap();
+    // Bypass the VFS pin here to exercise the lower-level lease invalidation.
+    let mut old = fs::resolve_fs("/lease-fat32/test").unwrap().0
+        .with(|driver| driver.open("/test")).unwrap();
     assert_eq!(fs::mount_entry("/lease-alias", &entry, true, "fat32"), Err(FsError::Busy));
     assert_eq!(fs::mount_entry("/lease-alias", &entry, false, "auto"), Err(FsError::Busy));
     let count = media.0.lock().unwrap().flushes;

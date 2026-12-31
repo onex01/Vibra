@@ -472,11 +472,7 @@ fn resolve_fs(path: &str) -> Result<(mount::FsHandle, String, bool), FsError> {
 pub fn vfs_open(path: &str) -> Result<Box<dyn File>, FsError> {
     let (handle, target, readonly) = resolve_fs(path)?;
     let file = handle.with(|fs| fs.open(&target))?;
-    if readonly {
-        Ok(Box::new(vfs::ReadOnlyFile { inner: file }))
-    } else {
-        Ok(file)
-    }
+    Ok(Box::new(vfs::MountedFile { inner: file, readonly, _mount: handle }))
 }
 
 /// Попытаться создать файл через VFS
@@ -485,7 +481,8 @@ pub fn vfs_create(path: &str) -> Result<Box<dyn File>, FsError> {
     if readonly {
         return Err(FsError::ReadOnly);
     }
-    handle.with(|fs| fs.create(&target))
+    let file = handle.with(|fs| fs.create(&target))?;
+    Ok(Box::new(vfs::MountedFile { inner: file, readonly, _mount: handle }))
 }
 
 /// Получить содержимое директории через VFS
@@ -556,7 +553,12 @@ fn unmount_mode(path: &str, force: bool) -> Result<Option<FsError>, FsError> {
     let path = resolve_path("/", path);
     if path == "/" { return Err(FsError::PermissionDenied); }
     let (handle, readonly) = VFS_MANAGER.mount_table.lock().exact_handle(&path)?;
-    handle.with(|fs| {
+    // Take the driver out of circulation before counting outstanding users.
+    // A racing lookup cannot reopen a detached mount after unmount succeeds.
+    let mut fs = handle.0.lock().take().ok_or(FsError::Busy)?;
+    let result = (|| {
+        // The table and this unmount each own one reference.
+        if alloc::sync::Arc::strong_count(&handle) != 2 { return Err(FsError::Busy); }
         let unsynced = match fs.unmount() {
             Ok(()) => None,
             Err(error @ FsError::IoError) if force && !readonly && fs.is_unavailable_usb() => Some(error),
@@ -564,5 +566,7 @@ fn unmount_mode(path: &str, force: bool) -> Result<Option<FsError>, FsError> {
         };
         VFS_MANAGER.mount_table.lock().remove_unmounted(&path, &handle)?;
         Ok(unsynced)
-    })
+    })();
+    if result.is_err() { *handle.0.lock() = Some(fs); }
+    result
 }

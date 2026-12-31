@@ -1044,3 +1044,46 @@ fn fat_fsinfo_requires_all_signatures_and_preserves_unknown_counts() {
         assert_eq!(read(1000), if expected == u32::MAX { u32::MAX } else { count });
     }
 }
+
+#[test]
+fn unmount_waits_for_open_files_even_with_force() {
+    let disk = MemDisk::fat32();
+    let root = "/pin-fat32";
+    let path = "/pin-fat32/FILE.TXT";
+    mount_fat32_rw(root, Box::new(disk.clone())).unwrap();
+    let mut writer = vfs_create(path).unwrap();
+    assert_eq!(vfs_unmount(root), Err(FsError::Busy));
+    writer.write(b"ok").unwrap();
+    writer.close().unwrap();
+    vfs_unmount(root).unwrap();
+    mount_fat32(root, Box::new(disk)).unwrap();
+    let mut reader = vfs_open(path).unwrap();
+    assert_eq!(vfs_unmount_force(root), Err(FsError::Busy));
+    let mut buf = [0; 2];
+    assert_eq!(reader.read(&mut buf), Ok(2));
+    assert_eq!(&buf, b"ok");
+    assert_eq!(reader.write(b"no"), Err(FsError::ReadOnly));
+    drop(reader);
+    vfs_unmount(root).unwrap();
+}
+
+#[test]
+fn staged_append_does_not_rescan_the_chain_for_every_chunk() {
+    let disk = MemDisk::fat32();
+    let fs = Fat32Fs::new_rw(Box::new(disk.clone())).unwrap();
+    let mut pending = fs.stage("/STREAM", false).unwrap();
+    let mut expected = Vec::new();
+    for n in 0..80 {
+        let data = vec![n; if n % 2 == 0 { 511 } else { 513 }];
+        pending.write(&data).unwrap();
+        pending.write(&[]).unwrap();
+        expected.extend_from_slice(&data);
+    }
+    let reads = disk.0.lock().unwrap().reads;
+    assert!(reads < 80 * 12, "{reads} reads for 80 clusters");
+    pending.commit().unwrap();
+    let mut buf = vec![0; expected.len()];
+    let mut reopened = Fat32Fs::new(Box::new(disk)).unwrap().open("/STREAM").unwrap();
+    assert_eq!(reopened.read(&mut buf), Ok(expected.len()));
+    assert_eq!(buf, expected);
+}
