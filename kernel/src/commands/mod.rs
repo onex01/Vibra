@@ -111,6 +111,7 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "quit",    help: "halt the system",            func: quit::run },
     Command { name: "history", help: "show command history",       func: history::run },
     Command { name: "ping",    help: "ICMP ping to IPv4 or host",    func: net::ping },
+    Command { name: "dhcp", help: "acquire or renew an IPv4 lease", func: net::dhcp },
     Command { name: "wget", help: "download HTTP into a new file", func: net::wget },
     Command { name: "nslookup", help: "DNS lookup over UDP (A or AAAA)", func: net::nslookup },
     Command { name: "udpecho", help: "Verify a UDP echo reply", func: net::udpecho },

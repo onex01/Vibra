@@ -59,6 +59,21 @@ impl Socket {
     }
 
     pub fn send_to(&self, addr: [u8; 4], port: u16, bytes: &[u8]) -> Result<(), Error> {
+        let src = super::get_local_ip();
+        if src == [0; 4] {
+            return Err(Error::NoRoute);
+        }
+        self.send(src, addr, port, bytes)
+    }
+
+    pub(super) fn send_discovery(&self, bytes: &[u8]) -> Result<(), Error> {
+        if self.port != 68 {
+            return Err(Error::InvalidPort);
+        }
+        self.send([0; 4], [255; 4], 67, bytes)
+    }
+
+    fn send(&self, src: [u8; 4], addr: [u8; 4], port: u16, bytes: &[u8]) -> Result<(), Error> {
         if port == 0 {
             return Err(Error::InvalidPort);
         }
@@ -70,9 +85,9 @@ impl Socket {
         packet[2..4].copy_from_slice(&port.to_be_bytes());
         packet[4..6].copy_from_slice(&((8 + bytes.len()) as u16).to_be_bytes());
         packet[8..].copy_from_slice(bytes);
-        let sum = checksum(super::get_local_ip(), addr, &packet);
+        let sum = checksum(src, addr, &packet);
         packet[6..8].copy_from_slice(&if sum == 0 { u16::MAX } else { sum }.to_be_bytes());
-        ip::send_ip(addr, ip::IP_PROTO_UDP, &packet)
+        ip::send_from(src, addr, ip::IP_PROTO_UDP, &packet)
             .then_some(())
             .ok_or(Error::NoRoute)
     }

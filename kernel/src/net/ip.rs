@@ -67,8 +67,13 @@ pub fn ip_to_str(ip: [u8; 4]) -> alloc::string::String {
 
 /// Отправить IP пакет
 pub fn send_ip(dst_ip: [u8; 4], protocol: u8, payload: &[u8]) -> bool {
-    if payload.len() > 1480 { return false; }
     let src_ip = super::get_local_ip();
+    if src_ip == [0; 4] { return false; }
+    send_from(src_ip,dst_ip,protocol,payload)
+}
+
+pub(super) fn send_from(src_ip: [u8; 4], dst_ip: [u8; 4], protocol: u8, payload: &[u8]) -> bool {
+    if payload.len() > 1480 { return false; }
     let total_len = 20 + payload.len();
 
     let mut ip_header = [0u8; 20];

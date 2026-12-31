@@ -1,8 +1,7 @@
-// Network — базовый TCP/IP стек Vibra OS.
-// Ethernet + ARP + IP + ICMP.
-// Использует e1000 драйвер для передачи кадров.
+// Polling Ethernet/IPv4 stack for e1000 and RTL8139.
 
 pub mod arp;
+pub mod dhcp;
 pub mod ip;
 pub mod udp;
 pub mod dns;
@@ -36,6 +35,7 @@ pub struct NetInterface {
     ip: [u8; 4],
     gateway: [u8; 4],
     subnet_mask: [u8; 4],
+    lease: Option<(dhcp::Lease, u64)>,
 }
 
 static NET_INTERFACE: Mutex<Option<NetInterface>> = Mutex::new(None);
@@ -61,6 +61,7 @@ pub fn init(mac: [u8; 6]) {
         ip,
         gateway,
         subnet_mask,
+        lease: None,
     });
     NET_INITIALIZED.store(true, Ordering::SeqCst);
     println!("[NET] Network interface initialized");
@@ -74,8 +75,54 @@ pub fn get_local_mac() -> [u8; 6] {
     }
 }
 
+impl NetInterface {
+    fn invalidate_lease(&mut self) {
+        self.ip = [0; 4];
+        self.gateway = [0; 4];
+        self.subnet_mask = [0; 4];
+        self.lease = None;
+    }
+}
+
+fn current_lease() -> Option<(dhcp::Lease, u64)> {
+    let now = crate::timer::uptime_ms();
+    let mut guard = NET_INTERFACE.lock();
+    let iface = guard.as_mut()?;
+    let (lease, end) = iface.lease?;
+    if now >= end {
+        iface.invalidate_lease();
+        return None;
+    }
+    Some((lease, (end - now).div_ceil(1000)))
+}
+
+pub fn lease_remaining() -> Option<u64> {
+    current_lease().map(|(_, remaining)| remaining)
+}
+
+pub fn configure_dhcp(renew: bool) -> Result<dhcp::Lease, dhcp::Error> {
+    let previous = if renew { Some(current_lease().ok_or(dhcp::Error::NoLease)?.0) } else { None };
+    let response = dhcp::request(previous);
+    let now = crate::timer::uptime_ms();
+    let mut guard = NET_INTERFACE.lock();
+    let iface = guard.as_mut().ok_or(dhcp::Error::Send)?;
+    if renew && response == Err(dhcp::Error::Rejected) {
+        iface.invalidate_lease();
+    }
+    let lease = response?;
+    iface.ip = lease.ip;
+    iface.gateway = lease.router;
+    iface.subnet_mask = lease.mask;
+    iface.lease = Some((lease, now.saturating_add(u64::from(lease.seconds) * 1000)));
+    drop(guard);
+    arp::ARP_TABLE.lock().clear();
+    *dns::SERVER.lock() = lease.dns.into();
+    Ok(lease)
+}
+
 /// Получить IP адрес локального интерфейса
 pub fn get_local_ip() -> [u8; 4] {
+    current_lease();
     match NET_INTERFACE.lock().as_ref() {
         Some(iface) => iface.ip,
         None => [0; 4],

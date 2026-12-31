@@ -93,6 +93,9 @@ pub fn ifconfig(_args: &[&str], console: &mut Console) -> CmdResult {
     console.print_colored("  Статус: ", COLOR_CYAN);
     console.print_colored("активен\n", COLOR_GREEN);
 
+    if let Some(seconds) = crate::net::lease_remaining() {
+        console.print(&alloc::format!("  DHCP lease remaining {seconds}s\n"));
+    }
     // Показываем ARP таблицу
     let arp_table = crate::net::get_arp_table();
     if !arp_table.is_empty() {
@@ -226,6 +229,25 @@ pub fn wget(args: &[&str], console: &mut Console) -> CmdResult {
     match result {
         Ok(n) => console.print(&alloc::format!("HTTP saved {n} bytes\n")),
         Err(e) => console.print(&alloc::format!("wget failed: {e}\n")),
+    }
+    CmdResult::Ok
+}
+
+pub fn dhcp(args: &[&str], console: &mut Console) -> CmdResult {
+    if !crate::net::is_initialized() {
+        console.print("DHCP network unavailable\n");
+        return CmdResult::Ok;
+    }
+    if !matches!(args, [] | ["renew"]) {
+        console.print("Usage: dhcp [renew]\n");
+        return CmdResult::Ok;
+    }
+    let renew = !args.is_empty();
+    match crate::net::configure_dhcp(renew) {
+        Ok(l) => console.print(&alloc::format!("DHCP {} {} for {}s via {} DNS {}\n",
+            if renew { "renewed" } else { "bound" }, Ipv4Addr::from(l.ip), l.seconds,
+            Ipv4Addr::from(l.router), Ipv4Addr::from(l.dns))),
+        Err(e) => console.print(&alloc::format!("DHCP failed {e:?}\n")),
     }
     CmdResult::Ok
 }

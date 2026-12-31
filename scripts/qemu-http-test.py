@@ -29,7 +29,7 @@ def verify(nic):
         argv = [os.environ.get('QEMU', 'qemu-system-x86_64'), '-m', '256M', '-M', 'q35',
                 '-display', 'none', '-monitor', 'none', '-serial', 'stdio', '-no-reboot',
                 '-drive', f'if=pflash,format=raw,file={ROOT}/OVMF.fd,readonly=on',
-                '-drive', f'file={disk},format=raw', '-netdev', 'user,id=n', '-device', f'{nic},netdev=n']
+                '-drive', f'file={disk},format=raw', '-netdev', 'user,id=n,dhcpstart=10.0.2.31', '-device', f'{nic},netdev=n']
         with log.open('wb') as output, subprocess.Popen(argv, stdin=subprocess.PIPE,
                                                         stdout=output, stderr=output) as guest:
             def wait_for(marker, pos=0, seconds=30):
@@ -54,6 +54,8 @@ def verify(nic):
             try:
                 wait_for(b'vibra:/>', seconds=50)
                 time.sleep(0.5)
+                wait_for(b'DHCP bound 10.0.2.31 ', send('dhcp'))
+                wait_for(b'DHCP renewed 10.0.2.31 ', send('dhcp renew'))
                 wait_for(b'PING sent=1 received=1 lost=0', send('ping 10.0.2.2 1'))
                 wait_for(b'OK (fat32, rw)', send('mount /dst fat32 sda rw'))
                 for path, body, marker in [('short', BODY[:2000], b'HTTP error Length'),
@@ -82,7 +84,7 @@ def verify(nic):
                 guest.wait(timeout=10)
         subprocess.run(['fsck.fat', '-n', disk], check=True)
         assert subprocess.check_output(['mtype', '-i', disk, '::/TEST.BIN']) == BODY
-        print(nic, 'HTTP truncation rejected, binary download verified, overwrite refused', flush=True)
+        print(nic, 'DHCP acquire/renew, ping, truncated HTTP, download and overwrite checks OK', flush=True)
 
 
 if __name__ == '__main__':

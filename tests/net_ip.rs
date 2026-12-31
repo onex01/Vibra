@@ -14,6 +14,7 @@ mod net {
     pub mod udp { include!("../kernel/src/net/udp.rs"); }
     pub mod tcp { include!("../kernel/src/net/tcp.rs"); }
     pub mod http { include!("../kernel/src/net/http.rs"); }
+    pub mod dhcp { include!("../kernel/src/net/dhcp.rs"); }
     pub mod dns { include!("../kernel/src/net/dns.rs"); }
     pub mod arp { include!("../kernel/src/net/arp.rs"); }
     std::thread_local! { pub static FRAME: std::cell::RefCell<Vec<u8>> = Default::default(); }
