@@ -33,13 +33,15 @@ framebuffer, безопасная память, прерывания, PCI, бл�
 - PMM, heap и экспериментальный VMM;
 - PS/2-клавиатура, ACPI и PCI-инвентаризация;
 - AHCI/NVMe/ATAPI (CD), IDE/PATA, e1000/RTL8139, xHCI и UHCI (USB 1.1);
-- FAT32 (rw для `VIBRALOG`), ext2/3/4 (ro, включая extents и 64bit),
+- FAT32 (явный rw, том VIBRALOG зарезервирован для журналов), ext2/3/4 (ro, включая extents и 64bit),
   NTFS (ro), exFAT (ro, включая contiguous-файлы и FAT-цепочки) и ISO9660
   на CD/DVD (ro, Joliet/Rock Ridge);
+- [установка UEFI](docs/install.md) на существующую FAT32 с сохранением имени хоста и DNS
+- [IPv4](docs/commands.md#сеть), DHCP с ручным продлением, DNS, ping, UDP и TCP для одного HTTP GET
 - RAM-файловая система, встроенная shell, `vktst` и `disks` для диагностики.
 
 Это не подтверждает работу соответствующих драйверов на реальном железе.
-В частности, OHCI, автомонтирование дисков, DHCP/TCP и ARM64 не реализованы;
+В частности, OHCI, автомонтирование дисков и ARM64 не реализованы;
 HID boot keyboard, UHCI-клавиатура, USB-накопители на xHCI и EHCI работают в
 QEMU (`make keyboard-test`, `make uhci-test`, `make usb-storage-test`,
 `make ehci-test`), но на физическом железе подтверждены не для всех платформ.

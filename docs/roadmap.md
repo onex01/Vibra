@@ -54,7 +54,8 @@ FAT32 (rw), ext2/3/4 (ro, extents/64bit/htree), NTFS (ro, MFT/index),
 UHCI-клавиатуры, PS/2 мышь (базово).
 
 **Сеть.** e1000 и RTL8139 в QEMU, ARP, IPv4, ICMP, UDP, ping,
-ifconfig и udpecho. Адрес статический. DHCP, TCP, DNS и HTTP отсутствуют.
+ifconfig и udpecho. DHCPv4 с ручным продлением, DNS через UDP и один
+клиент TCP для загрузки файла по HTTP/1.0.
 
 **Диагностика и UX.** `vktst`, `diag` (21 подкоманда), `top`, `free`, `tree`,
 `ls -l/-a`, `mount/umount/sync`, история, Tab, `Ctrl+C/Ctrl+Z`,
@@ -932,7 +933,8 @@ Read-only база есть; серия добавляет безопасную 
 
 ### 0.6.2 — IPv4
 
-- [ ] DHCP client (discover/offer/request/ack, lease, renew).
+- [x] DHCPv4 (discover/offer/request/ack, аренда, ручное продление).
+- [ ] Автоматическое продление по T1, широковещательный запрос по T2 и проверка конфликта адресов.
 - [x] Кэш ARP ограничен 64 записями со сроком жизни 60 секунд.
 - [ ] Gratuitous ARP.
 - [ ] IP fragmentation/reassembly (минимум для ping большого размера).
