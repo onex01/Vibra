@@ -266,7 +266,7 @@ pub fn refresh_usb() -> Option<(usize, usize)> {
     let mut pending = manager.try_lock()?.staging();
     // Сначала синхронизируем список накопителей драйвера: иначе открытие
     // пойдёт по слоту, которого уже нет, и ФС определится как unknown.
-    crate::drivers::usb::storage::refresh();
+    crate::drivers::usb::storage::refresh()?;
     let devices = crate::drivers::usb::storage::disks();
     let removed = manager.lock().remove_disconnected_usb(|id| devices.iter().any(|d| d.connection == id));
     let mut added = 0;

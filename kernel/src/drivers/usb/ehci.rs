@@ -23,7 +23,8 @@ use crate::memory::dma::DmaBuffer;
 use crate::println;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
-use spin::Mutex;
+use super::controllers::Controllers;
+use super::storage::BulkWait;
 
 // --- Регистры (смещения от operational base) ---
 const USBCMD: u64 = 0x00;
@@ -361,7 +362,7 @@ unsafe impl Send for Controller {}
 // transfers share the async head and bounce buffers and wait with finite
 // deadlines, not on completion IRQs. Hotplug uses try_lock. This is still a
 // latency concern; do not call the blocking APIs from an IRQ or panic path.
-static EHCI: Mutex<Vec<Controller>> = Mutex::new(Vec::new());
+static EHCI: Controllers<Controller> = Controllers::new();
 
 impl Controller {
     fn port_reg(&self, port: u8) -> u64 {
@@ -658,6 +659,7 @@ impl Controller {
         connection: u64,
         dir_in: bool,
         data: &mut [u8],
+        wait: BulkWait,
     ) -> Result<usize, UsbError> {
         if data.is_empty() {
             return Ok(0);
@@ -721,7 +723,7 @@ impl Controller {
             (*self.head_qh()).set_horizontal(qh_phys);
             let qtd_dma = self.enable_async(qtd_dma)?;
 
-            let result = wait_qtd(qtd, BULK_TIMEOUT_MS);
+            let result = wait_qtd(qtd, wait.timeout_ms(BULK_TIMEOUT_MS));
 
             let (_qtd_dma, toggle) = self.finish_async(qh, qtd_dma)?;
             let storage = &mut self.storage[index];
@@ -1209,7 +1211,7 @@ pub fn init_controller(bar_phys: u64, mmio_virt: u64, bdf: (u8, u8, u8)) -> bool
             (status & STS_HALT != 0) as u8
         );
 
-        EHCI.lock().push(controller);
+        EHCI.take().expect("exclusive USB init").push(controller);
         true
     }
 }
@@ -1285,7 +1287,7 @@ impl Controller {
 
 /// Перечислить устройства на всех портах. Вызывается после `timer::init()`.
 pub fn enumerate_now() {
-    let mut controllers = EHCI.lock();
+    let Some(mut controllers) = EHCI.take() else { return };
     for controller in controllers.iter_mut() {
         for port in 1..=controller.ports {
             unsafe {
@@ -1301,7 +1303,7 @@ pub fn enumerate_now() {
 /// следующего события подключения: цикл ввода вызывает эту функцию каждые
 /// 500 мс, а перечисление блокирующее.
 pub fn poll_hotplug() -> (usize, usize) {
-    let mut controllers = match EHCI.try_lock() {
+    let mut controllers = match EHCI.take() {
         Some(guard) => guard,
         None => return (0, 0),
     };
@@ -1319,7 +1321,7 @@ pub fn poll_hotplug() -> (usize, usize) {
 
 /// Принудительно повторить перечисление портов, где оно сорвалось.
 pub fn retry_failed() -> usize {
-    let mut controllers = EHCI.lock();
+    let Some(mut controllers) = EHCI.take() else { return 0 };
     let mut attempted = 0usize;
     for controller in controllers.iter_mut() {
         if controller.stuck_qtd.is_some() { continue; }
@@ -1339,7 +1341,7 @@ pub fn retry_failed() -> usize {
 
 /// Состояние портов для `diag usb`: причина последней неудачи.
 pub fn port_failures() -> Vec<(u8, u8, &'static str)> {
-    let controllers = match EHCI.try_lock() {
+    let controllers = match EHCI.take() {
         Some(guard) => guard,
         None => return Vec::new(),
     };
@@ -1358,7 +1360,7 @@ pub fn port_failures() -> Vec<(u8, u8, &'static str)> {
 
 /// 64-битная адресация, видимые устройства и карантин DMA (для `diag usb`).
 pub fn controller_status() -> Vec<(bool, usize, bool)> {
-    let controllers = match EHCI.try_lock() {
+    let controllers = match EHCI.take() {
         Some(guard) => guard,
         None => return Vec::new(),
     };
@@ -1370,7 +1372,7 @@ pub fn controller_status() -> Vec<(bool, usize, bool)> {
 
 /// Снимок корневых портов для `diag usb`.
 pub fn ports() -> Vec<PortStatus> {
-    let controllers = match EHCI.try_lock() {
+    let controllers = match EHCI.take() {
         Some(guard) => guard,
         None => return Vec::new(),
     };
@@ -1406,9 +1408,8 @@ pub fn ports() -> Vec<PortStatus> {
 }
 
 pub fn devices() -> Vec<UsbDeviceInfo> {
-    EHCI
-        .lock()
-        .iter()
+    let Some(hosts) = EHCI.take() else { return Vec::new() };
+    hosts.iter()
         .enumerate()
         .flat_map(|(index, controller)| {
             controller.devices.iter().map(move |device| UsbDeviceInfo {
@@ -1427,9 +1428,9 @@ pub fn devices() -> Vec<UsbDeviceInfo> {
         .collect()
 }
 
-pub fn storage_devices() -> Vec<StorageInfo> {
+pub fn storage_devices() -> Option<Vec<StorageInfo>> {
     let mut result = Vec::new();
-    for (index, controller) in EHCI.lock().iter().enumerate() {
+    for (index, controller) in EHCI.take()?.iter().enumerate() {
         if controller.stuck_qtd.is_some() { continue; }
         for storage in &controller.storage {
             result.push(StorageInfo {
@@ -1446,11 +1447,11 @@ pub fn storage_devices() -> Vec<StorageInfo> {
             });
         }
     }
-    result
+    Some(result)
 }
 
 pub fn controller_count() -> usize {
-    EHCI.lock().len()
+    EHCI.take().map_or(0, |hosts| hosts.len())
 }
 
 /// Control transfer к устройству по адресу.
@@ -1463,7 +1464,7 @@ pub fn control(
     index: u16,
     data: Option<&mut [u8]>,
 ) -> Result<usize, UsbError> {
-    let mut controllers = EHCI.lock();
+    let mut controllers = EHCI.take().ok_or(UsbError::Busy)?;
     let Some(ctrl) = controllers.get_mut(controller) else {
         return Err(UsbError::NoDevice);
     };
@@ -1485,21 +1486,22 @@ pub fn bulk(
     connection: u64,
     dir_in: bool,
     data: &mut [u8],
+    wait: BulkWait,
 ) -> Result<usize, UsbError> {
-    let mut controllers = EHCI.lock();
+    let mut controllers = EHCI.take().ok_or(UsbError::Busy)?;
     let Some(ctrl) = controllers.get_mut(controller) else {
         return Err(UsbError::NoDevice);
     };
-    unsafe { ctrl.bulk_inner(address, connection, dir_in, data) }
+    unsafe { ctrl.bulk_inner(address, connection, dir_in, data, wait) }
 }
 
 /// BOT Bulk-Only Reset + ClearFeature(HALT) для обоих bulk-эндпоинтов.
 pub fn resolve_stall(controller: usize, address: u8, connection: u64) -> Result<(), UsbError> {
+    let mut controllers = EHCI.take().ok_or(UsbError::Busy)?;
+    let Some(ctrl) = controllers.get_mut(controller) else {
+        return Err(UsbError::NoDevice);
+    };
     let (interface, in_address, out_address, ep0_max_packet, high_speed) = {
-        let controllers = EHCI.lock();
-        let Some(ctrl) = controllers.get(controller) else {
-            return Err(UsbError::NoDevice);
-        };
         let Some(storage) = ctrl.storage.iter().find(|entry| entry.address == address && entry.connection == connection) else {
             return Err(UsbError::NoDevice);
         };
@@ -1518,10 +1520,6 @@ pub fn resolve_stall(controller: usize, address: u8, connection: u64) -> Result<
         )
     };
 
-    let mut controllers = EHCI.lock();
-    let Some(ctrl) = controllers.get_mut(controller) else {
-        return Err(UsbError::NoDevice);
-    };
     unsafe {
         ctrl.control_raw(
             address,

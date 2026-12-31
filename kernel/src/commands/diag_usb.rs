@@ -299,7 +299,10 @@ pub fn diag_usb(console: &mut Console) {
     if disks.is_empty() {
         console.print("  none\n");
     }
-    let devices = crate::drivers::usb::storage_devices();
+    let Some(devices) = crate::drivers::usb::storage_devices() else {
+        console.print("  USB inventory busy\n");
+        return;
+    };
     for disk in &disks {
         // Ищем запись контроллера по (host, controller, slot): на xHCI и
         // EHCI номера слотов/адресов могут совпадать.

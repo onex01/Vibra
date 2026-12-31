@@ -29,6 +29,22 @@ const SECTOR_SIZE: usize = 512;
 const SYNCHRONIZE_CACHE: u8 = 0x35;
 const SYNCHRONIZE_CACHE_16: u8 = 0x91;
 
+/// A cache barrier may have to drain earlier writes before returning its CSW.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BulkWait {
+    Normal,
+    CacheStatus,
+}
+
+impl BulkWait {
+    pub fn timeout_ms(self, normal_ms: u64) -> u64 {
+        match self {
+            Self::Normal => normal_ms,
+            Self::CacheStatus => 5_000,
+        }
+    }
+}
+
 /// Максимум секторов в одной SCSI-команде (32 КиБ данных).
 const MAX_SECTORS_PER_CMD: usize = 64;
 
@@ -292,7 +308,7 @@ impl UsbDisk {
                     if !probing && matches!(error, BotError::Transport(UsbError::NoDevice)) {
                         self.quarantine();
                     }
-                    if matches!(error, BotError::AfterCbw(UsbError::NoMemory | UsbError::Unsupported)) {
+                    if matches!(error, BotError::AfterCbw(UsbError::Busy | UsbError::NoMemory | UsbError::Unsupported)) {
                         self.quarantine();
                         return Err(FsError::IoError);
                     }
@@ -300,14 +316,14 @@ impl UsbDisk {
                     // reset path cannot recover its CSW/sense, so a retry
                     // could silently consume a medium change or replay a write.
                     let ambiguous = !probing && !matches!(error,
-                        BotError::Transport(UsbError::NoDevice | UsbError::NoMemory | UsbError::Unsupported));
+                        BotError::Transport(UsbError::NoDevice | UsbError::Busy | UsbError::NoMemory | UsbError::Unsupported));
                     if ambiguous { self.quarantine(); }
                     if reset_done || attempt >= MAX_ATTEMPTS {
                         self.quarantine();
                         return Err(FsError::IoError);
                     }
                     if matches!(error,
-                        BotError::Transport(UsbError::NoDevice | UsbError::NoMemory | UsbError::Unsupported))
+                        BotError::Transport(UsbError::NoDevice | UsbError::Busy | UsbError::NoMemory | UsbError::Unsupported))
                     {
                         return Err(FsError::IoError);
                     }
@@ -388,12 +404,12 @@ impl UsbDisk {
             Ok(n) => parse_sense(&sense[..n]).ok_or(BotError::Protocol),
             Err(error) => {
                 self.log_bot_error(0x03, error);
-                if matches!(error, BotError::AfterCbw(UsbError::NoMemory | UsbError::Unsupported)) {
+                if matches!(error, BotError::AfterCbw(UsbError::Busy | UsbError::NoMemory | UsbError::Unsupported)) {
                     self.quarantine();
                     return Err(error);
                 }
                 // Restore BOT synchronization if REQUEST SENSE itself broke its transport.
-                if !matches!(error, BotError::CheckCondition | BotError::Transport(UsbError::NoDevice | UsbError::NoMemory | UsbError::Unsupported)) {
+                if !matches!(error, BotError::CheckCondition | BotError::Transport(UsbError::NoDevice | UsbError::Busy | UsbError::NoMemory | UsbError::Unsupported)) {
                     if let Err(reset) = super::resolve_stall(self.host, self.controller, self.slot, self.connection) {
                         self.quarantine();
                         println!("[USB-STORAGE] {:?} ctrl{} slot{}: BOT reset after REQUEST SENSE failed ({reset:?})",
@@ -420,20 +436,24 @@ impl UsbDisk {
         cbw[15..15 + cdb.len()].copy_from_slice(cdb);
 
         // 1. Command stage
-        let sent = super::bulk(self.host, self.controller, self.slot, self.connection, false, &mut cbw)?;
+        let sent = super::bulk(self.host, self.controller, self.slot, self.connection, false, &mut cbw, BulkWait::Normal)?;
         if sent != cbw.len() {
             return Err(BotError::Protocol);
         }
 
         // 2. Data stage: consume the CSW even after a short IN.
         let transferred = if let Some(buffer) = data.filter(|buf| !buf.is_empty()) {
-            super::bulk(self.host, self.controller, self.slot, self.connection, dir_in, buffer)
+            super::bulk(self.host, self.controller, self.slot, self.connection, dir_in, buffer, BulkWait::Normal)
                 .map_err(BotError::AfterCbw)?
         } else { 0 };
 
         // 3. Status stage
         let mut csw = [0u8; 13];
-        let done = super::bulk(self.host, self.controller, self.slot, self.connection, true, &mut csw)
+        let wait = match cdb[0] {
+            SYNCHRONIZE_CACHE | SYNCHRONIZE_CACHE_16 => BulkWait::CacheStatus,
+            _ => BulkWait::Normal,
+        };
+        let done = super::bulk(self.host, self.controller, self.slot, self.connection, true, &mut csw, wait)
             .map_err(BotError::AfterCbw)?;
         let csw = csw.get(..done).ok_or(BotError::Protocol)?;
         check_csw(csw, self.tag, transfer_len as usize, transferred, cdb[0] == 0x03)?;
@@ -597,16 +617,9 @@ pub(super) fn take_media_refresh() -> bool {
     MEDIA_REFRESH.swap(false, Ordering::AcqRel)
 }
 
-/// Опросить все mass storage устройства и зарегистрировать накопители.
-/// Возвращает число найденных дисков.
-/// Пересобрать список накопителей под текущее состояние контроллера.
-///
-/// `probe()` только добавляет новые устройства и никогда не убирает старые:
-/// после выдёргивания флешки её запись оставалась, и повторная регистрация
-/// в block layer открывала накопитель по уже несуществующему слоту — чтение
-/// падало, ФС определялась как `unknown`.
-pub fn refresh() -> usize {
-    let devices = super::storage_devices();
+/// A busy host cannot provide an authoritative disconnect snapshot.
+pub fn refresh() -> Option<usize> {
+    let devices = super::storage_devices()?;
     FAILED_PROBES.lock().retain(|id| devices.iter().any(|info| info.connection == *id));
     {
         let mut disks = DISKS.lock();
@@ -616,11 +629,14 @@ pub fn refresh() -> usize {
             connected
         });
     }
-    probe()
+    Some(probe_devices(devices))
 }
 
 pub fn probe() -> usize {
-    let devices = super::storage_devices();
+    super::storage_devices().map_or(0, probe_devices)
+}
+
+fn probe_devices(devices: Vec<StorageInfo>) -> usize {
     if devices.is_empty() {
         return 0;
     }

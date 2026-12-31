@@ -1,14 +1,11 @@
-// USB xHCI — базовый драйвер контроллеров USB (xHCI/eHCI).
-//
-// Сканирует PCI на наличие USB контроллеров (class 0x0C, subclass 0x03).
-// Читает базовые регистры MMIO: CAPLENGTH, HCIVERSION, HCSPARAMS1.
-// Пока только детекция — полная инициализация xHCI требует数百 строк кода.
+//! USB host drivers, mass storage transport and hotplug.
 
 use crate::println;
 use alloc::vec::Vec;
 use spin::Mutex;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+mod controllers;
 pub mod hid;
 pub mod storage;
 pub mod uhci;
@@ -31,10 +28,10 @@ fn next_connection() -> u64 {
 }
 
 /// Все mass storage устройства обоих контроллеров.
-pub fn storage_devices() -> Vec<super::usb::xhci::StorageInfo> {
-    let mut devices = xhci::storage_devices();
-    devices.extend(ehci::storage_devices());
-    devices
+pub fn storage_devices() -> Option<Vec<xhci::StorageInfo>> {
+    let mut devices = xhci::storage_devices()?;
+    devices.extend(ehci::storage_devices()?);
+    Some(devices)
 }
 
 /// Bulk transfer через контроллер, которому принадлежит устройство.
@@ -47,10 +44,11 @@ pub fn bulk(
     connection: u64,
     dir_in: bool,
     data: &mut [u8],
+    wait: storage::BulkWait,
 ) -> Result<usize, super::usb::xhci::UsbError> {
     match host {
-        UsbHost::Xhci => xhci::bulk(controller, slot, connection, dir_in, data),
-        UsbHost::Ehci => ehci::bulk(controller, slot, connection, dir_in, data),
+        UsbHost::Xhci => xhci::bulk(controller, slot, connection, dir_in, data, wait),
+        UsbHost::Ehci => ehci::bulk(controller, slot, connection, dir_in, data, wait),
     }
 }
 

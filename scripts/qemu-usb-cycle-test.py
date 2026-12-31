@@ -97,6 +97,8 @@ def main():
                     log = serial.read_bytes() if serial.exists() else b''
                     if qemu.poll() is not None or any(marker in log for marker in (b'PANIC', b'[FATAL]', b'FAIL-STOP')):
                         raise RuntimeError(f'{stage}: guest failed')
+                    if b'Error copying:' in log[start:]:
+                        raise RuntimeError(f'{stage}: {log[start:].split(b"Error copying:")[-1][:256]!r}')
                     if predicate(log[start:]):
                         return log[start:]
                     time.sleep(0.1)

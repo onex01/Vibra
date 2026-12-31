@@ -1,3 +1,5 @@
+#[path = "../../kernel/src/drivers/usb/controllers.rs"]
+mod controllers;
 #[path = "../../kernel/src/drivers/usb/ehci.rs"]
 pub mod ehci;
 #[path = "../../kernel/src/drivers/usb/storage.rs"]
@@ -9,9 +11,15 @@ pub mod xhci;
 pub enum UsbHost { Xhci, Ehci }
 
 pub(super) fn next_connection() -> u64 { unreachable!() }
-pub fn storage_devices() -> Vec<xhci::StorageInfo> { unreachable!() }
-pub fn bulk(_: UsbHost, _: usize, _: u8, _: u64, dir_in: bool, data: &mut [u8]) -> Result<usize, xhci::UsbError> {
-    BOT.with(|state| state.borrow_mut().as_mut().unwrap().transfer(dir_in, data))
+pub fn storage_devices() -> Option<Vec<xhci::StorageInfo>> { unreachable!() }
+pub fn bulk(_: UsbHost, _: usize, _: u8, _: u64, dir_in: bool, data: &mut [u8], wait: storage::BulkWait) -> Result<usize, xhci::UsbError> {
+    BOT.with(|state| {
+        let mut state = state.borrow_mut();
+        let model = state.as_mut().unwrap();
+        let cache_status = matches!(model.pending, Some((0x35 | 0x91, _, _, false, _)));
+        assert_eq!(wait == storage::BulkWait::CacheStatus, cache_status);
+        model.transfer(dir_in, data)
+    })
 }
 pub fn resolve_stall(_: UsbHost, _: usize, _: u8, _: u64) -> Result<(), xhci::UsbError> {
     BOT.with(|state| {
