@@ -368,12 +368,18 @@ fn update_fsinfo(
         return Ok(());
     }
 
+    if buf[508..512] != [0, 0, 0x55, 0xaa] { return Ok(()); }
     let free = u32::from_le_bytes([buf[488], buf[489], buf[490], buf[491]]);
     if free != u32::MAX {
-        let adjusted = if released { free.saturating_add(1) } else { free.saturating_sub(1) };
+        let adjusted = if free > geo.total_clusters { None }
+            else if released { free.checked_add(1).filter(|&v| v <= geo.total_clusters) }
+            else { free.checked_sub(1) }.unwrap_or(u32::MAX);
         buf[488..492].copy_from_slice(&adjusted.to_le_bytes());
     }
-    buf[492..496].copy_from_slice(&next_free.to_le_bytes());
+    let hint = if released { next_free } else if next_free + 1 < geo.total_clusters + 2 {
+        next_free + 1
+    } else { 2 };
+    buf[492..496].copy_from_slice(&hint.to_le_bytes());
     write_sector(disk, geo.fs_info_sector as u64, &buf)
 }
 

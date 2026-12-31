@@ -1016,3 +1016,31 @@ fn fat_lfn_delete_across_three_sectors_preserves_neighbors() {
     assert!(reopened.exists("/F14") && reopened.exists("/after"));
     assert!(!reopened.exists(&name));
 }
+
+#[test]
+fn fat_fsinfo_requires_all_signatures_and_preserves_unknown_counts() {
+    for (valid, count, expected) in [(false, 50u32, 50u32), (true, 50, 49),
+        (true, u32::MAX, u32::MAX), (true, 500, u32::MAX), (true, 0, u32::MAX)] {
+        let disk = MemDisk::fat32();
+        {
+            let mut state = disk.0.lock().unwrap();
+            let image = &mut state.image;
+            image.copy_within(512..1024, 1024);
+            image[14] = 2;
+            image[48] = 1;
+            let info = &mut image[512..1024];
+            info.fill(0);
+            info[..4].copy_from_slice(&0x41615252u32.to_le_bytes());
+            info[484..488].copy_from_slice(&0x61417272u32.to_le_bytes());
+            info[488..492].copy_from_slice(&count.to_le_bytes());
+            if valid { info[510..512].copy_from_slice(&[0x55, 0xaa]); }
+        }
+        let mut fs = Fat32Fs::new_rw(Box::new(disk.clone())).unwrap();
+        fs.mkdir("/test").unwrap();
+        let read = |offset| u32::from_le_bytes(disk.snapshot()[offset..offset+4].try_into().unwrap());
+        assert_eq!(read(1000usize), expected);
+        assert_eq!(read(1004), if valid { 4 } else { 0 });
+        fs.rmdir("/test").unwrap();
+        assert_eq!(read(1000), if expected == u32::MAX { u32::MAX } else { count });
+    }
+}
