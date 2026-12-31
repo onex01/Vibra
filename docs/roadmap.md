@@ -53,7 +53,7 @@ FAT32 (rw), ext2/3/4 (ro, extents/64bit/htree), NTFS (ro, MFT/index),
 **Ввод.** PS/2 (Set 1/2, polling fallback), USB HID boot keyboard на xHCI,
 UHCI-клавиатуры, PS/2 мышь (базово).
 
-**Сеть.** e1000 и RTL8139 в QEMU, ARP, IPv4, ICMP, UDP, ping,
+**Сеть.** e1000, e1000e (82574L) и RTL8139 в QEMU, ARP, IPv4, ICMP, UDP, ping,
 ifconfig и udpecho. DHCPv4 с ручным продлением, DNS через UDP и один
 клиент TCP для загрузки файла по HTTP/1.0.
 
@@ -927,8 +927,9 @@ Read-only база есть; серия добавляет безопасную 
 
 ### 0.6.1 — драйверы и линк
 
-- [ ] Один поддерживаемый физический NIC: e1000e/I219 или RTL8168 — выбрать
-  по доступному железу.
+- [x] Ручной запуск Intel PCIe, кольца DMA и контроль линка на 82574L в QEMU.
+- [ ] Подтвердить [I218-V](intel-lan.md) на T450. Нужны регистры до и после
+  запуска, смена линка, DHCP, ping и проверка при холодной загрузке.
 - [x] RTL8139 подключён к передаче и приёму в net/mod.rs (f6ec639).
 - [ ] Link state, скорость/duplex, MAC из EEPROM.
 - [ ] IRQ/MSI вместо polling; RX ring с DmaBuffer.

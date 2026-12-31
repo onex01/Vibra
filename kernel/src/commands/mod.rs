@@ -116,7 +116,7 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "wget", help: "download HTTP into a new file", func: net::wget },
     Command { name: "nslookup", help: "DNS lookup over UDP (A or AAAA)", func: net::nslookup },
     Command { name: "udpecho", help: "Verify a UDP echo reply", func: net::udpecho },
-    Command { name: "ifconfig", help: "show network interface",    func: net::ifconfig },
+    Command { name: "ifconfig", help: "show Ethernet, up enables Intel PCIe",    func: net::ifconfig },
     Command { name: "wifi",    help: "show supported Wi-Fi adapter status", func: net::wifi },
     Command { name: "run",     help: "run Vibra Script (.vs) file or -e code", func: run::run },
     Command { name: "beep",    help: "PC speaker: beep <hz> [ms]",  func: beep::run },

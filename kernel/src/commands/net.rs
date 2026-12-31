@@ -3,7 +3,7 @@
 use super::CmdResult;
 use crate::net::dns::{self, Type};
 use core::net::{IpAddr, Ipv4Addr};
-use crate::framebuffer::{Console, COLOR_CYAN, COLOR_GREEN, COLOR_YELLOW};
+use crate::framebuffer::{Console, COLOR_CYAN, COLOR_YELLOW};
 
 /// ping <ip> — ICMP ping
 pub fn ping(args: &[&str], console: &mut Console) -> CmdResult {
@@ -68,7 +68,24 @@ pub fn ping(args: &[&str], console: &mut Console) -> CmdResult {
 }
 
 /// ifconfig — показать информацию о сети
-pub fn ifconfig(_args: &[&str], console: &mut Console) -> CmdResult {
+pub fn ifconfig(args: &[&str], console: &mut Console) -> CmdResult {
+    if args == ["up"] {
+        if crate::net::is_initialized() {
+            console.print("Interface already initialized\n");
+            return CmdResult::Ok;
+        }
+        match crate::drivers::e1000::start_pcie() {
+            Ok(mac) => {
+                crate::net::init_interface(mac, false);
+                console.print("Intel PCIe enabled, use dhcp or select a static profile\n");
+            }
+            Err(e) => console.print(&alloc::format!("Intel PCIe refused: {e}\n")),
+        }
+        return CmdResult::Ok;
+    } else if !args.is_empty() {
+        console.print("Usage: ifconfig [up]\n");
+        return CmdResult::Ok;
+    }
     if !crate::net::is_initialized() {
         console.print_colored("[NET] Сеть не инициализирована\n", COLOR_YELLOW);
         return CmdResult::Ok;
@@ -79,7 +96,8 @@ pub fn ifconfig(_args: &[&str], console: &mut Console) -> CmdResult {
     let gw = crate::net::get_gateway();
     let mask = crate::net::get_subnet_mask();
 
-    console.print_colored("eth0: flags=4163<UP,BROADCAST,RUNNING,MULTICAST>\n", COLOR_GREEN);
+    let link = crate::drivers::e1000::link().unwrap_or("unknown");
+    console.print(&alloc::format!("eth0: link={link}\n"));
     console.print_colored("  MAC: ", COLOR_CYAN);
     console.print(&alloc::format!("{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}\n",
         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]));
@@ -90,8 +108,7 @@ pub fn ifconfig(_args: &[&str], console: &mut Console) -> CmdResult {
     console.print_colored("  Маска: ", COLOR_CYAN);
     console.print(&alloc::format!("{}.{}.{}.{}\n", mask[0], mask[1], mask[2], mask[3]));
     console.print(&alloc::format!("  DNS: {}\n", dns::server()));
-    console.print_colored("  Статус: ", COLOR_CYAN);
-    console.print_colored("активен\n", COLOR_GREEN);
+
 
     if let Some(seconds) = crate::net::lease_remaining() {
         console.print(&alloc::format!("  DHCP lease remaining {seconds}s\n"));
@@ -250,4 +267,23 @@ pub fn dhcp(args: &[&str], console: &mut Console) -> CmdResult {
         Err(e) => console.print(&alloc::format!("DHCP failed {e:?}\n")),
     }
     CmdResult::Ok
+}
+
+/// Passive PCI and queue snapshot. No reset, MMIO enable or frame transmission.
+pub fn diagnostic(console: &mut Console) {
+    use crate::drivers::{e1000, intel_lan, pci};
+    let devices = pci::find_all_devices_by_class(2, 0);
+    if devices.is_empty() { console.print("No PCI Ethernet controller\n"); }
+    for d in devices {
+        console.print(&alloc::format!("Ethernet {:02x}:{:02x}.{} {:04x}:{:04x}\n",
+            d.bus, d.dev, d.func, d.vendor_id, d.device_id));
+        if d.vendor_id == 0x8086 && intel_lan::name(d.device_id).is_some() {
+            console.print(&e1000::diagnostic(d));
+            if !crate::net::is_initialized() && d.device_id != intel_lan::LEGACY {
+                console.print("  Experimental PCIe handoff via ifconfig up\n");
+            }
+        }
+    }
+    let (rx, _, tx, _) = crate::net::stats();
+    console.print(&alloc::format!("IPv4={} RX={rx} TX={tx}\n", Ipv4Addr::from(crate::net::get_local_ip())));
 }

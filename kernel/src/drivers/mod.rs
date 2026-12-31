@@ -8,6 +8,7 @@ pub mod virtio_gpu;
 pub mod nvme;
 mod nvme_protocol;
 pub mod e1000;
+pub mod intel_lan;
 pub mod rtl8139;
 pub mod iwlwifi;
 

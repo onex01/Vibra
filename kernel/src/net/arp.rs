@@ -132,6 +132,7 @@ pub fn handle_arp(payload: &[u8]) {
     let target_mac = arp.target_mac;
 
     let local_ip = super::get_local_ip();
+    if local_ip == [0; 4] { return; }
 
     match opcode {
         ARP_OP_REQUEST => {

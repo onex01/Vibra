@@ -18,6 +18,7 @@ def verify(nic):
         port = server.getsockname()[1]
         disk = Path(tmp) / 'fat.img'
         log = Path(tmp) / 'serial.log'
+        monitor = Path(tmp) / 'monitor'
         with disk.open('xb') as image:
             image.truncate(64 * 1024 * 1024)
         subprocess.run(['mkfs.fat', '-F', '32', disk], check=True)
@@ -27,9 +28,9 @@ def verify(nic):
                          ('target/x86_64-unknown-none/release/vibra', 'kernel.elf')]:
             subprocess.run(['mcopy', '-i', disk, ROOT / src, '::/' + dst], check=True)
         argv = [os.environ.get('QEMU', 'qemu-system-x86_64'), '-m', '256M', '-M', 'q35',
-                '-display', 'none', '-monitor', 'none', '-serial', 'stdio', '-no-reboot',
+                '-display', 'none', '-monitor', f'unix:{monitor},server=on,wait=off', '-serial', 'stdio', '-no-reboot',
                 '-drive', f'if=pflash,format=raw,file={ROOT}/OVMF.fd,readonly=on',
-                '-drive', f'file={disk},format=raw', '-netdev', 'user,id=n,dhcpstart=10.0.2.31', '-device', f'{nic},netdev=n']
+                '-drive', f'file={disk},format=raw', '-netdev', 'user,id=n,dhcpstart=10.0.2.31', '-device', f'{nic},netdev=n,id=eth']
         with log.open('wb') as output, subprocess.Popen(argv, stdin=subprocess.PIPE,
                                                         stdout=output, stderr=output) as guest:
             def wait_for(marker, pos=0, seconds=30):
@@ -38,7 +39,7 @@ def verify(nic):
                     data = log.read_bytes()[pos:]
                     if marker in data:
                         return
-                    if b'KERNEL PANIC' in data or b'wget failed' in data:
+                    if b'KERNEL PANIC' in data or b'Intel PCIe refused' in data or b'wget failed' in data:
                         break
                     time.sleep(0.1)
                 raise RuntimeError(f'{nic} missing {marker!r}')
@@ -54,6 +55,19 @@ def verify(nic):
             try:
                 wait_for(b'vibra:/>', seconds=50)
                 time.sleep(0.5)
+                if nic == 'e1000e':
+                    wait_for(b'82574L', send('diag net'))
+                    wait_for(b'Intel PCIe enabled', send('ifconfig up'))
+                    wait_for(b'already initialized', send('ifconfig up'))
+                    wait_for(b'IPv4=0.0.0.0 RX=0 TX=0', send('diag net'))
+                    with socket.socket(socket.AF_UNIX) as control:
+                        control.connect(str(monitor))
+                        control.sendall(b'set_link eth off\n')
+                        time.sleep(0.5)
+                        wait_for(b'eth0: link=down', send('ifconfig'))
+                        control.sendall(b'set_link eth on\n')
+                        time.sleep(1.5)
+                        wait_for(b'eth0: link=1000 full', send('ifconfig'))
                 wait_for(b'DHCP bound 10.0.2.31 ', send('dhcp'))
                 wait_for(b'DHCP renewed 10.0.2.31 ', send('dhcp renew'))
                 wait_for(b'PING sent=1 received=1 lost=0', send('ping 10.0.2.2 1'))
@@ -75,6 +89,8 @@ def verify(nic):
                         client.shutdown(socket.SHUT_WR)
                     wait_for(marker, pos)
                 wait_for(b'wget failed: File already exists', send(f'wget http://10.0.2.2:{port}/again /dst/test.bin'))
+                if nic != 'rtl8139':
+                    wait_for(b'ready=true RX h/t=', send('diag net'))
                 wait_for(b'Unmounted /dst', send('umount /dst'))
             except Exception:
                 print(log.read_text(errors='replace')[-2200:])
@@ -88,5 +104,5 @@ def verify(nic):
 
 
 if __name__ == '__main__':
-    for adapter in ('e1000', 'rtl8139'):
+    for adapter in ('e1000e', 'e1000', 'rtl8139'):
         verify(adapter)

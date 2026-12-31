@@ -44,11 +44,15 @@ static NET_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 /// Инициализация сети
 pub fn init(mac: [u8; 6]) {
+    init_interface(mac, true);
+}
+
+pub fn init_interface(mac: [u8; 6], qemu: bool) {
     // IP адрес QEMU user-mode networking: 10.0.2.15
     // Шлюз (DHCP server): 10.0.2.2
-    let ip = [10, 0, 2, 15];
-    let gateway = [10, 0, 2, 2];
-    let subnet_mask = [255, 255, 255, 0];
+    let ip = if qemu { [10, 0, 2, 15] } else { [0; 4] };
+    let gateway = if qemu { [10, 0, 2, 2] } else { [0; 4] };
+    let subnet_mask = if qemu { [255, 255, 255, 0] } else { [0; 4] };
 
     println!("[NET] Initializing network interface...");
     println!("[NET] MAC: {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
@@ -126,6 +130,7 @@ pub fn configure_dhcp(renew: bool) -> Result<dhcp::Lease, dhcp::Error> {
 pub fn apply_profile(profile: profile::Profile) -> Result<(), dhcp::Error> {
     use profile::Profile;
     let (ip, mask, router) = match profile {
+        Profile::Default if crate::drivers::e1000::manual_port() => ([0; 4], [0; 4], [0; 4]),
         Profile::Default => ([10, 0, 2, 15], [255, 255, 255, 0], [10, 0, 2, 2]),
         Profile::Static(config) => config.parts(),
         Profile::Dhcp => ([0; 4], [0; 4], [0; 4]),
@@ -184,8 +189,11 @@ pub fn send_ethernet(dst: [u8; 6], ether_type: u16, payload: &[u8]) -> bool {
     frame[12..14].copy_from_slice(&ether_type.to_be_bytes());
     frame[14..].copy_from_slice(payload);
 
-    let sent = crate::drivers::e1000::send_packet(&frame)
-        || crate::drivers::rtl8139::send_packet(&frame);
+    let sent = if crate::drivers::e1000::get_mac().is_some() {
+        crate::drivers::e1000::send_packet(&frame)
+    } else {
+        crate::drivers::rtl8139::send_packet(&frame)
+    };
     if sent {
         TX_PACKETS.fetch_add(1, Ordering::Relaxed);
         TX_BYTES.fetch_add(frame.len() as u64, Ordering::Relaxed);
@@ -243,7 +251,8 @@ pub fn poll_recv_once() {
     }
 
     let mut buf = [0u8; 2048];
-    while let Some(len) = recv_driver_packet(&mut buf) {
+    for _ in 0..64 {
+        let Some(len) = recv_driver_packet(&mut buf) else { break };
         handle_ethernet(&buf[..len]);
     }
 }
@@ -261,6 +270,9 @@ pub fn poll_recv() {
 }
 
 fn recv_driver_packet(buf: &mut [u8]) -> Option<usize> {
-    crate::drivers::e1000::recv_packet(buf)
-        .or_else(|| crate::drivers::rtl8139::recv_packet(buf))
+    if crate::drivers::e1000::get_mac().is_some() {
+        crate::drivers::e1000::recv_packet(buf)
+    } else {
+        crate::drivers::rtl8139::recv_packet(buf)
+    }
 }

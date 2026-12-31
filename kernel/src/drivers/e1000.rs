@@ -1,399 +1,425 @@
-// e1000 — драйвер сети Intel Ethernet.
-//
-// e1000 — сетевой контроллер Intel (PCI vendor 0x8086, device 0x100E).
-// Использует MMIO регистры через BAR0.
-// Поддерживает передачу и приём Ethernet кадров.
-//
-// Регистры (смещения от BAR0):
-//   CTRL   (0x000) — Device Control
-//   STATUS (0x008) — Device Status
-//   RCTL   (0x100) — Receive Control
-//   TCTL   (0x400) — Transmit Control
-//   RDBAL  (0x2800) — RX Descriptor Base Low
-//   RDBAH  (0x2804) — RX Descriptor Base High
-//   RDLEN  (0x2808) — RX Descriptor Length
-//   RDH    (0x2810) — RX Descriptor Head
-//   RDT    (0x2818) — RX Descriptor Tail
-//   TDBAL  (0x3800) — TX Descriptor Base Low
-//   TDBAH  (0x3804) — TX Descriptor Base High
-//   TDLEN  (0x3808) — TX Descriptor Length
-//   TDH    (0x3810) — TX Descriptor Head
-//   TDT    (0x3818) — TX Descriptor Tail
-//   RAL    (0x5400) — Receive Address Low (MAC)
-//   RAH    (0x5404) — Receive Address High
-
-use crate::println;
-use crate::memory::dma::DmaBuffer;
-use alloc::vec::Vec;
+//! Single polling Intel Ethernet queue. Only 82540EM is reset at boot.
+//! PCIe/PCH handoff is explicit and leaves firmware PHY/NVM state intact.
+use super::{
+    intel_lan::{self, State, LEGACY, PCH, PCIE},
+    pci::{self, PciDevice},
+};
+use crate::memory::{dma::DmaBuffer, paging};
+use core::{
+    ptr::{read_volatile, write_volatile},
+    sync::atomic::{fence, Ordering},
+};
 use spin::Mutex;
-use core::sync::atomic::{AtomicU64, Ordering};
 
-// e1000 регистры
-const E1000_CTRL: u64 = 0x000;
-const E1000_STATUS: u64 = 0x008;
-const E1000_RCTL: u64 = 0x100;
-const E1000_TCTL: u64 = 0x400;
-const E1000_RDBAL: u64 = 0x2800;
-const E1000_RDBAH: u64 = 0x2804;
-const E1000_RDLEN: u64 = 0x2808;
-const E1000_RDH: u64 = 0x2810;
-const E1000_RDT: u64 = 0x2818;
-const E1000_TDBAL: u64 = 0x3800;
-const E1000_TDBAH: u64 = 0x3804;
-const E1000_TDLEN: u64 = 0x3808;
-const E1000_TDH: u64 = 0x3810;
-const E1000_TDT: u64 = 0x3818;
-const E1000_RAL: u64 = 0x5400;
-const E1000_RAH: u64 = 0x5404;
+const CTRL: u64 = 0;
+const STATUS: u64 = 8;
+const CTRL_EXT: u64 = 0x18;
+const IMC: u64 = 0xd8;
+const RCTL: u64 = 0x100;
+const TCTL: u64 = 0x400;
+const TIPG: u64 = 0x410;
+const RX: u64 = 0x2800;
+const TX: u64 = 0x3800;
+const LEN: u64 = 8;
+const HEAD: u64 = 0x10;
+const TAIL: u64 = 0x18;
+const DCTL: u64 = 0x28;
+const RFCTL: u64 = 0x5008;
+const RAL: u64 = 0x5400;
+const RAH: u64 = 0x5404;
+const MRQC: u64 = 0x5818;
+const FWSM: u64 = 0x5b54;
+const RESET: u32 = 1 << 26;
+const SLU: u32 = 1 << 6;
+const GIO_DISABLE: u32 = 4;
+const DRV_LOAD: u32 = 1 << 28;
+const COUNT: usize = 64;
+const SIZE: usize = 2048;
 
-// CTRL биты
-const CTRL_RESET: u32 = 1 << 26;     // Reset
-const CTRL_SLU: u32 = 1 << 6;        // Set Link Up
-
-// RCTL биты
-const RCTL_EN: u32 = 1 << 1;         // Receiver Enable
-const RCTL_BAM: u32 = 1 << 15;       // Broadcast Accept Mode
-const RCTL_BSIZE_2048: u32 = 0;      // Buffer Size: 2048 bytes
-const RCTL_BSEX: u32 = 1 << 25;      // Buffer Size Extension
-
-// TCTL биты
-const TCTL_EN: u32 = 1 << 1;         // Transmitter Enable
-const TCTL_PSP: u32 = 1 << 3;        // Pad Short Packets
-const TCTL_CT: u32 = 0x0F << 4;      // Collision Threshold
-const TCTL_COLD: u32 = 0x40 << 12;   // Collision Distance
-
-// RX/TX дескрипторы
-const RX_DESC_COUNT: usize = 32;
-const TX_DESC_COUNT: usize = 8;
-const RX_BUFFER_SIZE: usize = 2048;
-
-// RX Descriptor status bits
-const RXD_STAT_DD: u8 = 1;           // Descriptor Done
-
-#[repr(C, packed)]
-struct RxDescriptor {
-    addr: u64,
-    length: u16,
-    checksum: u16,
-    status: u8,
-    errors: u8,
-    special: u16,
+#[derive(Clone, Copy)]
+struct Registers(u64);
+impl Registers {
+    fn mapped(d: PciDevice) -> Result<Self, &'static str> {
+        let phys = d.bar0_phys();
+        if phys == 0 || phys & 0xfff != 0 || d.bar_phys_from_config(0) != phys {
+            return Err("invalid BAR0");
+        }
+        let base = paging::hhdm_offset()
+            .checked_add(phys)
+            .ok_or("BAR0 overflow")?;
+        for offset in (0..0x6000).step_by(4096) {
+            let virt = base.checked_add(offset).ok_or("BAR0 overflow")?;
+            if paging::virt_to_phys(virt) != Some(phys + offset) {
+                return Err("BAR0 unmapped");
+            }
+        }
+        Ok(Self(base))
+    }
+    fn read(self, offset: u64) -> u32 {
+        unsafe { read_volatile((self.0 + offset) as *const u32) }
+    }
+    fn write(self, offset: u64, value: u32) {
+        unsafe { write_volatile((self.0 + offset) as *mut u32, value) }
+    }
+    fn state(self, id: u16) -> State {
+        State {
+            ctrl: self.read(CTRL),
+            status: self.read(STATUS),
+            ext: self.read(CTRL_EXT),
+            fwsm: if id == PCH { self.read(FWSM) } else { 0 },
+            rx: self.read(RCTL),
+            tx: self.read(TCTL),
+            rx1_len: self.read(RX + 0x100 + LEN),
+            tx1_len: self.read(TX + 0x100 + LEN),
+        }
+    }
 }
 
-#[repr(C, packed)]
-struct TxDescriptor {
+// Both legacy descriptor formats place DD at byte 12. TX requests a
+// write-back for every frame. TDH alone is not a DMA completion signal.
+#[repr(C)]
+struct Descriptor {
     addr: u64,
     length: u16,
     cso: u8,
     cmd: u8,
     status: u8,
-    css: u8,
+    errors: u8,
     special: u16,
 }
-
-// MMIO базовый адрес
-static E1000_BASE: AtomicU64 = AtomicU64::new(0);
-
-#[inline]
-unsafe fn e1000_read32(offset: u64) -> u32 {
-    let base = E1000_BASE.load(Ordering::Relaxed);
-    core::ptr::read_volatile((base + offset) as *const u32)
+const _: () = assert!(core::mem::size_of::<Descriptor>() == 16);
+struct Ring {
+    desc: DmaBuffer,
+    data: DmaBuffer,
+    next: usize,
 }
-
-#[inline]
-unsafe fn e1000_write32(offset: u64, val: u32) {
-    let base = E1000_BASE.load(Ordering::Relaxed);
-    core::ptr::write_volatile((base + offset) as *mut u32, val);
+impl Ring {
+    fn allocate(tx: bool) -> Option<Self> {
+        let mut ring = Self {
+            desc: DmaBuffer::allocate(COUNT * 16)?,
+            data: DmaBuffer::allocate(COUNT * SIZE)?,
+            next: 0,
+        };
+        for i in 0..COUNT {
+            let d = ring.descriptor(i);
+            unsafe {
+                (*d).addr = (ring.data.physical_address() + i * SIZE) as u64;
+                if tx {
+                    (*d).status = 1;
+                    (*d).cmd = 0x0b;
+                } // RS, IFCS, EOP
+            }
+        }
+        Some(ring)
+    }
+    fn descriptor(&mut self, i: usize) -> *mut Descriptor {
+        unsafe { self.desc.as_mut_ptr().cast::<Descriptor>().add(i) }
+    }
+    fn publish(&self, r: Registers, base: u64) {
+        let addr = self.desc.physical_address() as u64;
+        r.write(base, addr as u32);
+        r.write(base + 4, (addr >> 32) as u32);
+        r.write(base + LEN, self.desc.len() as u32);
+        r.write(base + HEAD, 0);
+        r.write(base + TAIL, 0);
+    }
 }
-
-/// e1000 контроллер
-pub struct E1000Controller {
-    mmio_base: u64,
+struct Controller {
+    regs: Registers,
+    device: PciDevice,
     mac: [u8; 6],
-    // RX
-    rx_descs: *mut RxDescriptor,
-    rx_descs_phys: u64,
-    rx_desc_storage: Option<DmaBuffer>,
-    rx_buffers: Vec<DmaBuffer>,
-    rx_head: u16,
-    rx_tail: u16,
-    // TX
-    tx_descs: *mut TxDescriptor,
-    tx_descs_phys: u64,
-    tx_desc_storage: Option<DmaBuffer>,
-    tx_buffers: Vec<DmaBuffer>,
-    tx_head: u16,
-    tx_tail: u16,
+    rx: Ring,
+    tx: Ring,
+    discarding: bool,
+    dropped: u64,
+    busy: u64,
+    ready: bool,
 }
+// Published rings live until shutdown. CPU access is serialized by PORT.
+unsafe impl Send for Controller {}
+static PORT: Mutex<Option<Controller>> = Mutex::new(None);
 
-unsafe impl Send for E1000Controller {}
-unsafe impl Sync for E1000Controller {}
-
-impl E1000Controller {
-    /// Сброс контроллера
-    unsafe fn reset(&self) {
-        e1000_write32(E1000_CTRL, CTRL_RESET);
-
-        // Ждём завершения сброса
-        let mut timeout = 10_000_000u32;
-        while e1000_read32(E1000_CTRL) & CTRL_RESET != 0 && timeout > 0 {
-            timeout -= 1;
+fn pci_command(d: PciDevice) -> u16 {
+    unsafe { pci::pci_read_u16_config(d.bus, d.dev, d.func, 4) }
+}
+fn d0(d: PciDevice) -> bool {
+    unsafe {
+        let read = |off| pci::pci_read_u8_config(d.bus, d.dev, d.func, off);
+        if read(6) & 0x10 == 0 {
+            return d.device_id == LEGACY;
         }
-        if timeout == 0 {
-            println!("[e1000] Warning: reset timed out");
+        let mut cap = read(0x34);
+        for _ in 0..48 {
+            if !(0x40..=0xf8).contains(&cap) || cap & 3 != 0 {
+                return false;
+            }
+            if read(cap) == 1 {
+                return read(cap + 4) & 3 == 0;
+            }
+            cap = read(cap + 1);
         }
-    }
-
-    /// Прочитать MAC адрес
-    unsafe fn read_mac(&mut self) {
-        let ral = e1000_read32(E1000_RAL);
-        let rah = e1000_read32(E1000_RAH);
-
-        self.mac[0] = ral as u8;
-        self.mac[1] = (ral >> 8) as u8;
-        self.mac[2] = (ral >> 16) as u8;
-        self.mac[3] = (ral >> 24) as u8;
-        self.mac[4] = rah as u8;
-        self.mac[5] = (rah >> 8) as u8;
-    }
-
-    /// Настроить RX дескрипторы
-    unsafe fn setup_rx(&mut self) -> bool {
-        let desc_size = core::mem::size_of::<RxDescriptor>() * RX_DESC_COUNT;
-        let mut desc_storage = match DmaBuffer::allocate(desc_size) {
-            Some(storage) => storage,
-            None => return false,
-        };
-        self.rx_descs = desc_storage.as_mut_ptr() as *mut RxDescriptor;
-        self.rx_descs_phys = desc_storage.physical_address() as u64;
-        self.rx_desc_storage = Some(desc_storage);
-
-        for _ in 0..RX_DESC_COUNT {
-            let buffer = match DmaBuffer::allocate(RX_BUFFER_SIZE) {
-                Some(buffer) => buffer,
-                None => return false,
-            };
-            self.rx_buffers.push(buffer);
-        }
-
-        // Заполняем RX дескрипторы
-        for i in 0..RX_DESC_COUNT {
-            (*self.rx_descs.add(i)).addr = self.rx_buffers[i].physical_address() as u64;
-        }
-
-        self.rx_head = 0;
-        self.rx_tail = (RX_DESC_COUNT - 1) as u16;
-
-        // Устанавливаем адреса дескрипторов
-        e1000_write32(E1000_RDBAL, self.rx_descs_phys as u32);
-        e1000_write32(E1000_RDBAH, (self.rx_descs_phys >> 32) as u32);
-        e1000_write32(E1000_RDLEN, desc_size as u32);
-        e1000_write32(E1000_RDH, 0);
-        e1000_write32(E1000_RDT, (RX_DESC_COUNT - 1) as u32);
-        true
-    }
-
-    /// Настроить TX дескрипторы
-    unsafe fn setup_tx(&mut self) -> bool {
-        let desc_size = core::mem::size_of::<TxDescriptor>() * TX_DESC_COUNT;
-        let mut desc_storage = match DmaBuffer::allocate(desc_size) {
-            Some(storage) => storage,
-            None => return false,
-        };
-        self.tx_descs = desc_storage.as_mut_ptr() as *mut TxDescriptor;
-        self.tx_descs_phys = desc_storage.physical_address() as u64;
-        self.tx_desc_storage = Some(desc_storage);
-
-        for _ in 0..TX_DESC_COUNT {
-            let buffer = match DmaBuffer::allocate(RX_BUFFER_SIZE) {
-                Some(buffer) => buffer,
-                None => return false,
-            };
-            self.tx_buffers.push(buffer);
-        }
-
-        self.tx_head = 0;
-        self.tx_tail = 0;
-
-        // Устанавливаем адреса дескрипторов
-        e1000_write32(E1000_TDBAL, self.tx_descs_phys as u32);
-        e1000_write32(E1000_TDBAH, (self.tx_descs_phys >> 32) as u32);
-        e1000_write32(E1000_TDLEN, desc_size as u32);
-        e1000_write32(E1000_TDH, 0);
-        e1000_write32(E1000_TDT, 0);
-        true
-    }
-
-    /// Включить приёмник и передатчик
-    unsafe fn enable(&self) {
-        // Включаем RCTL
-        e1000_write32(E1000_RCTL, RCTL_EN | RCTL_BAM | RCTL_BSIZE_2048);
-
-        // Включаем TCTL
-        e1000_write32(E1000_TCTL, TCTL_EN | TCTL_PSP | TCTL_CT | TCTL_COLD);
-
-        // Set Link Up
-        let ctrl = e1000_read32(E1000_CTRL);
-        e1000_write32(E1000_CTRL, ctrl | CTRL_SLU);
+        false
     }
 }
+fn start(d: PciDevice) -> Result<[u8; 6], &'static str> {
+    if PORT.lock().is_some() {
+        return Err("already active");
+    }
+    if d.class != 2 || d.subclass != 0 || !d0(d) {
+        return Err("not Ethernet in PCI D0");
+    }
+    let r = Registers::mapped(d)?;
+    let command = pci_command(d);
+    if command == 0xffff {
+        return Err("PCI unavailable");
+    }
+    let set_command = |value| unsafe { pci::pci_write_u16_config(d.bus, d.dev, d.func, 4, value) };
+    set_command(command | 2);
+    let prepared = (|| {
+        if pci_command(d) & 2 == 0 {
+            return Err("memory decoding disabled");
+        }
+        if d.device_id == LEGACY {
+            r.write(IMC, u32::MAX);
+            r.write(CTRL, RESET);
+            let mut timeout = crate::timer::deadline_ms(100);
+            while r.read(CTRL) & RESET != 0 {
+                if timeout.expired() {
+                    return Err("reset timeout");
+                }
+            }
+        } else {
+            r.state(d.device_id).check()?;
+        }
+        let mac = intel_lan::station(r.read(RAL), r.read(RAH))?;
+        let rx = Ring::allocate(false).ok_or("RX allocation failed")?;
+        let tx = Ring::allocate(true).ok_or("TX allocation failed")?;
+        Ok(Controller {
+            regs: r,
+            device: d,
+            mac,
+            rx,
+            tx,
+            discarding: false,
+            dropped: 0,
+            busy: 0,
+            ready: false,
+        })
+    })();
+    let mut port = match prepared {
+        Ok(port) => port,
+        Err(e) => {
+            set_command(command);
+            return Err(e);
+        }
+    };
+    if d.device_id != LEGACY {
+        // Drain outstanding firmware requests before replacing queue addresses.
+        let ctrl = r.read(CTRL);
+        r.write(CTRL, ctrl | GIO_DISABLE);
+        let mut timeout = crate::timer::deadline_ms(100);
+        while r.read(STATUS) & (1 << 19) != 0 {
+            if timeout.expired() {
+                r.write(CTRL, ctrl);
+                set_command(command);
+                return Err("PCIe master drain timeout");
+            }
+        }
+    }
+    let mac = port.mac;
+    // No fallible allocation or early return after exposing the rings.
+    r.write(IMC, u32::MAX);
+    if d.device_id != LEGACY {
+        r.write(CTRL_EXT, r.read(CTRL_EXT) | DRV_LOAD);
+        r.write(MRQC, 0);
+        r.write(RFCTL, r.read(RFCTL) & !(1 << 15)); // 16-byte legacy RX
+        for queue in [0, 0x100] {
+            r.write(TX + queue + DCTL, 0x0101011f);
+        }
+        r.write(RX + DCTL, 0x0101011f);
+    }
+    fence(Ordering::Release);
+    port.rx.publish(r, RX);
+    port.tx.publish(r, TX);
+    r.write(TIPG, 8 | (8 << 10) | (6 << 20));
+    r.write(CTRL, (r.read(CTRL) & !GIO_DISABLE) | SLU);
+    set_command(command | 6);
+    r.write(TCTL, 2 | 8 | (15 << 4) | (64 << 12) | (1 << 24));
+    r.write(RCTL, 2 | (1 << 15) | (1 << 26)); // enable, broadcasts, strip FCS
+    r.write(RX + TAIL, COUNT as u32 - 1);
+    let ready = pci_command(d) & 6 == 6
+        && r.read(STATUS) != u32::MAX
+        && r.read(RCTL) & 2 != 0
+        && r.read(TCTL) & 2 != 0;
+    port.ready = ready;
+    *PORT.lock() = Some(port);
+    if !ready {
+        return Err("enable failed, rings retained until reboot");
+    }
+    Ok(mac)
+}
 
-/// Глобальный e1000 контроллер
-static E1000_CONTROLLER: Mutex<Option<E1000Controller>> = Mutex::new(None);
-
-/// Инициализация e1000 драйвера
 pub fn init() {
-    println!("[e1000] Searching for Intel e1000 controller...");
-
-    // Ищем e1000 через PCI (vendor 0x8086, device 0x100E)
-    let e1000_device = match super::pci::find_device_by_id(0x8086, 0x100E) {
-        Some(d) => d,
-        None => {
-            println!("[e1000] Intel e1000 controller not found");
-            return;
+    if let Some(d) = pci::find_device_by_id(0x8086, LEGACY) {
+        match start(d) {
+            Ok(_) => crate::println!("[e1000] Driver initialized successfully"),
+            Err(e) => crate::println!("[e1000] initialization failed: {e}"),
         }
-    };
-
-    println!("[e1000] Found PCI controller [{:02X}:{:02X}.{}]",
-        e1000_device.bus, e1000_device.dev, e1000_device.func);
-
-    // Включаем Bus Master и Memory Space
-    unsafe {
-        super::pci::enable_bus_master(e1000_device.bus, e1000_device.dev, e1000_device.func);
     }
-
-    // BAR0 — MMIO регистры
-    let bar0 = e1000_device.bar0 & 0xFFFFFFF0;
-    if bar0 == 0 {
-        println!("[e1000] ERROR: BAR0 is zero; controller is not configured");
-        return;
-    }
-
-    let hhdm = crate::memory::paging::HHDM_OFFSET.load(Ordering::Relaxed);
-    let mmio_base = hhdm + bar0 as u64;
-    E1000_BASE.store(mmio_base, Ordering::SeqCst);
-
-    println!("[e1000] BAR0: phys={:#x} virt={:#x}", bar0, mmio_base);
-
-    let mut controller = E1000Controller {
-        mmio_base,
-        mac: [0u8; 6],
-        rx_descs: core::ptr::null_mut(),
-        rx_descs_phys: 0,
-        rx_desc_storage: None,
-        rx_buffers: Vec::new(),
-        rx_head: 0,
-        rx_tail: 0,
-        tx_descs: core::ptr::null_mut(),
-        tx_descs_phys: 0,
-        tx_desc_storage: None,
-        tx_buffers: Vec::new(),
-        tx_head: 0,
-        tx_tail: 0,
-    };
-
-    unsafe {
-        // Сброс контроллера
-        controller.reset();
-        println!("[e1000] Controller reset");
-
-        // Читаем MAC
-        controller.read_mac();
-        println!("[e1000] MAC: {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
-            controller.mac[0], controller.mac[1], controller.mac[2],
-            controller.mac[3], controller.mac[4], controller.mac[5]);
-
-        // Настраиваем RX/TX
-        if !controller.setup_rx() || !controller.setup_tx() {
-            println!("[e1000] ERROR: failed to allocate DMA buffers");
-            return;
-        }
-        println!("[e1000] RX/TX descriptors configured");
-
-        // Включаем приёмник и передатчик
-        controller.enable();
-        println!("[e1000] RCTL/TCTL enabled");
-    }
-
-    println!("[e1000] Driver initialized successfully");
-
-    *E1000_CONTROLLER.lock() = Some(controller);
 }
-
-/// Получить MAC адрес
+pub fn start_pcie() -> Result<[u8; 6], &'static str> {
+    let ports = pci::find_all_devices_by_class(2, 0);
+    let mut supported = ports
+        .iter()
+        .filter(|d| d.vendor_id == 0x8086 && matches!(d.device_id, PCIE | PCH));
+    let d = *supported.next().ok_or("no 82574L or I218-V detected")?;
+    if supported.next().is_some() {
+        return Err("ambiguous PCIe adapter");
+    }
+    start(d)
+}
 pub fn get_mac() -> Option<[u8; 6]> {
-    let ctrl = E1000_CONTROLLER.lock();
-    ctrl.as_ref().map(|c| c.mac)
+    PORT.lock().as_ref().filter(|p| p.ready).map(|p| p.mac)
+}
+pub fn link() -> Option<&'static str> {
+    PORT.lock()
+        .as_ref()
+        .map(|p| intel_lan::link(p.regs.read(STATUS)))
 }
 
-/// Отправить Ethernet кадр
 pub fn send_packet(data: &[u8]) -> bool {
-    let mut ctrl_guard = E1000_CONTROLLER.lock();
-    let ctrl = match ctrl_guard.as_mut() {
-        Some(c) => c,
-        None => return false,
+    if !(14..=1514).contains(&data.len()) {
+        return false;
+    }
+    let mut guard = PORT.lock();
+    let Some(c) = guard.as_mut().filter(|p| p.ready) else {
+        return false;
     };
-
+    let tx = &mut c.tx;
+    let d = tx.descriptor(tx.next);
+    let next = (tx.next + 1) % COUNT;
     unsafe {
-        let slot = ctrl.tx_tail as usize;
-        if data.len() > RX_BUFFER_SIZE { return false; }
-        let data_len = data.len();
-        let next = (ctrl.tx_tail + 1) % TX_DESC_COUNT as u16;
-        // Keep one descriptor spare so TDT never laps the DMA engine.
-        if next == ctrl.tx_head {
-            ctrl.tx_head = e1000_read32(E1000_TDH) as u16;
-            if next == ctrl.tx_head { return false; }
+        if read_volatile(&raw const (*d).status) & 1 == 0
+            || read_volatile(&raw const (*tx.descriptor(next)).status) & 1 == 0
+        {
+            c.busy += 1;
+            return false;
         }
-
-        // Копируем данные в TX буфер
+        fence(Ordering::Acquire);
         core::ptr::copy_nonoverlapping(
             data.as_ptr(),
-            ctrl.tx_buffers[slot].as_mut_ptr(),
-            data_len,
+            tx.data.as_mut_ptr().add(tx.next * SIZE),
+            data.len(),
         );
-
-        // Заполняем TX дескриптор
-        (*ctrl.tx_descs.add(slot)).addr = ctrl.tx_buffers[slot].physical_address() as u64;
-        (*ctrl.tx_descs.add(slot)).length = data_len as u16;
-        (*ctrl.tx_descs.add(slot)).cmd = 0x0B; // RS + IFCS + EOP
-        (*ctrl.tx_descs.add(slot)).status = 0;
-
-        // Обновляем Tail
-        core::sync::atomic::fence(Ordering::Release);
-        ctrl.tx_tail = next;
-        e1000_write32(E1000_TDT, ctrl.tx_tail as u32);
+        (*d).length = data.len() as u16;
+        write_volatile(&raw mut (*d).status, 0);
     }
-
+    fence(Ordering::Release);
+    tx.next = next;
+    c.regs.write(TX + TAIL, next as u32);
     true
 }
 
-/// Принять Ethernet кадр (максимальный размер 1518 байт)
 pub fn recv_packet(buf: &mut [u8]) -> Option<usize> {
-    let mut ctrl_guard = E1000_CONTROLLER.lock();
-    let ctrl = match ctrl_guard.as_mut() {
-        Some(c) => c,
-        None => return None,
-    };
-
-    unsafe {
-        let slot = ctrl.rx_head as usize;
-        let desc = ctrl.rx_descs.add(slot);
-        let status = core::ptr::read_volatile(&raw const (*desc).status);
-        if status & RXD_STAT_DD == 0 { return None; }
-        core::sync::atomic::fence(Ordering::Acquire);
-        let len = core::ptr::read_volatile(&raw const (*desc).length) as usize;
-        let errors = core::ptr::read_volatile(&raw const (*desc).errors);
-        let valid = status & 2 != 0 && errors & 0x97 == 0
-            && (14..=RX_BUFFER_SIZE).contains(&len) && len <= buf.len();
-        if valid {
-            core::ptr::copy_nonoverlapping(ctrl.rx_buffers[slot].as_ptr(), buf.as_mut_ptr(), len);
+    let mut guard = PORT.lock();
+    let c = guard.as_mut().filter(|p| p.ready)?;
+    let rx = &mut c.rx;
+    for _ in 0..COUNT {
+        let d = rx.descriptor(rx.next);
+        unsafe {
+            let status = read_volatile(&raw const (*d).status);
+            if status & 1 == 0 {
+                return None;
+            }
+            fence(Ordering::Acquire);
+            let len = read_volatile(&raw const (*d).length) as usize;
+            let errors = read_volatile(&raw const (*d).errors);
+            let valid = !c.discarding
+                && status & 2 != 0
+                && errors & 0x97 == 0
+                && (14..=1514).contains(&len)
+                && len <= buf.len();
+            c.discarding = status & 2 == 0;
+            if valid {
+                core::ptr::copy_nonoverlapping(
+                    rx.data.as_ptr().add(rx.next * SIZE),
+                    buf.as_mut_ptr(),
+                    len,
+                );
+            }
+            write_volatile(&raw mut (*d).status, 0);
+            fence(Ordering::Release);
+            c.regs.write(RX + TAIL, rx.next as u32);
+            rx.next = (rx.next + 1) % COUNT;
+            if valid {
+                return Some(len);
+            }
+            c.dropped += 1;
         }
-        core::ptr::write_volatile(&raw mut (*desc).status, 0);
-        core::sync::atomic::fence(Ordering::Release);
-        // RDH belongs to the NIC. Rewinding it overwrites unread burst packets.
-        ctrl.rx_tail = ctrl.rx_head;
-        ctrl.rx_head = (ctrl.rx_head + 1) % RX_DESC_COUNT as u16;
-        e1000_write32(E1000_RDT, ctrl.rx_tail as u32);
-        valid.then_some(len)
     }
+    None
+}
+
+pub fn diagnostic(d: PciDevice) -> alloc::string::String {
+    use alloc::format;
+    use core::fmt::Write;
+    let cmd = pci_command(d);
+    let mut out = format!(
+        "  {} BAR0={:#x} PCI_CMD={cmd:#06x} ",
+        intel_lan::name(d.device_id).unwrap_or("?"),
+        d.bar0_phys()
+    );
+    if !d0(d) {
+        out.push_str("D0 unconfirmed\n");
+        return out;
+    }
+    if cmd == 0xffff || cmd & 2 == 0 {
+        out.push_str("MMIO disabled\n");
+        return out;
+    }
+    let Ok(r) = Registers::mapped(d) else {
+        out.push_str("unmapped\n");
+        return out;
+    };
+    let state = r.state(d.device_id);
+    let _ = writeln!(
+        out,
+        "link={} STATUS={:08x}",
+        intel_lan::link(state.status),
+        state.status
+    );
+    let _ = writeln!(
+        out,
+        "  CTRL={:08x} EXT={:08x} FWSM={:08x} RCTL={:08x} TCTL={:08x}",
+        state.ctrl, state.ext, state.fwsm, state.rx, state.tx
+    );
+    let active = PORT
+        .lock()
+        .as_ref()
+        .filter(|p| p.device.bus == d.bus && p.device.dev == d.dev && p.device.func == d.func)
+        .map(|p| (p.ready, p.dropped, p.busy));
+    if let Some((ready, dropped, busy)) = active {
+        let _ = writeln!(
+            out,
+            "  ready={ready} RX h/t={}/{} dropped={dropped} TX h/t={}/{} busy={busy}",
+            r.read(RX + HEAD),
+            r.read(RX + TAIL),
+            r.read(TX + HEAD),
+            r.read(TX + TAIL)
+        );
+    } else if d.device_id != LEGACY {
+        let msg = state
+            .check()
+            .and_then(|_| intel_lan::station(r.read(RAL), r.read(RAH)))
+            .err()
+            .unwrap_or("idle");
+        let _ = writeln!(out, "  handoff: {msg}");
+    }
+    out
+}
+
+pub fn manual_port() -> bool {
+    PORT.lock()
+        .as_ref()
+        .is_some_and(|p| p.device.device_id != LEGACY)
 }

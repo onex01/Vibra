@@ -148,3 +148,6 @@ fn poll_cancel() -> bool {
     CANCEL_AFTER.set(n.and_then(|v| v.checked_sub(1)));
     n == Some(0)
 }
+
+#[path = "../../kernel/src/drivers/intel_lan.rs"]
+pub mod intel_lan;

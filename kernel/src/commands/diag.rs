@@ -12,6 +12,7 @@ pub fn run(args: &[&str], console: &mut Console) -> CmdResult {
         console.print("  keyboard   - PS/2 controller state and IRQ counters\n");
         console.print("  hw         - SMBIOS + ACPI tables + FADT flags\n");
         console.print("  power      - ACPI poweroff path (PM1_CNT, _S5 SLP_TYP)\n");
+        console.print("  net        - Ethernet PCI, link and DMA queues\n");
         console.print("  usb        - xHCI controllers, devices, storage, log sink\n");
         console.print("  disk       - block devices, sector size and FS signatures\n");
         console.print("  timer      - clock sources, IRQ tick rate, RTC/BIOS time\n");
@@ -39,6 +40,7 @@ pub fn run(args: &[&str], console: &mut Console) -> CmdResult {
             console.print(&crate::acpi::power::describe());
             console.print("\n");
         }
+        "net" => super::net::diagnostic(console),
         "usb" => {
             // `diag usb retry` — повторить перечисление портов EHCI, где
             // оно сорвалось (не ждать переподключения флешки).
