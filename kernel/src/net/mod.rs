@@ -6,6 +6,8 @@ pub mod arp;
 pub mod ip;
 pub mod udp;
 pub mod dns;
+pub mod tcp;
+pub mod http;
 pub mod icmp;
 
 use crate::println;
@@ -185,22 +187,6 @@ pub fn poll_recv() {
     let mut buf = [0u8; 2048];
     if let Some(len) = recv_driver_packet(&mut buf) {
         handle_ethernet(&buf[..len]);
-    }
-}
-
-// ===== Статический буфер для приёма =====
-static mut NET_BUF: [u8; 2048] = [0; 2048];
-
-/// Опрос с использованием статического буфера
-pub fn poll_recv_static() {
-    if !NET_INITIALIZED.load(Ordering::Relaxed) {
-        return;
-    }
-
-    unsafe {
-        if let Some(len) = recv_driver_packet(&mut NET_BUF) {
-            handle_ethernet(&NET_BUF[..len]);
-        }
     }
 }
 

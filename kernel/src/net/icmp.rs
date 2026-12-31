@@ -1,208 +1,114 @@
-// ICMP — Internet Control Message Protocol (RFC 792)
-// Echo Request (type 8) / Echo Reply (type 0) для ping.
+// ICMPv4 echo for one foreground ping at a time.
+use super::ip::{internet_checksum, send_ip, IP_PROTO_ICMP};
+use core::sync::atomic::{AtomicU16, Ordering};
+use spin::Mutex;
 
-use crate::println;
-use crate::timer;
+struct Probe {
+    target: [u8; 4],
+    id: u16,
+    seq: u16,
+    data: [u8; 64],
+    answered: bool,
+}
+static PENDING: Mutex<Option<Probe>> = Mutex::new(None);
 
-/// ICMP заголовок (8 байт минимум)
-#[repr(C, packed)]
-pub struct IcmpHeader {
-    pub type_code: u8,   // Тип (старший байт)
-    pub code: u8,        // Код (младший байт)
-    pub checksum: u16,
-    pub id: u16,
-    pub sequence: u16,
+fn echo(kind: u8, id: u16, seq: u16, payload: &[u8]) -> alloc::vec::Vec<u8> {
+    let mut bytes = alloc::vec![0; 8 + payload.len()];
+    bytes[0] = kind;
+    bytes[4..6].copy_from_slice(&id.to_be_bytes());
+    bytes[6..8].copy_from_slice(&seq.to_be_bytes());
+    bytes[8..].copy_from_slice(payload);
+    let sum = internet_checksum(&bytes);
+    bytes[2..4].copy_from_slice(&sum.to_be_bytes());
+    bytes
 }
 
-pub const ICMP_ECHO_REQUEST: u8 = 8;
-pub const ICMP_ECHO_REPLY: u8 = 0;
-
-/// Вычислить ICMP чек сумму (RFC 1071)
-fn icmp_checksum(data: &[u8]) -> u16 {
-    super::ip::internet_checksum(data)
-}
-
-/// Отправить ICMP Echo Request
-pub fn send_echo_request(dst_ip: [u8; 4], id: u16, sequence: u16, payload: &[u8]) {
-    let mut icmp_data = alloc::vec![0u8; 8 + payload.len()];
-
-    let hdr = unsafe { &mut *(icmp_data.as_mut_ptr() as *mut IcmpHeader) };
-    hdr.type_code = ICMP_ECHO_REQUEST;
-    hdr.code = 0;
-    hdr.checksum = 0;
-    hdr.id = id.to_be();
-    hdr.sequence = sequence.to_be();
-
-    icmp_data[8..].copy_from_slice(payload);
-
-    // Вычисляем чек сумму
-    let csum = icmp_checksum(&icmp_data);
-    hdr.checksum = csum.to_be();
-
-    super::ip::send_ip(dst_ip, super::ip::IP_PROTO_ICMP, &icmp_data);
-}
-
-/// Отправить ICMP Echo Reply
-fn send_echo_reply(dst_ip: [u8; 4], id: u16, sequence: u16, payload: &[u8]) {
-    let mut icmp_data = alloc::vec![0u8; 8 + payload.len()];
-
-    let hdr = unsafe { &mut *(icmp_data.as_mut_ptr() as *mut IcmpHeader) };
-    hdr.type_code = ICMP_ECHO_REPLY;
-    hdr.code = 0;
-    hdr.checksum = 0;
-    hdr.id = id.to_be();
-    hdr.sequence = sequence.to_be();
-
-    icmp_data[8..].copy_from_slice(payload);
-
-    let csum = icmp_checksum(&icmp_data);
-    hdr.checksum = csum.to_be();
-
-    super::ip::send_ip(dst_ip, super::ip::IP_PROTO_ICMP, &icmp_data);
-}
-
-/// Обработать входящий ICMP пакет
-pub fn handle_icmp(src_ip: [u8; 4], _dst_ip: [u8; 4], data: &[u8]) {
-    if data.len() < 8 {
+pub fn handle_icmp(src: [u8; 4], dst: [u8; 4], data: &[u8]) {
+    if dst != super::get_local_ip()
+        || src[0] == 0
+        || src[0] >= 224
+        || !(8..=1480).contains(&data.len())
+        || data[1] != 0
+        || internet_checksum(data) != 0
+    {
         return;
     }
-
-    let hdr = unsafe { &*(data.as_ptr() as *const IcmpHeader) };
-    let msg_type = hdr.type_code;
-    let id = u16::from_be(hdr.id);
-    let sequence = u16::from_be(hdr.sequence);
-    let payload = &data[8..];
-
-    match msg_type {
-        ICMP_ECHO_REQUEST => {
-            println!("[ICMP] Echo Request от {} id={} seq={}",
-                super::ip::ip_to_str(src_ip), id, sequence);
-            // Автоматический ответ
-            send_echo_reply(src_ip, id, sequence, payload);
+    let id = u16::from_be_bytes([data[4], data[5]]);
+    let seq = u16::from_be_bytes([data[6], data[7]]);
+    match data[0] {
+        8 => {
+            send_ip(src, IP_PROTO_ICMP, &echo(0, id, seq, &data[8..]));
         }
-        ICMP_ECHO_REPLY => {
-            println!("[ICMP] Echo Reply от {} id={} seq={}",
-                super::ip::ip_to_str(src_ip), id, sequence);
-            set_reply_received(id, sequence);
+        0 => {
+            if let Some(probe) = PENDING.lock().as_mut() {
+                if (probe.target, probe.id, probe.seq) == (src, id, seq) && data[8..] == probe.data
+                {
+                    probe.answered = true;
+                }
+            }
         }
-        _ => {
-            println!("[ICMP] Неизвестный тип: {}", msg_type);
-        }
+        _ => {}
     }
 }
 
-/// Ping — отправить N Echo Request и подождать ответов
-pub fn ping(target_ip: [u8; 4], count: u32) {
-    println!("[PING] {} ({} пакетов):", super::ip::ip_to_str(target_ip), count);
-
-    let id = 0xBEEF;
-    let mut received = 0u32;
-    let mut min_rtt: u64 = u64::MAX;
-    let mut max_rtt: u64 = 0;
-    let mut total_rtt: u64 = 0;
-
-    for seq in 0..count {
-if crate::poll_cancel() { return; }
-        let t_start = timer::uptime_ms();
-
-        // Сбрасываем флаг ответа перед отправкой
-        REPLY_RECEIVED.store(false, Ordering::Relaxed);
-        ICMP_REPLY_AVAIL.store(false, Ordering::Relaxed);
-
-        // Формируем payload с временем отправки (мс монотонных часов)
-        let mut payload = [0u8; 64];
-        payload[0] = 0xDE;
-        payload[1] = 0xAD;
-        payload[2] = 0xBE;
-        payload[3] = 0xEF;
-        let time_ms = t_start;
-        payload[4] = (time_ms & 0xFF) as u8;
-        payload[5] = ((time_ms >> 8) & 0xFF) as u8;
-        payload[6] = ((time_ms >> 16) & 0xFF) as u8;
-        payload[7] = ((time_ms >> 24) & 0xFF) as u8;
-
-        send_echo_request(target_ip, id, seq as u16, &payload);
-
-        // Ожидаем ответ с таймаутом 2000 мс
-        let timeout_ms = 2000u64;
-        let mut got_reply = false;
-        let wait_start = timer::uptime_ms();
-
-        loop {
-            // Поллим e1000 для получения пакетов (статический буфер)
-if crate::poll_cancel() { return; }
-            super::poll_recv_static();
-            crate::task::yield_now();
-
-            if timer::uptime_ms().wrapping_sub(wait_start) >= timeout_ms {
+pub fn probe(target: [u8; 4], seq: u16) -> Option<u64> {
+    static ID: AtomicU16 = AtomicU16::new(1);
+    let id = ID.fetch_add(1, Ordering::Relaxed);
+    let start = crate::timer::uptime_ms();
+    let mut data = [0; 64];
+    data[..8].copy_from_slice(&start.to_be_bytes());
+    {
+        let mut pending = PENDING.lock();
+        if pending.is_some() {
+            return None;
+        }
+        *pending = Some(Probe {
+            target,
+            id,
+            seq,
+            data,
+            answered: false,
+        });
+    }
+    if send_ip(target, IP_PROTO_ICMP, &echo(8, id, seq, &data)) {
+        let mut deadline = crate::timer::deadline_ms(2000);
+        while !deadline.expired() && !crate::poll_cancel() {
+            super::poll_recv();
+            if PENDING.lock().as_ref().is_some_and(|p| p.answered) {
                 break;
             }
-
-            // Проверяем, есть ли ответ с нужным id/seq
-            if icmp_pending_reply(id, seq as u16) {
-                got_reply = true;
-                break;
-            }
-
-            core::hint::spin_loop();
         }
-
-        let t_end = timer::uptime_ms();
-        let rtt_ms = t_end.wrapping_sub(t_start);
-
-        if got_reply {
-            println!("  Ответ от {}: байт=64 время={}мс seq={}",
-                super::ip::ip_to_str(target_ip), rtt_ms, seq);
-            received += 1;
-            if rtt_ms < min_rtt { min_rtt = rtt_ms; }
-            if rtt_ms > max_rtt { max_rtt = rtt_ms; }
-            total_rtt += rtt_ms;
-        } else {
-            println!("  Превышен тайм-аут для {}: seq={}",
-                super::ip::ip_to_str(target_ip), seq);
-        }
-
-        // Небольшая пауза между пингами
-        timer::sleep_ms(100);
     }
-
-    println!("\n--- Статистика {} ---", super::ip::ip_to_str(target_ip));
-    println!("Пакетов: отправлено={}, получено={}, потери={}",
-        count, received, count - received);
-
-    if received > 0 {
-        let avg_rtt = total_rtt / (received as u64);
-        println!("RTT: мин={}мс, макс={}мс, среднее={}мс",
-            min_rtt, max_rtt, avg_rtt);
-    }
+    let response = PENDING.lock().take()?;
+    response
+        .answered
+        .then(|| crate::timer::uptime_ms().wrapping_sub(start))
 }
 
-/// Флаг: получен ли ICMP Reply с заданным id/sequence
-static ICMP_REPLY_ID: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
-static ICMP_REPLY_SEQ: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
-static ICMP_REPLY_AVAIL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
-/// Публичный флаг для сброса перед каждым запросом
-pub static REPLY_RECEIVED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
-use core::sync::atomic::Ordering;
-
-/// Проверить, получен ли ответ
-pub fn icmp_pending_reply(id: u16, seq: u16) -> bool {
-    if ICMP_REPLY_AVAIL.load(Ordering::Relaxed) {
-        let rid = ICMP_REPLY_ID.load(Ordering::Relaxed);
-        let rseq = ICMP_REPLY_SEQ.load(Ordering::Relaxed);
-        if rid == id && rseq == seq {
-            ICMP_REPLY_AVAIL.store(false, Ordering::Relaxed);
-            return true;
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reply_matches_source_checksum_sequence_and_payload() {
+        let target = [10, 0, 2, 2];
+        let local = super::super::get_local_ip();
+        *PENDING.lock() = Some(Probe {
+            target,
+            id: 2,
+            seq: 3,
+            data: [5; 64],
+            answered: false,
+        });
+        let mut reply = echo(0, 2, 3, &[5; 64]);
+        handle_icmp([10, 0, 2, 3], local, &reply);
+        handle_icmp(target, [255; 4], &reply);
+        handle_icmp(target, local, &echo(0, 2, 4, &[5; 64]));
+        handle_icmp(target, local, &echo(0, 2, 3, &[6; 64]));
+        reply[2] ^= 1;
+        handle_icmp(target, local, &reply);
+        assert!(!PENDING.lock().as_ref().unwrap().answered);
+        reply[2] ^= 1;
+        handle_icmp(target, local, &reply);
+        assert!(PENDING.lock().take().unwrap().answered);
     }
-    false
-}
-
-/// Установить флаг получения ответа (вызывается из handle_icmp)
-fn set_reply_received(id: u16, seq: u16) {
-    ICMP_REPLY_ID.store(id, Ordering::Relaxed);
-    ICMP_REPLY_SEQ.store(seq, Ordering::Relaxed);
-    ICMP_REPLY_AVAIL.store(true, Ordering::Relaxed);
 }

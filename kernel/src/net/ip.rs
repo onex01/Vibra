@@ -1,6 +1,6 @@
 // IP — Internet Protocol (RFC 791)
 // Базовый IP-слой: заголовок 20 байт, контрольная сумма.
-// Поддерживает ICMP и UDP без фрагментации.
+// Поддерживает ICMP, TCP и UDP без фрагментации.
 
 use crate::println;
 
@@ -162,6 +162,7 @@ pub fn handle_ip(eth_payload: &[u8]) {
     let data = &eth_payload[ihl..total_len];
 
     match protocol {
+        IP_PROTO_TCP if dst_ip == local_ip => super::tcp::receive(src_ip, dst_ip, data),
         IP_PROTO_UDP => super::udp::receive(src_ip, dst_ip, data),
         IP_PROTO_ICMP => {
             super::icmp::handle_icmp(src_ip, dst_ip, data);

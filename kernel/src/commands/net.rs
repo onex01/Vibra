@@ -34,14 +34,36 @@ pub fn ping(args: &[&str], console: &mut Console) -> CmdResult {
             }
         },
     };
-    let count = if args.len() > 1 {
-        args[1].parse().unwrap_or(4)
-    } else {
-        4
+    let count = match args {
+        [_] => Some(4),
+        [_, n] => n.parse::<u16>().ok().filter(|n| *n != 0),
+        _ => None,
     };
-
-    // Выполняем ping через println! для вывода
-    crate::net::icmp::ping(target_ip, count);
+    let Some(count) = count else {
+        console.print("Usage: ping <ipv4|host> [count 1..65535]\n");
+        return CmdResult::Ok;
+    };
+    let mut received = 0u64;
+    let (mut min, mut total, mut max) = (u64::MAX, 0u64, 0u64);
+    for seq in 0..count {
+        if crate::poll_cancel() { return CmdResult::Ok; }
+        if let Some(ms) = crate::net::icmp::probe(target_ip, seq) {
+            received += 1;
+            min = min.min(ms);
+            total = total.saturating_add(ms);
+            max = max.max(ms);
+            console.print(&alloc::format!("Reply from {} seq={seq} time={ms}ms\n", Ipv4Addr::from(target_ip)));
+        } else if crate::is_cancelled() {
+            return CmdResult::Ok;
+        } else {
+            console.print(&alloc::format!("No reply seq={seq}\n"));
+        }
+        if seq + 1 < count { crate::timer::sleep_ms(100); }
+    }
+    console.print(&alloc::format!("PING sent={count} received={received} lost={}\n", u64::from(count) - received));
+    if received != 0 {
+        console.print(&alloc::format!("RTT min/avg/max = {min}/{}/{max} ms\n", total / received));
+    }
     CmdResult::Ok
 }
 
@@ -177,6 +199,33 @@ pub fn nslookup(args: &[&str], console: &mut Console) -> CmdResult {
             console.print(&alloc::format!("DNS {} = {addr}\n", args[0]));
         },
         Err(e) => console.print(&alloc::format!("DNS error {e:?}\n")),
+    }
+    CmdResult::Ok
+}
+
+pub fn wget(args: &[&str], console: &mut Console) -> CmdResult {
+    use crate::fs::{self, FsError};
+    let [url, path] = args else {
+        console.print("Usage: wget http://host[:port]/path <new-file>\n");
+        return CmdResult::Ok;
+    };
+    if !crate::net::is_initialized() {
+        console.print("HTTP network unavailable\n");
+        return CmdResult::Ok;
+    }
+    let result = fs::download(path, |write| {
+        let mut disk_error = None;
+        crate::net::http::get(url, |data| {
+            disk_error = write(data).err();
+            disk_error.is_none()
+        }).map_err(|error| {
+            console.print(&alloc::format!("HTTP error {error:?}\n"));
+            disk_error.unwrap_or(if crate::is_cancelled() { FsError::Cancelled } else { FsError::IoError })
+        })
+    });
+    match result {
+        Ok(n) => console.print(&alloc::format!("HTTP saved {n} bytes\n")),
+        Err(e) => console.print(&alloc::format!("wget failed: {e}\n")),
     }
     CmdResult::Ok
 }

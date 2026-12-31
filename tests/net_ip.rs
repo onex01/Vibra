@@ -12,10 +12,16 @@ mod net {
     pub fn get_subnet_mask() -> [u8; 4] { [255, 255, 255, 0] }
     pub fn get_local_mac() -> [u8; 6] { [0; 6] }
     pub mod udp { include!("../kernel/src/net/udp.rs"); }
+    pub mod tcp { include!("../kernel/src/net/tcp.rs"); }
+    pub mod http { include!("../kernel/src/net/http.rs"); }
     pub mod dns { include!("../kernel/src/net/dns.rs"); }
     pub mod arp { include!("../kernel/src/net/arp.rs"); }
     std::thread_local! { pub static FRAME: std::cell::RefCell<Vec<u8>> = Default::default(); }
-    pub fn send_ethernet(_: [u8; 6], _: u16, data: &[u8]) -> bool {
+    std::thread_local! { pub static TCP_TX: std::cell::Cell<Option<fn(&[u8])>> = const { std::cell::Cell::new(None) }; }
+    pub fn send_ethernet(_: [u8; 6], kind: u16, data: &[u8]) -> bool {
+        if kind == 0x0800 && data[9] == 6 {
+            TCP_TX.with(|cb| if let Some(f) = cb.get() { f(&data[20..]); });
+        }
         FRAME.with(|f| *f.borrow_mut() = data.to_vec());
         true
     }
@@ -23,11 +29,12 @@ mod net {
         arp::add_entry(get_gateway(), [2,1,2,3,4,5]);
     }
     pub mod icmp {
-        pub fn handle_icmp(_: [u8; 4], _: [u8; 4], _: &[u8]) {}
+        include!("../kernel/src/net/icmp.rs");
     }
 }
 
 use net::ip;
+static ARP_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
 fn malformed_ipv4_lengths_are_rejected_without_panicking() {
@@ -57,7 +64,7 @@ mod timer {
     pub static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     pub fn uptime_ms() -> u64 { NOW.load(std::sync::atomic::Ordering::Relaxed) }
     pub struct Deadline(u32);
-    pub fn deadline_ms(_: u64) -> Deadline { Deadline(3) }
+    pub fn deadline_ms(_: u64) -> Deadline { Deadline(12) }
     impl Deadline {
         pub fn expired(&mut self) -> bool { self.0 -= 1; self.0 == 0 }
     }
@@ -65,6 +72,7 @@ mod timer {
 
 #[test]
 fn arp_polls_rx_expires_and_evicts() {
+    let _guard = ARP_TEST.lock().unwrap();
     use net::arp::*;
     assert_eq!(resolve(net::get_gateway(), [0; 6], net::get_local_ip()), Some([2,1,2,3,4,5]));
     for i in 1..=70 { add_entry([10, 1, 1, i], [2; 6]); }

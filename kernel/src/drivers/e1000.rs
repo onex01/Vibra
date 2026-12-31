@@ -336,7 +336,14 @@ pub fn send_packet(data: &[u8]) -> bool {
 
     unsafe {
         let slot = ctrl.tx_tail as usize;
-        let data_len = data.len().min(RX_BUFFER_SIZE);
+        if data.len() > RX_BUFFER_SIZE { return false; }
+        let data_len = data.len();
+        let next = (ctrl.tx_tail + 1) % TX_DESC_COUNT as u16;
+        // Keep one descriptor spare so TDT never laps the DMA engine.
+        if next == ctrl.tx_head {
+            ctrl.tx_head = e1000_read32(E1000_TDH) as u16;
+            if next == ctrl.tx_head { return false; }
+        }
 
         // Копируем данные в TX буфер
         core::ptr::copy_nonoverlapping(
@@ -352,7 +359,8 @@ pub fn send_packet(data: &[u8]) -> bool {
         (*ctrl.tx_descs.add(slot)).status = 0;
 
         // Обновляем Tail
-        ctrl.tx_tail = (ctrl.tx_tail + 1) % TX_DESC_COUNT as u16;
+        core::sync::atomic::fence(Ordering::Release);
+        ctrl.tx_tail = next;
         e1000_write32(E1000_TDT, ctrl.tx_tail as u32);
     }
 
@@ -369,26 +377,23 @@ pub fn recv_packet(buf: &mut [u8]) -> Option<usize> {
 
     unsafe {
         let slot = ctrl.rx_head as usize;
-        let desc = &*ctrl.rx_descs.add(slot);
-
-        if desc.status & RXD_STAT_DD == 0 {
-            return None; // Нет нового пакета
+        let desc = ctrl.rx_descs.add(slot);
+        let status = core::ptr::read_volatile(&raw const (*desc).status);
+        if status & RXD_STAT_DD == 0 { return None; }
+        core::sync::atomic::fence(Ordering::Acquire);
+        let len = core::ptr::read_volatile(&raw const (*desc).length) as usize;
+        let errors = core::ptr::read_volatile(&raw const (*desc).errors);
+        let valid = status & 2 != 0 && errors & 0x97 == 0
+            && (14..=RX_BUFFER_SIZE).contains(&len) && len <= buf.len();
+        if valid {
+            core::ptr::copy_nonoverlapping(ctrl.rx_buffers[slot].as_ptr(), buf.as_mut_ptr(), len);
         }
-
-        let len = desc.length as usize;
-        let copy_len = len.min(buf.len());
-
-        // Копируем данные из RX буфера
-        core::ptr::copy_nonoverlapping(ctrl.rx_buffers[slot].as_ptr(), buf.as_mut_ptr(), copy_len);
-
-        // Сбрасываем дескриптор
-        (*ctrl.rx_descs.add(slot)).status = 0;
-        (*ctrl.rx_descs.add(slot)).length = 0;
-
-        // Обновляем Head
+        core::ptr::write_volatile(&raw mut (*desc).status, 0);
+        core::sync::atomic::fence(Ordering::Release);
+        // RDH belongs to the NIC. Rewinding it overwrites unread burst packets.
+        ctrl.rx_tail = ctrl.rx_head;
         ctrl.rx_head = (ctrl.rx_head + 1) % RX_DESC_COUNT as u16;
-        e1000_write32(E1000_RDH, ctrl.rx_head as u32);
-
-        Some(copy_len)
+        e1000_write32(E1000_RDT, ctrl.rx_tail as u32);
+        valid.then_some(len)
     }
 }

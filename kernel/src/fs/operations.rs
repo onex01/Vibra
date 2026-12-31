@@ -273,3 +273,22 @@ mod file_operations {
         assert_eq!(write_all(&mut dst, b"x"), Err(FsError::IoError));
     }
 }
+
+/// Only publish a new download after the producer confirms the entire stream.
+pub(crate) fn download(
+    name: &str,
+    fill: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<(), FsError>) -> Result<usize, FsError>,
+) -> Result<usize, FsError> {
+    let path = resolve_path(&get_current_dir(), name);
+    let (handle, target, ro) = resolve_fs(&path)?;
+    if ro { return Err(FsError::ReadOnly); }
+    let pending = handle.with(|fs| {
+        if !matches!(fs.name(), "fat32" | "ramfs") { return Err(FsError::NotSupported); }
+        fs.stage(&target, false)
+    })?;
+    publish(pending, |file| {
+        let count = fill(&mut |chunk| write_all(file, chunk))?;
+        if crate::poll_cancel() { return Err(FsError::Cancelled); }
+        Ok(count)
+    })
+}

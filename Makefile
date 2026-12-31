@@ -660,3 +660,8 @@ udp-test: build
 install-test:
 	@$(MAKE) kernel RELEASE=1 SERIAL_DEBUG=1
 	@QEMU="$(QEMU)" python3 scripts/qemu-install-test.py
+
+.PHONY: http-test
+http-test:
+	@$(MAKE) kernel RELEASE=1 SERIAL_DEBUG=1
+	@QEMU="$(QEMU)" python3 scripts/qemu-http-test.py
