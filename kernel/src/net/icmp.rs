@@ -102,6 +102,7 @@ pub fn ping(target_ip: [u8; 4], count: u32) {
     let mut total_rtt: u64 = 0;
 
     for seq in 0..count {
+if crate::poll_cancel() { return; }
         let t_start = timer::uptime_ms();
 
         // Сбрасываем флаг ответа перед отправкой
@@ -129,6 +130,7 @@ pub fn ping(target_ip: [u8; 4], count: u32) {
 
         loop {
             // Поллим e1000 для получения пакетов (статический буфер)
+if crate::poll_cancel() { return; }
             super::poll_recv_static();
             crate::task::yield_now();
 

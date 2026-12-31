@@ -32,71 +32,51 @@ pub const BROADCAST_MAC: [u8; 6] = [0xFF; 6];
 pub struct ArpEntry {
     pub ip: [u8; 4],
     pub mac: [u8; 6],
+    updated: u64,
 }
 
 /// Таблица ARP
 pub static ARP_TABLE: Mutex<Vec<ArpEntry>> = Mutex::new(Vec::new());
 
-/// Ожидание ответа ARP (busy-wait с таймаутом)
-static ARP_PENDING_IP: Mutex<Option<[u8; 4]>> = Mutex::new(None);
-static ARP_RESOLVED_MAC: Mutex<Option<[u8; 6]>> = Mutex::new(None);
+const CACHE_MS: u64 = 60_000;
+const MAX_ENTRIES: usize = 64;
+static RESOLVING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Добавить запись в ARP таблицу
-pub fn add_entry(ip: [u8; 4], mac: [u8; 6]) {
-    let mut table = ARP_TABLE.lock();
-    // Проверяем, нет ли уже такой записи
-    for entry in table.iter_mut() {
-        if entry.ip == ip {
-            entry.mac = mac;
-            return;
-        }
-    }
-    table.push(ArpEntry { ip, mac });
-    println!("[ARP] Новая запись: {}.{}.{}.{} -> {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
-        ip[0], ip[1], ip[2], ip[3],
-        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+pub(super) fn expire(table: &mut Vec<ArpEntry>) {
+    let now = crate::timer::uptime_ms();
+    table.retain(|entry| now.wrapping_sub(entry.updated) < CACHE_MS);
 }
 
-/// Разрешить IP → MAC (с таймаутом)
+pub fn add_entry(ip: [u8; 4], mac: [u8; 6]) {
+    if ip == [0; 4] || ip[0] >= 224 || mac == [0; 6] || mac[0] & 1 != 0 { return; }
+    let mut table = ARP_TABLE.lock();
+    expire(&mut table);
+    table.retain(|entry| entry.ip != ip);
+    if table.len() == MAX_ENTRIES { table.remove(0); }
+    table.push(ArpEntry { ip, mac, updated: crate::timer::uptime_ms() });
+}
+
+fn cached(ip: [u8; 4]) -> Option<[u8; 6]> {
+    let mut table = ARP_TABLE.lock();
+    expire(&mut table);
+    table.iter().find(|entry| entry.ip == ip).map(|entry| entry.mac)
+}
+
 pub fn resolve(target_ip: [u8; 4], src_mac: [u8; 6], src_ip: [u8; 4]) -> Option<[u8; 6]> {
-    // Сначала проверяем таблицу
-    {
-        let table = ARP_TABLE.lock();
-        for entry in table.iter() {
-            if entry.ip == target_ip {
-                return Some(entry.mac);
-            }
-        }
-    }
-
-    // Отправляем ARP запрос
-    println!("[ARP] Запрос для {}.{}.{}.{}", target_ip[0], target_ip[1], target_ip[2], target_ip[3]);
+    use core::sync::atomic::Ordering;
+    if let Some(mac) = cached(target_ip) { return Some(mac); }
+    // An ICMP request received during polling must not recursively poll RX.
+    if RESOLVING.swap(true, Ordering::Acquire) { return None; }
     send_arp_request(target_ip, src_mac, src_ip);
-
-    // Ожидаем ответ (busy-wait)
-    *ARP_PENDING_IP.lock() = Some(target_ip);
-    *ARP_RESOLVED_MAC.lock() = None;
-
-    let timeout_ms = 3000u64;
-    let start = crate::timer::uptime_ms();
-
-    loop {
-        // Проверяем, получен ли ответ
-        if let Some(mac) = *ARP_RESOLVED_MAC.lock() {
-            *ARP_PENDING_IP.lock() = None;
-            return Some(mac);
-        }
-
-        // Таймаут (монотонные часы, не зависят от IRQ-тиков)
-        if crate::timer::uptime_ms().wrapping_sub(start) >= timeout_ms {
-            break;
-        }
-
+    let mut deadline = crate::timer::deadline_ms(3000);
+    let result = loop {
+        if let Some(mac) = cached(target_ip) { break Some(mac); }
+        if deadline.expired() || crate::poll_cancel() { break None; }
+        super::poll_recv();
         core::hint::spin_loop();
-    }
-
-    *ARP_PENDING_IP.lock() = None;
-    None
+    };
+    RESOLVING.store(false, Ordering::Release);
+    result
 }
 
 /// Сформировать и отправить ARP запрос
@@ -140,7 +120,7 @@ pub fn send_arp_reply(target_mac: [u8; 6], target_ip: [u8; 4],
 
 /// Обработать входящий ARP пакет
 pub fn handle_arp(payload: &[u8]) {
-    if payload.len() < 28 {
+    if payload.len() < 28 || payload[..6] != [0, 1, 8, 0, 6, 4] {
         return;
     }
 
@@ -165,18 +145,9 @@ pub fn handle_arp(payload: &[u8]) {
                 send_arp_reply(sender_mac, sender_ip, mac, local_ip);
             }
         }
-        ARP_OP_REPLY => {
-            println!("[ARP] Ответ от {}.{}.{}.{}", sender_ip[0], sender_ip[1], sender_ip[2], sender_ip[3]);
+        ARP_OP_REPLY if target_ip == local_ip && target_mac == super::get_local_mac() => {
             add_entry(sender_ip, sender_mac);
-
-            // Проверяем, ждём ли мы этот ответ
-            let pending = *ARP_PENDING_IP.lock();
-            if pending == Some(sender_ip) {
-                *ARP_RESOLVED_MAC.lock() = Some(sender_mac);
-            }
         }
-        _ => {
-            println!("[ARP] Неизвестная операция: {}", opcode);
-        }
+        _ => {}
     }
 }

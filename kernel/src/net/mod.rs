@@ -4,6 +4,7 @@
 
 pub mod arp;
 pub mod ip;
+pub mod udp;
 pub mod icmp;
 
 use crate::println;
@@ -100,7 +101,7 @@ pub fn is_initialized() -> bool {
 }
 
 /// Отправить Ethernet кадр
-pub fn send_ethernet(dst: [u8; 6], ether_type: u16, payload: &[u8]) {
+pub fn send_ethernet(dst: [u8; 6], ether_type: u16, payload: &[u8]) -> bool {
     let src = get_local_mac();
 
     // Ethernet заголовок: 14 байт
@@ -116,11 +117,13 @@ pub fn send_ethernet(dst: [u8; 6], ether_type: u16, payload: &[u8]) {
         TX_PACKETS.fetch_add(1, Ordering::Relaxed);
         TX_BYTES.fetch_add(frame.len() as u64, Ordering::Relaxed);
     }
+    sent
 }
 
 /// Получить данные из ARP таблицы (для ifconfig)
 pub fn get_arp_table() -> alloc::vec::Vec<arp::ArpEntry> {
-    let table = arp::ARP_TABLE.lock();
+    let mut table = arp::ARP_TABLE.lock();
+    arp::expire(&mut table);
     table.clone()
 }
 

@@ -649,6 +649,9 @@ read-boot-log:
 btrfs-test: build
 	@QEMU="$(QEMU)" python3 scripts/qemu-btrfs-test.py
 
-.PHONY: write-test
+.PHONY: write-test udp-test
 write-test:
 	@PATH="$$PATH:/usr/sbin" bash scripts/host-test.sh --lib fat_lfn_external_image -- --ignored
+
+udp-test: build
+	@python3 scripts/qemu-udp-test.py

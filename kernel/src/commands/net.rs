@@ -95,3 +95,41 @@ pub fn wifi(args: &[&str], console: &mut Console) -> CmdResult {
     }
     CmdResult::Ok
 }
+
+/// Send one datagram and check the peer's echo without printing untrusted data.
+pub fn udpecho(args: &[&str], console: &mut Console) -> CmdResult {
+    let endpoint = match args {
+        [ip, port, _] => ip.parse::<core::net::Ipv4Addr>().ok().zip(port.parse::<u16>().ok()),
+        _ => None,
+    };
+    let Some((ip, port)) = endpoint.filter(|(_, port)| *port != 0) else {
+        console.print("Usage: udpecho <ipv4> <port> <text>\n");
+        return CmdResult::Ok;
+    };
+    if !crate::net::is_initialized() {
+        console.print("UDP network unavailable\n");
+        return CmdResult::Ok;
+    }
+    let Ok(socket) = crate::net::udp::Socket::bind(49152) else {
+        console.print("UDP bind failed\n");
+        return CmdResult::Ok;
+    };
+    let bytes = args[2].as_bytes();
+    if let Err(e) = socket.send_to(ip.octets(), port, bytes) {
+        console.print(&alloc::format!("UDP send failed {e:?}\n"));
+        return CmdResult::Ok;
+    }
+    let mut deadline = crate::timer::deadline_ms(3000);
+    while !deadline.expired() {
+        if crate::poll_cancel() { return CmdResult::Ok; }
+        crate::net::poll_recv();
+        if let Some(reply) = socket.recv() {
+            if reply.source == ip.octets() && reply.port == port && reply.payload == bytes {
+                console.print(&alloc::format!("UDP echo OK {} bytes\n", bytes.len()));
+                return CmdResult::Ok;
+            }
+        }
+    }
+    console.print("UDP echo timeout\n");
+    CmdResult::Ok
+}

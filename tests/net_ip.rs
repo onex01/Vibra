@@ -11,9 +11,15 @@ mod net {
     pub fn get_gateway() -> [u8; 4] { [10, 0, 2, 2] }
     pub fn get_subnet_mask() -> [u8; 4] { [255, 255, 255, 0] }
     pub fn get_local_mac() -> [u8; 6] { [0; 6] }
-    pub fn send_ethernet(_: [u8; 6], _: u16, _: &[u8]) {}
-    pub mod arp {
-        pub fn resolve(_: [u8; 4], _: [u8; 6], _: [u8; 4]) -> Option<[u8; 6]> { None }
+    pub mod udp { include!("../kernel/src/net/udp.rs"); }
+    pub mod arp { include!("../kernel/src/net/arp.rs"); }
+    std::thread_local! { pub static FRAME: std::cell::RefCell<Vec<u8>> = Default::default(); }
+    pub fn send_ethernet(_: [u8; 6], _: u16, data: &[u8]) -> bool {
+        FRAME.with(|f| *f.borrow_mut() = data.to_vec());
+        true
+    }
+    pub fn poll_recv() {
+        arp::add_entry(get_gateway(), [2,1,2,3,4,5]);
     }
     pub mod icmp {
         pub fn handle_icmp(_: [u8; 4], _: [u8; 4], _: &[u8]) {}
@@ -43,4 +49,64 @@ fn ipv4_checksum_covers_odd_and_even_inputs() {
     assert_eq!(ip::internet_checksum(&[]), 0xffff);
     assert_eq!(ip::internet_checksum(&[0, 0]), 0xffff);
     assert_eq!(ip::internet_checksum(&[0, 0, 1]), 0xfeff);
+}
+
+fn poll_cancel() -> bool { false }
+mod timer {
+    pub static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    pub fn uptime_ms() -> u64 { NOW.load(std::sync::atomic::Ordering::Relaxed) }
+    pub struct Deadline(u32);
+    pub fn deadline_ms(_: u64) -> Deadline { Deadline(3) }
+    impl Deadline {
+        pub fn expired(&mut self) -> bool { self.0 -= 1; self.0 == 0 }
+    }
+}
+
+#[test]
+fn arp_polls_rx_expires_and_evicts() {
+    use net::arp::*;
+    assert_eq!(resolve(net::get_gateway(), [0; 6], net::get_local_ip()), Some([2,1,2,3,4,5]));
+    for i in 1..=70 { add_entry([10, 1, 1, i], [2; 6]); }
+    assert_eq!(ARP_TABLE.lock().len(), 64);
+    timer::NOW.store(60_000, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(resolve([10, 1, 1, 70], [0; 6], net::get_local_ip()), None);
+}
+
+#[test]
+fn udp_ipv4_roundtrip_validates_checksum_options_fragments_and_queue() {
+    use net::udp::*;
+    let tx = Socket::bind(50001).unwrap();
+    let rx = Socket::bind(50002).unwrap();
+    assert!(matches!(Socket::bind(50002), Err(Error::InUse)));
+    assert_eq!(tx.send_to([255;4], 50002, &[0;1473]), Err(Error::TooLarge));
+    tx.send_to([255;4], 50002, b"hello").unwrap();
+    let mut p = net::FRAME.with(|f| f.borrow().clone());
+    assert_eq!(&p[6..8], &[0x40,0]);
+    assert_eq!(ip::internet_checksum(&p[..20]), 0);
+    let mut pseudo = p[12..20].to_vec();
+    pseudo.extend([0,17,0,13]);
+    pseudo.extend_from_slice(&p[20..]);
+    assert_eq!(ip::internet_checksum(&pseudo), 0);
+    ip::handle_ip(&p);
+    let d = rx.recv().unwrap();
+    assert_eq!((d.source, d.port, d.payload.as_slice()), (net::get_local_ip(), 50001, &b"hello"[..]));
+    p[28] ^= 1;
+    ip::handle_ip(&p);
+    assert!(rx.recv().is_none());
+    p[28] ^= 1;
+    p.splice(20..20, [1,1,0,0]);
+    p[0] = 0x46;
+    p[3] += 4;
+    for flags in [0x2000u16, 1, 0x8000, 0] {
+        p[6..8].copy_from_slice(&flags.to_be_bytes());
+        p[10..12].fill(0);
+        let sum = ip::internet_checksum(&p[..24]);
+        p[10..12].copy_from_slice(&sum.to_be_bytes());
+        ip::handle_ip(&p);
+        assert_eq!(rx.recv().is_some(), flags == 0);
+    }
+    for _ in 0..10 { ip::handle_ip(&p); }
+    assert_eq!(std::iter::from_fn(|| rx.recv()).count(), 8);
+    drop(rx);
+    assert!(Socket::bind(50002).is_ok());
 }

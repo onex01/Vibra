@@ -108,6 +108,7 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "quit",    help: "halt the system",            func: quit::run },
     Command { name: "history", help: "show command history",       func: history::run },
     Command { name: "ping",    help: "ICMP ping to IP address",    func: net::ping },
+    Command { name: "udpecho", help: "Verify a UDP echo reply", func: net::udpecho },
     Command { name: "ifconfig", help: "show network interface",    func: net::ifconfig },
     Command { name: "wifi",    help: "show supported Wi-Fi adapter status", func: net::wifi },
     Command { name: "run",     help: "run Vibra Script (.vs) file or -e code", func: run::run },
