@@ -225,6 +225,7 @@ pub fn init() -> BootConsole {
     println!("[BOOT] Step 7.5: Network");
     if let Some(mac) = crate::drivers::e1000::get_mac()
         .or_else(crate::drivers::rtl8139::get_mac)
+        .or_else(crate::drivers::virtio_net::get_mac)
     {
         crate::net::init(mac);
     } else {

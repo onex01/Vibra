@@ -89,7 +89,9 @@ def verify(nic):
                         client.shutdown(socket.SHUT_WR)
                     wait_for(marker, pos)
                 wait_for(b'wget failed: File already exists', send(f'wget http://10.0.2.2:{port}/again /dst/test.bin'))
-                if nic != 'rtl8139':
+                if nic.startswith('virtio-net-pci'):
+                    wait_for(b'status=ready RXq=', send('diag net'))
+                elif nic != 'rtl8139':
                     wait_for(b'ready=true RX h/t=', send('diag net'))
                 wait_for(b'Unmounted /dst', send('umount /dst'))
             except Exception:

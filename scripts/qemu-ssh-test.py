@@ -210,7 +210,7 @@ def verify(nic, entropy=True):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--nic', action='append', choices=('e1000', 'rtl8139', 'e1000e'))
+    parser.add_argument('--nic', action='append', choices=('e1000', 'rtl8139', 'e1000e', 'virtio-net-pci'))
     parser.add_argument('--no-entropy', action='store_true',
                         help='run only the guest RDRAND-unavailable rejection check')
     args = parser.parse_args()
@@ -218,6 +218,6 @@ if __name__ == '__main__':
         for adapter in args.nic or ('e1000',):
             verify(adapter, entropy=False)
     else:
-        for adapter in args.nic or ('e1000', 'rtl8139', 'e1000e'):
+        for adapter in args.nic or ('e1000', 'rtl8139', 'e1000e', 'virtio-net-pci'):
             verify(adapter)
         verify('e1000', entropy=False)

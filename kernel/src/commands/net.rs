@@ -114,7 +114,13 @@ pub fn ifconfig(args: &[&str], console: &mut Console) -> CmdResult {
     let gw = crate::net::get_gateway();
     let mask = crate::net::get_subnet_mask();
 
-    let link = crate::drivers::e1000::link().unwrap_or("unknown");
+    let link = if crate::drivers::e1000::get_mac().is_some() {
+        crate::drivers::e1000::link().unwrap_or("unknown")
+    } else if crate::drivers::rtl8139::get_mac().is_some() {
+        "unknown"
+    } else {
+        crate::drivers::virtio_net::link().unwrap_or("unknown")
+    };
     console.print(&alloc::format!("eth0: link={link}\n"));
     console.print_colored("  MAC: ", COLOR_CYAN);
     console.print(&alloc::format!("{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}\n",
@@ -302,6 +308,7 @@ pub fn diagnostic(console: &mut Console) {
             }
         }
     }
+    console.print(&crate::drivers::virtio_net::diagnostic());
     let (rx, _, tx, _) = crate::net::stats();
     console.print(&alloc::format!("IPv4={} RX={rx} TX={tx}\n", Ipv4Addr::from(crate::net::get_local_ip())));
 }

@@ -1,4 +1,4 @@
-// Polling Ethernet/IPv4 stack for e1000 and RTL8139.
+// Polling Ethernet/IPv4 stack for e1000, RTL8139 and virtio-net.
 
 pub mod arp;
 pub mod dhcp;
@@ -193,8 +193,10 @@ pub fn send_ethernet(dst: [u8; 6], ether_type: u16, payload: &[u8]) -> bool {
 
     let sent = if crate::drivers::e1000::get_mac().is_some() {
         crate::drivers::e1000::send_packet(&frame)
-    } else {
+    } else if crate::drivers::rtl8139::get_mac().is_some() {
         crate::drivers::rtl8139::send_packet(&frame)
+    } else {
+        crate::drivers::virtio_net::send_packet(&frame)
     };
     if sent {
         TX_PACKETS.fetch_add(1, Ordering::Relaxed);
@@ -274,7 +276,9 @@ pub fn poll_recv() {
 fn recv_driver_packet(buf: &mut [u8]) -> Option<usize> {
     if crate::drivers::e1000::get_mac().is_some() {
         crate::drivers::e1000::recv_packet(buf)
-    } else {
+    } else if crate::drivers::rtl8139::get_mac().is_some() {
         crate::drivers::rtl8139::recv_packet(buf)
+    } else {
+        crate::drivers::virtio_net::recv_packet(buf)
     }
 }

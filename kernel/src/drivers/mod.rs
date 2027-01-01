@@ -10,6 +10,8 @@ mod nvme_protocol;
 pub mod e1000;
 pub mod intel_lan;
 pub mod rtl8139;
+pub mod virtio_net;
+mod virtio_net_protocol;
 pub mod iwlwifi;
 
 pub fn init() {
@@ -22,5 +24,6 @@ pub fn init() {
     virtio_gpu::init();
     e1000::init();
     rtl8139::init();
+    virtio_net::init();
     iwlwifi::init();
 }

@@ -154,3 +154,7 @@ pub mod intel_lan;
 
 #[path = "../../kernel/src/random.rs"]
 pub mod random;
+
+#[path = "../../kernel/src/drivers/virtio_net_protocol.rs"]
+#[allow(dead_code)]
+mod virtio_net_protocol;

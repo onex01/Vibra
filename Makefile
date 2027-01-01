@@ -687,3 +687,8 @@ ssh-test:
 ssh-noserial-test:
 	@$(MAKE) kernel RELEASE=1 SERIAL_DEBUG=0
 	@QEMU="$(QEMU)" python3 scripts/qemu-ssh-noserial-test.py
+
+.PHONY: virtio-net-test
+virtio-net-test:
+	@$(MAKE) kernel RELEASE=1 SERIAL_DEBUG=1
+	@QEMU="$(QEMU)" python3 scripts/qemu-virtio-net-test.py
