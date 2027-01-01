@@ -145,3 +145,28 @@ fn nonblocking_udp_arp_miss_returns_without_polling_and_retries_from_cache() {
     });
     assert_eq!(net::RX_POLLS.with(|p| p.get()),0);
 }
+
+#[test]
+fn incoming_echo_arp_miss_never_polls_and_cached_sender_gets_reply() {
+    let _guard = ARP_TEST.lock().unwrap();
+    let sender = [10,0,2,78];
+    net::arp::ARP_TABLE.lock().retain(|entry| entry.ip != sender);
+    net::RX_POLLS.with(|p| p.set(0));
+    let mut request = vec![8,0,0,0,0x12,0x34,0,7];
+    request.extend_from_slice(b"incoming-echo");
+    let checksum = ip::internet_checksum(&request);
+    request[2..4].copy_from_slice(&checksum.to_be_bytes());
+    net::icmp::handle_icmp(sender,net::get_local_ip(),&request);
+    assert_eq!(net::RX_POLLS.with(|p| p.get()),0);
+    net::FRAME.with(|f| assert_eq!(f.borrow().len(),28));
+    net::arp::add_entry(sender,[2,0,0,0,0,78]);
+    net::icmp::handle_icmp(sender,net::get_local_ip(),&request);
+    net::FRAME.with(|f| {
+        let frame=f.borrow(); assert_eq!(frame[9],1);
+        assert_eq!(&frame[12..16],&net::get_local_ip()); assert_eq!(&frame[16..20],&sender);
+        assert_eq!(ip::internet_checksum(&frame[..20]),0);
+        let reply=&frame[20..]; assert_eq!(reply[0],0);
+        assert_eq!(ip::internet_checksum(reply),0); assert_eq!(&reply[4..],&request[4..]);
+    });
+    assert_eq!(net::RX_POLLS.with(|p| p.get()),0);
+}

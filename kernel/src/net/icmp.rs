@@ -37,7 +37,10 @@ pub fn handle_icmp(src: [u8; 4], dst: [u8; 4], data: &[u8]) {
     let seq = u16::from_be_bytes([data[6], data[7]]);
     match data[0] {
         8 => {
-            send_ip(src, IP_PROTO_ICMP, &echo(0, id, seq, &data[8..]));
+            // Receive polling also runs while the line editor owns input.
+            // An unlearned sender must not make that path wait for ARP.
+            super::ip::send_from_nonblocking(dst, src, IP_PROTO_ICMP,
+                &echo(0, id, seq, &data[8..]));
         }
         0 => {
             if let Some(probe) = PENDING.lock().as_mut() {

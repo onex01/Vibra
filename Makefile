@@ -698,3 +698,8 @@ netlog-test:
 virtio-net-test:
 	@$(MAKE) kernel RELEASE=1 SERIAL_DEBUG=1
 	@QEMU="$(QEMU)" python3 scripts/qemu-virtio-net-test.py
+
+.PHONY: icmp-recv-test
+icmp-recv-test:
+	@$(MAKE) kernel RELEASE=1 SERIAL_DEBUG=1
+	@QEMU="$(QEMU)" python3 scripts/qemu-icmp-recv-test.py
