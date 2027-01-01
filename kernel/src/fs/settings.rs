@@ -3,6 +3,8 @@ use super::*;
 use crate::net::profile::Profile;
 use alloc::format;
 use core::net::Ipv4Addr;
+#[path = "settings_text.rs"]
+mod text;
 
 static NETWORK: Mutex<Profile> = Mutex::new(Profile::Default);
 
@@ -10,15 +12,24 @@ pub(crate) fn network() -> Profile {
     *NETWORK.lock()
 }
 
+pub(crate) fn read_hostname() -> Result<String, FsError> {
+    let bytes = read_bounded(vfs_open(HOST_PATH)?, TEXT_LIMIT)?;
+    let host = core::str::from_utf8(&bytes).map_err(|_| FsError::InvalidPath)?.trim();
+    Ok(Settings::new(host, Ipv4Addr::new(10, 0, 2, 3))?.hostname)
+}
+
 pub(super) const PATH: &str = "/VIBRA.CFG";
-const LIMIT: usize = 192;
-const HOST: &str = "/cfg/hostname";
+const LIMIT: usize = super::config_archive::MAX_RECORD;
+pub(crate) const HOST_PATH: &str = "/etc/hostname";
+pub(crate) const NETWORK_PATH: &str = "/etc/network.conf";
+const TEXT_LIMIT: usize = 4096;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Settings {
     pub hostname: String,
     pub dns: Ipv4Addr,
     pub network: Profile,
+    pub(super) extras: Option<super::config_archive::Extras>,
 }
 
 impl Settings {
@@ -39,34 +50,49 @@ impl Settings {
             hostname: hostname.into(),
             dns,
             network: Profile::Default,
+            extras: None,
         })
     }
 
-    pub fn current(dns: Ipv4Addr) -> Result<Self, FsError> {
-        let root = ROOT_RAMFS.lock().clone();
-        let host = small_file(&root, HOST)?;
-        let mut settings = Self::new(
-            core::str::from_utf8(&host)
-                .map_err(|_| FsError::InvalidPath)?
-                .trim_end(),
-            dns,
-        )?;
-        settings.network = network();
+    pub fn current(_active_dns: Ipv4Addr) -> Result<Self, FsError> {
+        let host = read_bounded(vfs_open(HOST_PATH)?, TEXT_LIMIT)?;
+        let network = read_bounded(vfs_open(NETWORK_PATH)?, TEXT_LIMIT)?;
+        let mut settings = Self::from_text(&host, &network)?;
+        settings.extras = Some(super::config_archive::capture()?);
         Ok(settings)
     }
 
+    pub(crate) fn from_text(host: &[u8], network: &[u8]) -> Result<Self, FsError> {
+        text::decode(host, network)
+    }
+
+    pub(crate) fn network_text(&self) -> String { text::encode_network(self) }
+
+    /// Replace the editable files first, then publish selected settings in RAM.
+    /// Individual files are staged. This is not a multi-file transaction.
     pub fn apply(&self) -> Result<(), FsError> {
-        let root = ROOT_RAMFS.lock().clone();
-        root.write_data(HOST, self.hostname.as_bytes())?;
+        Self::new(&self.hostname, self.dns)?;
+        if let Some(extras) = &self.extras { super::config_archive::install(extras)?; }
+        let host = format!("{}\n", self.hostname);
+        write_file(HOST_PATH, host.as_bytes())?;
+        write_file(NETWORK_PATH, text::encode_network(self).as_bytes())?;
+        self.activate();
+        Ok(())
+    }
+
+    /// Select validated configuration without rewriting user comments.
+    pub(crate) fn activate(&self) {
         *NETWORK.lock() = self.network;
         #[cfg(not(test))]
         {
             *crate::net::dns::SERVER.lock() = self.dns;
         }
-        Ok(())
     }
 
     pub(super) fn encode(&self, serial: u32) -> String {
+        if let Some(extras) = &self.extras {
+            return super::config_archive::encode(serial, self.hostname.as_bytes(), self.network_text().as_bytes(), extras);
+        }
         // Preserve the original representation when no boot profile is set.
         let body = match self.network {
             Profile::Default => format!(
@@ -82,6 +108,12 @@ impl Settings {
     }
 
     fn decode(bytes: &[u8], serial: u32) -> Result<Self, FsError> {
+        if bytes.starts_with(b"VIBRA3 ") {
+            let (host, network, extras) = super::config_archive::decode(bytes, serial)?;
+            let mut settings = Self::from_text(&host, &network)?;
+            settings.extras = Some(extras);
+            return Ok(settings);
+        }
         let text = core::str::from_utf8(bytes).map_err(|_| FsError::InvalidPath)?;
         let mut lines = text.lines();
         let header = lines.next().ok_or(FsError::InvalidPath)?;
@@ -130,6 +162,52 @@ impl Settings {
             Ok(())
         })
     }
+}
+
+/// Populate a new configuration directory without replacing user files.
+pub(crate) fn initialize(fs: &mut dyn FileSystem) -> Result<(), FsError> {
+    match fs.stat("/etc") {
+        Ok(metadata) if metadata.file_type == FileType::Directory => (),
+        Ok(_) => return Err(FsError::NotADirectory),
+        Err(FsError::NotFound) => fs.mkdir("/etc")?,
+        Err(error) => return Err(error),
+    }
+    let defaults = Settings::new("vibra", Ipv4Addr::new(10, 0, 2, 3))?;
+    for (path, bytes) in [
+        (HOST_PATH, String::from("vibra\n")),
+        (NETWORK_PATH, text::encode_network(&defaults)),
+    ] {
+        match fs.stat(path) {
+            Ok(metadata) if metadata.file_type == FileType::File => (),
+            Ok(_) => return Err(FsError::IsADirectory),
+            Err(FsError::NotFound) => store_text(fs, path, bytes.as_bytes(), false)?,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn read_bounded(mut file: Box<dyn File>, limit: usize) -> Result<Vec<u8>, FsError> {
+    if file.size() > limit { return Err(FsError::ResourceLimit); }
+    let mut buffer = alloc::vec![0; file.size()];
+    let mut done = 0;
+    while done < buffer.len() {
+        if crate::poll_cancel() { return Err(FsError::Cancelled); }
+        let count = file.read(&mut buffer[done..])?;
+        if count == 0 || count > buffer.len() - done { return Err(FsError::IoError); }
+        done += count;
+    }
+    file.close()?;
+    Ok(buffer)
+}
+
+fn store_text(fs: &mut dyn FileSystem, path: &str, bytes: &[u8], replace: bool) -> Result<(), FsError> {
+    if bytes.len() > TEXT_LIMIT { return Err(FsError::ResourceLimit); }
+    let pending = fs.stage(path, replace)?;
+    operations::publish(pending, |output| operations::write_all(output, bytes))?;
+    fs.sync(path)?;
+    if read_bounded(fs.open(path)?, TEXT_LIMIT)? != bytes { return Err(FsError::IoError); }
+    Ok(())
 }
 
 pub(super) fn exact(path: &str) -> Result<(mount::FsHandle, bool), FsError> {
@@ -233,6 +311,32 @@ fn select(entries: &[disk_manager::DiskEntry], serial: u32) -> Result<Settings, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn initializes_editable_files_without_overwriting_and_validates_local_edits() {
+        let mut root = RamFs::new();
+        root.mount().unwrap();
+        initialize(&mut root).unwrap();
+        let host = read_bounded(root.open(HOST_PATH).unwrap(), TEXT_LIMIT).unwrap();
+        let network = read_bounded(root.open(NETWORK_PATH).unwrap(), TEXT_LIMIT).unwrap();
+        let defaults = Settings::from_text(&host, &network).unwrap();
+        assert_eq!(defaults.hostname, "vibra");
+        assert_eq!(defaults.network, Profile::Default);
+        let edited = b"# my LAN\nmode=static\naddress=192.168.1.50/24\ngateway=192.168.1.1\ndns=1.1.1.1\n";
+        root.write_data(NETWORK_PATH, edited).unwrap();
+        root.write_data(HOST_PATH, b"thinkpad\n").unwrap();
+        initialize(&mut root).unwrap();
+        assert_eq!(root.read_data(NETWORK_PATH).unwrap(), edited);
+        let parsed = Settings::from_text(&root.read_data(HOST_PATH).unwrap(), &root.read_data(NETWORK_PATH).unwrap()).unwrap();
+        assert_eq!(parsed.hostname, "thinkpad");
+        assert_eq!(parsed.dns, Ipv4Addr::new(1, 1, 1, 1));
+        assert_eq!(parsed.network, Profile::parse(&["static", "192.168.1.50/24", "192.168.1.1"]).unwrap());
+        root.write_data(NETWORK_PATH, b"mode=invalid\ndns=1.1.1.1\n").unwrap();
+        let before = root.read_data(NETWORK_PATH).unwrap();
+        assert!(Settings::from_text(&root.read_data(HOST_PATH).unwrap(), &before).is_err());
+        assert_eq!(root.read_data(NETWORK_PATH).unwrap(), before);
+        root.write_data(HOST_PATH, &alloc::vec![b'a'; TEXT_LIMIT + 1]).unwrap();
+        assert!(matches!(read_bounded(root.open(HOST_PATH).unwrap(), TEXT_LIMIT), Err(FsError::ResourceLimit)));
+    }
     #[test]
     fn settings_require_rw_valid_data_and_an_unambiguous_volume() {
         use crate::memdisk::MemDisk;

@@ -62,7 +62,7 @@ rm -f "$serial_log"
     send_text "ls /";                send_text $'\n'; sleep 1
     send_text "touch /tmp/empty";    send_text $'\n'; sleep 1
     send_text "ls /tmp";             send_text $'\n'; sleep 1
-    send_text "cp /cfg/hostname /tmp/host"; send_text $'\n'; sleep 1
+    send_text "cp /etc/hostname /tmp/host"; send_text $'\n'; sleep 1
     send_text "cat /tmp/host";       send_text $'\n'; sleep 1
     send_text "hostname qemu-test";  send_text $'\n'; sleep 1
     send_text "hostname";            send_text $'\n'; sleep 1
@@ -97,7 +97,7 @@ done
 
 grep -Fq 'Created: /tmp/empty' "$serial_log" || fail "touch did not report success"
 grep -Eq '(^| )empty( |$)' "$serial_log" || fail "ls /tmp does not show the created file"
-grep -Fq 'Copied: /cfg/hostname -> /tmp/host' "$serial_log" || fail "cp did not report success"
+grep -Fq 'Copied: /etc/hostname -> /tmp/host' "$serial_log" || fail "cp did not report success"
 grep -Eq '^vibra$|vibra[[:space:]]*$' "$serial_log" || fail "cat /tmp/host did not return file contents"
 grep -Fq 'Hostname set to: qemu-test' "$serial_log" || fail "hostname did not persist"
 grep -aEq '^qemu-test' "$serial_log" || fail "hostname did not read back"

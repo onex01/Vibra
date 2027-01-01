@@ -26,6 +26,22 @@ pub fn config(args: &[&str], console: &mut Console) -> CmdResult {
             [] | ["show"] => {
                 let s = current()?;
                 console.print(&format!("hostname={} dns={} network={}\n", s.hostname, s.dns, s.network));
+                console.print("Configuration files /etc/hostname and /etc/network.conf\n");
+                if net::is_initialized() {
+                    console.print(&format!("Active IPv4={} DNS={}\n", core::net::Ipv4Addr::from(net::get_local_ip()), dns::server()));
+                } else { console.print("Active network unavailable\n"); }
+            }
+            ["check"] => {
+                current()?;
+                console.print("Configuration valid\n");
+            }
+            ["mounts"] => {
+                let count = fs::system_config::apply_mounts()?;
+                console.print(&format!("Applied {count} mount entries\n"));
+            }
+            ["users"] => {
+                let count = fs::system_config::apply_users()?;
+                console.print(&format!("Applied {count} account metadata entries\n"));
             }
             ["network", rest @ ..] => {
                 let mut settings = current()?;
@@ -34,10 +50,12 @@ pub fn config(args: &[&str], console: &mut Console) -> CmdResult {
                 console.print(&format!("Selected network {} in RAM. Use config apply or save for boot.\n", settings.network));
             }
             ["apply"] => {
+                let settings = current()?;
+                settings.activate();
                 if !net::is_initialized() {
                     console.print("Network unavailable\n");
                 } else {
-                    match net::apply_profile(fs::settings::network()) {
+                    match net::apply_profile(settings.network) {
                         Ok(()) => console.print(&format!("Network active {}\n", core::net::Ipv4Addr::from(net::get_local_ip()))),
                         Err(e) => console.print(&format!("Network setup failed {e:?}\n")),
                     }
@@ -45,9 +63,9 @@ pub fn config(args: &[&str], console: &mut Console) -> CmdResult {
             }
             ["dns", ip] => {
                 let server = ip.parse().map_err(|_| FsError::InvalidPath)?;
-                let previous = current()?;
-                let mut settings = Settings::new(&previous.hostname, server)?;
-                settings.network = previous.network;
+                let mut settings = current()?;
+                Settings::new(&settings.hostname, server)?;
+                settings.dns = server;
                 settings.apply()?;
                 console.print(&format!("DNS server set to {server}\n"));
             }
@@ -64,7 +82,7 @@ pub fn config(args: &[&str], console: &mut Console) -> CmdResult {
                 console.print("Settings reset in RAM\n");
             }
             _ => {
-                console.print("Usage: config [show|dns <IPv4>|apply|save <mount>|reload <mount>|reset]\n       config network default|dhcp|static <IPv4/prefix> <gateway>\n")
+                console.print("Usage: config [show|check|dns <IPv4>|apply|mounts|users|save <mount>|reload <mount>|reset]\n       config network default|dhcp|static <IPv4/prefix> <gateway>\n       edit /etc/network.conf, then config check and config apply\n")
             }
         }
         Ok(())

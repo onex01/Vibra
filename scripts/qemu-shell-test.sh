@@ -59,7 +59,7 @@ rm -f "$serial_log"
     echo "sendkey ret"; sleep 1
 
     # Tab для пути: ls /tm<TAB><ENTER>
-    send_text "ls /cf"; echo "sendkey tab"; sleep 0.5
+    send_text "ls /et"; echo "sendkey tab"; sleep 0.5
     echo "sendkey ret"; sleep 1
 
     # Tab для команды: hel<TAB><ENTER> (циклически может дать help)
@@ -70,7 +70,7 @@ rm -f "$serial_log"
     # История: длинная команда → короткая → два Up. Экран должен корректно
     # очистить длинную строку, не задев prompt.
     send_text "uname"; send_text $'\n'; sleep 1
-    send_text "ls /cfg"; send_text $'\n'; sleep 1
+    send_text "ls /etc"; send_text $'\n'; sleep 1
     echo "sendkey up"; sleep 0.3
     echo "sendkey up"; sleep 0.3
     echo "sendkey ret"; sleep 1
@@ -100,8 +100,8 @@ fail() {
 
 [[ -f "$serial_log" ]] || fail "no serial log"
 
-grep -Fq 'ls /cfg' "$serial_log" || fail "Tab did not complete /cf to /cfg/"
-grep -Eq '(^| )hostname( |$)' "$serial_log" || fail "ls /cfg/ produced no output"
+grep -Fq 'ls /etc' "$serial_log" || fail "Tab did not complete /et to /etc/"
+grep -Eq '(^| )hostname( |$)' "$serial_log" || fail "ls /etc/ produced no output"
 grep -Fq 'cat' "$serial_log" || fail "help cat produced no output"
 grep -Fq '[TIMER / CLOCK]' "$serial_log" || fail "diag timer produced no output"
 grep -Fq 'diag timer' "$serial_log" || fail "history Up did not repeat the previous command"

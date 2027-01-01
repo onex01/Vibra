@@ -88,9 +88,27 @@ def test(iso):
             if sp.check_output(['mtype', '-i', esp, '::/kernel.elf']) != elf.read_bytes():
                 raise RuntimeError('installed kernel differs from the ISO')
             data = sp.check_output(['mtype', '-i', esp, '::/VIBRA.CFG'])
-            body = f'VIBRA2 AC121234\nhostname={host}\ndns=10.0.2.3\nnetwork=dhcp\n'.encode()
-            if data != body + f'crc32={zlib.crc32(body):08X}\n'.encode():
-                raise RuntimeError(f'unexpected settings after boot: {data!r}')
+            body, footer = data.rsplit(b'crc32=', 1)
+            if footer != f'{zlib.crc32(body):08X}\n'.encode():
+                raise RuntimeError('configuration CRC mismatch')
+            header, remaining = body.split(b'\n', 1)
+            if header != b'VIBRA3 AC121234':
+                raise RuntimeError('unexpected configuration version or volume')
+            files = {}
+            for path in ('/etc/hostname', '/etc/network.conf', '/etc/netlog.conf', '/etc/sshd.conf', '/etc/fstab', '/etc/passwd'):
+                line, remaining = remaining.split(b'\n', 1)
+                prefix = f'file={path} bytes='.encode()
+                if not line.startswith(prefix):
+                    raise RuntimeError('unexpected configuration file')
+                size = int(line[len(prefix):])
+                if size > 4096 or remaining[size:size+1] != b'\n':
+                    raise RuntimeError('invalid configuration file size')
+                files[path], remaining = remaining[:size], remaining[size+1:]
+            if remaining or files['/etc/hostname'] != host.encode():
+                raise RuntimeError('unexpected retained hostname or trailing configuration')
+            net = files['/etc/network.conf'].decode()
+            if 'mode=dhcp\n' not in net or 'dns=10.0.2.3\n' not in net:
+                raise RuntimeError('unexpected retained network configuration')
         print('PASS: no COM1, PS/2 install, disk-only boot, retained network profile and CRC')
 
 

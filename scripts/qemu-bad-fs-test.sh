@@ -94,7 +94,7 @@ rm -f "$serial_log"
     send_text "mount /mnt/ntfs ntfs sdd";  send_text $'\n'; sleep 2
     send_text "mount /mnt/mbr auto sde1";  send_text $'\n'; sleep 2
     send_text "ls /";                      send_text $'\n'; sleep 1
-    send_text "cat /cfg/hostname";         send_text $'\n'; sleep 1
+    send_text "cat /etc/hostname";         send_text $'\n'; sleep 1
     echo "quit"
 } | timeout --signal=TERM --kill-after=5s "${timeout_seconds}s" \
     "$QEMU" \

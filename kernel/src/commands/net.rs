@@ -7,14 +7,27 @@ use crate::framebuffer::{Console, COLOR_CYAN, COLOR_YELLOW};
 
 /// Serve diagnostic exec requests until local cancellation.
 pub fn sshd(args: &[&str], console: &mut Console) -> CmdResult {
-    let params = match args {
-        [seed, authorized] => Some((*seed, *authorized, 22)),
-        [seed, authorized, port] => port.parse::<u16>().ok()
-            .filter(|port| *port != 0).map(|port| (*seed, *authorized, port)),
-        _ => None,
+    let configured = if args.is_empty() {
+        match crate::fs::service_config::read_sshd() {
+            Ok(config) => Some(config),
+            Err(error) => {
+                console.print(&alloc::format!("SSH configuration failed {error}\n"));
+                return CmdResult::Ok;
+            }
+        }
+    } else { None };
+    let params = if let Some(config) = configured.as_ref() {
+        Some((config.host_seed.as_str(), config.authorized_keys.as_str(), config.port))
+    } else {
+        match args {
+            [seed, authorized] => Some((*seed, *authorized, 22)),
+            [seed, authorized, port] => port.parse::<u16>().ok()
+                .filter(|port| *port != 0).map(|port| (*seed, *authorized, port)),
+            _ => None,
+        }
     };
     let Some((seed, authorized, port)) = params else {
-        console.print("Usage: sshd <host-seed32-file> <authorized.pub> [port]\n");
+        console.print("Usage sshd [<host-seed32-file> <authorized.pub> [port]]\n");
         return CmdResult::Ok;
     };
     if let Err(error) = crate::net::ssh::run(seed, authorized, port, |text| console.print(text)) {

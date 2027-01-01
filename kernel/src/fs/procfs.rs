@@ -68,6 +68,12 @@ impl FileSystem for ProcFs {
                 let s = alloc::format!("{}.{:02} 0.00\n", ms / 1000, (ms % 1000) / 10);
                 data.extend_from_slice(s.as_bytes());
             }
+            "mounts" => {
+                for (path, kind, readonly) in super::mount_entries() {
+                    data.extend_from_slice(alloc::format!("{} {} {}\n", path, kind,
+                        if readonly { "ro" } else { "rw" }).as_bytes());
+                }
+            }
             "modules" => {
                 data.extend_from_slice(b"# monolithic kernel: no loadable modules\n");
             }
@@ -84,7 +90,7 @@ impl FileSystem for ProcFs {
     fn readdir(&mut self, path: &str) -> Result<Vec<DirEntry>, FsError> {
         let path = path.trim_start_matches('/');
         match path {
-            "" | "version" | "meminfo" | "cpuinfo" | "uptime" | "modules" => {
+            "" | "version" | "meminfo" | "cpuinfo" | "uptime" | "modules" | "mounts" => {
                 // Если путь указывает на файл — возвращаем пустой список (не директория)
                 if !path.is_empty() { return Ok(Vec::new()); }
                 Ok(alloc::vec![
@@ -92,6 +98,7 @@ impl FileSystem for ProcFs {
                     DirEntry { name: String::from("meminfo"), file_type: FileType::File, size: 0, permissions: Permissions::new(0o444), uid: 0, gid: 0 },
                     DirEntry { name: String::from("cpuinfo"), file_type: FileType::File, size: 0, permissions: Permissions::new(0o444), uid: 0, gid: 0 },
                     DirEntry { name: String::from("uptime"), file_type: FileType::File, size: 0, permissions: Permissions::new(0o444), uid: 0, gid: 0 },
+                    DirEntry { name: String::from("mounts"), file_type: FileType::File, size: 0, permissions: Permissions::new(0o444), uid: 0, gid: 0 },
                     DirEntry { name: String::from("modules"), file_type: FileType::File, size: 0, permissions: Permissions::new(0o444), uid: 0, gid: 0 },
                 ])
             }
@@ -101,7 +108,7 @@ impl FileSystem for ProcFs {
 
     fn exists(&self, path: &str) -> bool {
         let path = path.trim_start_matches('/');
-        matches!(path, "version" | "meminfo" | "cpuinfo" | "uptime" | "modules")
+        matches!(path, "version" | "meminfo" | "cpuinfo" | "uptime" | "modules" | "mounts")
     }
 
     fn stat(&self, path: &str) -> Result<FileMetadata, FsError> {

@@ -3,6 +3,10 @@ use crate::{framebuffer::Console, net::netlog};
 
 pub fn run(args: &[&str], console: &mut Console) -> CmdResult {
     match args {
+        ["apply"] => match crate::fs::service_config::read_netlog() {
+            Ok(config) => apply_config(&config, console),
+            Err(error) => console.print(&alloc::format!("Network log configuration failed {error}\n")),
+        },
         ["on", ip] | ["on", ip, _] => {
             let endpoint = ip.parse::<core::net::Ipv4Addr>().ok().zip(
                 args.get(2).map_or(Some(5514), |s| s.parse::<u16>().ok()));
@@ -39,7 +43,44 @@ pub fn run(args: &[&str], console: &mut Console) -> CmdResult {
                     s.packets, s.bytes, s.overwritten, s.failures));
             } else { console.print("Network log disabled\n"); }
         }
-        _ => console.print("Usage netlog on <IPv4> [UDP-port] | off | status | flush\n"),
+        _ => console.print("Usage netlog apply | on <IPv4> [UDP-port] | off | status | flush\n"),
     }
     CmdResult::Ok
+}
+
+/// Validation and a failed replacement preserve the existing collector where possible.
+fn apply_config(config: &crate::fs::service_config::NetlogConfig, console: &mut Console) {
+    if !config.enabled {
+        netlog::stop();
+        console.print("Network log disabled by configuration\n");
+        return;
+    }
+    let previous = netlog::status();
+    if previous.is_some_and(|old| old.destination == config.destination.octets() && old.port == config.port) {
+        console.print("Network log already uses the configured collector\n");
+        return;
+    }
+    // start validates the endpoint and network before checking AlreadyRunning.
+    // Keep the current service until those checks have passed.
+    let result = match netlog::start(config.destination.octets(), config.port) {
+        Err(netlog::Error::AlreadyRunning) => {
+            netlog::stop();
+            netlog::start(config.destination.octets(), config.port)
+        }
+        result => result,
+    };
+    match result {
+        Ok(()) => console.print("Network log configured, retained logs will be sent in plaintext\n"),
+        Err(error) => {
+            console.print(&alloc::format!("Network log refused {error:?}\n"));
+            if netlog::status().is_none() {
+                if let Some(old) = previous {
+                    match netlog::start(old.destination, old.port) {
+                        Ok(()) => console.print("Previous collector restored with a new log run\n"),
+                        Err(restore) => console.print(&alloc::format!("Previous collector could not be restored {restore:?}\n")),
+                    }
+                }
+            }
+        }
+    }
 }

@@ -272,6 +272,10 @@ pub fn init() -> BootConsole {
     kernel::init();
     task::init();
     users::init();
+    match fs::system_config::apply_users() {
+        Ok(count) => println!("[CONFIG] Account metadata applied ({})", count),
+        Err(error) => println!("[CONFIG] Default account metadata retained ({:?})", error),
+    }
 
     let exec_addr_response = EXECUTABLE_ADDR_REQUEST.response();
     let (kernel_phys_base, kernel_virt_base) = match exec_addr_response {

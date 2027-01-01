@@ -67,6 +67,16 @@ def test():
             image.truncate(256 * mib)
         subprocess.run(['mkfs.fat', '-F', '32', '-s', '4', '-i', 'AC121234', '-n', 'TESTESP', esp], check=True)
         subprocess.run(['mcopy', '-i', esp, '-', '::/KEEP.TXT'], input=b'preserve me', check=True)
+        fixtures = {
+            'NETWORK.TXT': b'mode=static\naddress=10.0.2.24/24\ngateway=10.0.2.2\ndns=10.0.2.3\n',
+            'BADNET.TXT': b'mode=static\naddress=10.0.2.24/24\ngateway=10.9.9.1\ndns=10.0.2.3\n',
+            'NETLOG.TXT': b'enabled=false\ndestination=192.0.2.1\nport=5599\n',
+            'SSHD.TXT': b'host_seed=/etc/ssh/host.seed\nauthorized_keys=/etc/ssh/authorized_keys\nport=2222\n',
+            'FSTAB.TXT': b'none /mnt/scratch ramfs\n',
+            'PASSWD.TXT': b'root:x:0:0:root:/home/root:/bin/sh\nuser:x:1000:1000:configured-user:/tmp:/bin/sh\n',
+        }
+        for name, content in fixtures.items():
+            subprocess.run(['mcopy', '-i', esp, '-', '::/' + name], input=content, check=True)
         with disk.open('r+b') as image, esp.open('rb') as src:
             image.seek(mib)
             shutil.copyfileobj(src, image)
@@ -87,6 +97,20 @@ def test():
             ('config network static 10.0.2.24/24 10.0.2.2', 'Selected network static'),
             ('config network static 10.0.2.0/24 10.0.2.2', 'config failed: Invalid path'),
             ('config apply', 'Network active 10.0.2.24'),
+            ('cp /dst/BADNET.TXT /etc/network.conf', 'Copied:'),
+            ('config check', 'config failed: Invalid path'),
+            ('config apply', 'config failed: Invalid path'),
+            ('ifconfig', '10.0.2.24'),
+            ('cp /dst/NETWORK.TXT /etc/network.conf', 'Copied:'),
+            ('cp /dst/NETLOG.TXT /etc/netlog.conf', 'Copied:'),
+            ('cp /dst/SSHD.TXT /etc/sshd.conf', 'Copied:'),
+            ('cp /dst/FSTAB.TXT /etc/fstab', 'Copied:'),
+            ('cp /dst/PASSWD.TXT /etc/passwd', 'Copied:'),
+            ('config check', 'Configuration valid'),
+            ('config apply', 'Network active 10.0.2.24'),
+            ('netlog apply', 'Network log disabled'),
+            ('config users', 'Applied 2 account metadata entries'),
+            ('sshd', 'SSH refused'),
             ('install /src /dst', 'UEFI installation verified on /dst (AC121234)'),
             ('fsck /dst', 'Unreferenced clusters=0'),
             ('umount /dst', 'Unmounted /dst')])
@@ -109,6 +133,15 @@ def test():
         run_guest(work, disk, None, [
             ('config', 'hostname=first dns=10.0.2.3 network=static 10.0.2.24/24 10.0.2.2'),
             ('ifconfig', '10.0.2.24'),
+            ('cat /etc/netlog.conf', 'port=5599'),
+            ('cat /etc/sshd.conf', 'port=2222'),
+            ('cat /etc/passwd', 'configured-user:/tmp'),
+            ('mkdir /mnt/scratch', 'Created: /mnt/scratch'),
+            ('config mounts', 'Applied 1 mount entries'),
+            ('touch /mnt/scratch/live', 'Created:'),
+            ('cat /proc/mounts', '/mnt/scratch ramfs rw'),
+            ('umount /mnt/scratch', 'Unmounted /mnt/scratch'),
+            ('netlog status', 'Network log disabled'),
             ('ping 10.0.2.2 1', 'PING sent=1 received=1 lost=0'),
             ('mount /dst fat32 sda1 rw', 'OK (fat32, rw)'),
             ('hostname second', 'Hostname set to: second'),
@@ -121,12 +154,15 @@ def test():
             ('umount /dst', 'Unmounted /dst')], b'[CONFIG] Settings restored')
         verify()
         run_guest(work, disk, None, [
-            ('config', 'hostname=second dns=10.0.2.3 network=dhcp'),
+            ('config', 'hostname=second dns=10.0.2.2 network=dhcp'),
             ('ifconfig', 'DHCP lease remaining'),
             ('ping 10.0.2.2 1', 'PING sent=1 received=1 lost=0')], b'[CONFIG] Network dhcp active 10.0.2.31')
         # The saved DHCP profile must still reach the shell on a silent LAN.
         verify()
         saved = read_file('VIBRA.CFG')
+        assert saved.startswith(b'VIBRA3 AC121234\n')
+        for path in ('/etc/hostname', '/etc/network.conf', '/etc/netlog.conf', '/etc/sshd.conf', '/etc/fstab', '/etc/passwd'):
+            assert f'file={path} bytes='.encode() in saved
         run_guest(work, disk, None, [
             ('config', 'hostname=second dns=10.0.2.2 network=dhcp'),
             ('ifconfig', '0.0.0.0'),

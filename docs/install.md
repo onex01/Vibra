@@ -41,12 +41,14 @@ multi-file rollback or automatic overwrite of another bootloader.
     config save /dst
     umount /dst
 
-The installer saves the hostname, IPv4 DNS server and selected network
-profile. Later changes stay in RAM until saved explicitly. Use config reload /dst to read from a
+The installer saves six effective text configuration files from /etc. They cover
+hostname, network and configured DNS, netlog, SSH, mounts and account metadata.
+See [configuration.md](configuration.md) for editing and apply commands. Later
+changes stay in RAM until saved explicitly. Use config reload /dst to read from a
 mounted FAT32 volume, including a read-only mount. Use config reset to return
 to the defaults in memory. The hostname is one ASCII label of 1–63 letters,
 digits or internal hyphens. The DNS address must be unicast. The shell prompt
-still reads vibra. The hostname command reads /cfg/hostname.
+still reads vibra. The hostname command reads /etc/hostname.
 
 ### Selecting IPv4 settings for boot
 
@@ -62,7 +64,8 @@ The selection lives in RAM. The install and config save commands persist it.
 The config apply command switches the running interface immediately. It is
 optional when preparing another machine. The dhcp command alone does not
 select a boot profile. Neither the lease nor its remaining time is saved.
-A DHCP acknowledgement replaces the current DNS server. If the server is
+A DHCP acknowledgement replaces the active DNS server. The configured DNS in
+/etc/network.conf remains unchanged and is the value saved for later static use. If the server is
 unreachable at boot, the shell remains usable with IPv4 unconfigured. Retry
 with dhcp. Lease renewal currently requires dhcp renew.
 
@@ -85,12 +88,16 @@ The generated Limine command line uses log=ram and config=XXXXXXXX (eight
 hex digits from the FAT32 volume ID). With no config argument no disk is
 scanned for settings. At boot a read-only probe requires a unique matching
 registered FAT32 volume. Missing, ambiguous or invalid settings leave the
-RAM defaults in place. A canonical record contains a version, volume ID,
-hostname, DNS server and CRC32. VIBRA1 is retained for the default profile.
-VIBRA2 includes a DHCP or static profile. Records are limited to 192 bytes.
-A CRC detects
-corruption but provides no authentication. Saving refuses invalid or foreign
-records. Neither a writable mount nor disk logging is enabled by loading it.
+RAM defaults in place. A VIBRA3 record contains a version, volume ID, six bounded text files and CRC32.
+The files are /etc/hostname, /etc/network.conf, /etc/netlog.conf, /etc/sshd.conf,
+/etc/fstab and /etc/passwd. Each file is limited to 4096 bytes and the record
+to 32768 bytes. Private SSH seeds and public key files are excluded. Legacy
+VIBRA1 and VIBRA2 records remain readable. CRC detects corruption and provides
+no authentication. Hostname and network text are normalized during saving.
+The other four files retain their exact bytes. Restoring configuration never
+starts SSH or netlog and never applies fstab. Account metadata is applied after
+initializing the existing users. Local authentication remains a demonstration.
+Saving refuses invalid or foreign records. Neither a writable mount nor disk logging is enabled by loading it.
 
 Run make install-test with sfdisk, mtools and dosfstools to exercise an
 existing FAT32 ESP on a disposable GPT disk in QEMU. The test checks file

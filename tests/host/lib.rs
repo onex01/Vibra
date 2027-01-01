@@ -21,6 +21,8 @@ mod cp;
 mod deadline;
 #[path = "../../kernel/src/fs/mod.rs"]
 pub mod fs;
+#[path = "../../kernel/src/users/mod.rs"]
+pub mod users;
 #[path = "../log_policy.rs"]
 mod log_policy;
 #[path = "../../kernel/src/commands/ls.rs"]

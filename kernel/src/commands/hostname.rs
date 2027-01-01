@@ -6,16 +6,9 @@ use alloc::format;
 pub fn run(args: &[&str], console: &mut Console) -> CmdResult {
     if args.is_empty() {
         // Показать текущее имя хоста
-        match fs::read_file("/cfg/hostname") {
-            Ok(data) => {
-                if let Ok(s) = core::str::from_utf8(&data) {
-                    console.print(s.trim_end());
-                    console.put_char('\n');
-                }
-            }
-            Err(_) => {
-                console.print("vibra\n");
-            }
+        match fs::settings::read_hostname() {
+            Ok(host) => { console.print(&host); console.put_char('\n'); }
+            Err(error) => console.print(&format!("hostname failed {error}\n")),
         }
     } else {
         // Установить новое имя хоста
@@ -24,7 +17,7 @@ pub fn run(args: &[&str], console: &mut Console) -> CmdResult {
             console.print("hostname: expected one ASCII label of 1-63 letters, digits or internal hyphens\n");
             return CmdResult::Ok;
         }
-        match fs::write_file("/cfg/hostname", new_hostname.as_bytes()) {
+        match fs::write_file(fs::settings::HOST_PATH, format!("{new_hostname}\n").as_bytes()) {
             Ok(()) => {
                 console.print_colored("Hostname set to: ", COLOR_GREEN);
                 console.print(new_hostname);
