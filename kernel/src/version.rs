@@ -3,7 +3,7 @@
 /// Правила обновления приведены в AGENTS.md и docs/release.md.
 
 /// Версия ядра
-pub const KERNEL_VERSION: &str = "0.2.1";
+pub const KERNEL_VERSION: &str = "0.2.2";
 
 /// Кодовое название ядра
 pub const KERNEL_CODENAME: &str = "Filesystem Integration Dev";

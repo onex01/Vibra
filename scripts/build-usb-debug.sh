@@ -2,8 +2,8 @@
 # build-usb-debug.sh — загрузочная флешка с отдельными разделами для ядра и лога.
 #
 # Раскладка (GPT, UEFI):
-#   1. VIBRA-ESP  — FAT32: Limine (BOOTX64.EFI) + limine.conf
-#   2. VIBRA      — FAT32: kernel.elf (Limine грузит его как boot(2):/kernel.elf)
+#   1. VIBRA-ESP  — FAT32: Limine + limine.conf + kernel.elf (boot():)
+#   2. VIBRA      — FAT32: дополнительная копия kernel.elf
 #   3. VIBRALOG   — FAT32: пустой /VIBRA.LOG (ядро допишет)
 #
 # Ядро ищет раздел по метке тома (BPB 0x47), а не по номеру: метка VIBRALOG
@@ -86,11 +86,8 @@ printf 'label: gpt\nunit: sectors\nfirst-lba: %s\n\nstart=%s, size=%s, type=U, n
     | sfdisk --wipe always "$image_tmp" >/dev/null
 
 echo "==> Building EFI System Partition (Limine)"
-dd if=/dev/zero of="$esp_image" bs=512 count="$esp_sectors" status=none
-mkfs.fat -F 32 -n VIBRA-ESP "$esp_image" >/dev/null
-mmd -i "$esp_image" ::/EFI ::/EFI/BOOT ::/limine
-mcopy -o -i "$esp_image" "$limine_dir/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
-mcopy -o -i "$esp_image" "$repo_root/limine-debug.conf" ::/limine/limine.conf
+KERNEL_ELF="$kernel" LIMINE_DIR="$limine_dir" \
+    bash "$repo_root/scripts/build-debug-esp.sh" "$esp_image" "$esp_mb"
 dd if="$esp_image" of="$image_tmp" bs=512 seek="$esp_start" conv=notrunc status=none
 
 echo "==> Building VIBRA partition (kernel)"

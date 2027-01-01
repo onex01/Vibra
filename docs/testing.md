@@ -24,7 +24,7 @@ make host-test
 
 | Команда | Что проверяет | Обязательные пакеты |
 |---|---|---|
-| `make check` | два варианта dev с бюджетом предупреждений, release без COM1, таблица команд, версии и хостовые тесты | rustup/nightly, python3 ≥ 3.11 |
+| `make check` | два варианта dev с бюджетом предупреждений, release без COM1, таблица команд, версии, хостовые тесты и проверки сборщика debug ESP и содержимого образов | rustup/nightly, python3 ≥ 3.11, mtools, dosfstools, sfdisk, xorriso |
 | `make version-check` | совпадение версии в Rust, Cargo.toml и Cargo.lock | python3 ≥ 3.11 |
 | `make task-version-check` | совпадение версии и её рост относительно `VERSION_BASE` (по умолчанию HEAD) | python3 ≥ 3.11, git |
 | `make host-test` | хостовые регрессии без загрузки QEMU и без образов | cargo, rustc |
@@ -61,7 +61,7 @@ make host-test
 | `make fs-test` | FAT32/ext2/ext4/NTFS read-only и MBR-раздел | qemu, mtools, e2fsprogs, ntfs-3g, util-linux |
 | `make vktst-test` | `vktst run all`, `free`, `top -b`, `tree` из `/proc` | qemu, mtools |
 | `make debug-image-test` | три раздела USB debug-образа и запись `/VIBRA.LOG` | qemu, mtools, util-linux |
-| `make iso-debug-test` | debug ISO на USB: разделы и запись лога | qemu, mtools, util-linux, xorriso |
+| `make iso-debug-test` | разделы и запись лога debug ISO, загрузка через xHCI USB из отдельного ESP без VIBRA/ISO9660 и полного образа, shell и продолжающиеся heartbeat после приглашения | qemu, python3, mtools, dosfstools, util-linux, xorriso |
 | `make keyboard-test` | PS/2 и USB HID через monitor `sendkey` | qemu, python3 |
 | `make ps2-mount-test` | `version` → `mount` без аргументов → PS/2-команда; отдельно проверяет приглашение после `mount` и ввод при масках IRQ1/IRQ12 и AUX-байте в i8042 | qemu, python3 |
 | `make uhci-test` | USB-клавиатура на UHCI (как на чипсетах Intel/AMD) | qemu |
@@ -72,6 +72,26 @@ make host-test
 каталога может остаться неподключённый кластер.
 | `make iso-smoke` | загрузка гибридного ISO в UEFI и BIOS | qemu, xorriso, OVMF, SeaBIOS |
 | `BOOT_ITERATIONS=10 python3 scripts/qemu-boot-matrix.py` | повторяемость загрузки | qemu, python3 |
+
+`make check` запускает `scripts/test-debug-boot-image.py` без QEMU.
+Одноразовые FAT32/GPT/ISO-фикстуры требуют `mtools`, `dosfstools`,
+`sfdisk` из util-linux и `xorriso`. Проверяются копирование файлов
+в ESP, побайтовое чтение обратно, отказ неверному размеру и отсутствующим
+входным файлам, сохранение предыдущего образа при нехватке места,
+отклонение симлинка и запрет замены входного файла. Проверка готового
+образа отклоняет отсутствующие и несовпадающие ядро, конфигурацию
+и EFI-загрузчик, дублирующую метку VIBRA и усечённую разметку.
+
+`make iso-debug-test` дополнительно вызывает
+`scripts/qemu-debug-boot-test.py` для образа с serial. Сначала точный
+FAT32 ESP помещается в отдельный GPT без VIBRA и ISO9660, затем
+загружается копия полного образа. Оба варианта подключаются через
+`qemu-xhci` и `usb-storage`. После появления shell проверяются
+дополнительные heartbeat в debugcon, исходный артефакт сохраняется
+неизменным. Таймаут задаётся через `DEBUG_BOOT_TIMEOUT`. Этот сценарий
+проверяет независимость загрузки от второго тома и продолжение работы
+ядра в QEMU. Совместимость с физической прошивкой требует отдельной
+проверки. Обязательный набор команд из `AGENTS.md` сохраняется.
 
 Хостовые тесты подключают тот же `ahci_protocol.rs`, который использует
 драйвер, и моделируют поздний DMA по адресу bounce-буфера. Это проверка

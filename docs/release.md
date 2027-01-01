@@ -94,17 +94,40 @@ SOURCE_DATE_EPOCH=1793491200 make iso-release
 `build/vibra.iso`, `build/vibra-debug.iso`, `build/vibra-uefi.img`,
 `build/vibra-usb.img`, `build/vibra-usb-debug.img`.
 
-## Debug-образ: три раздела
+## Debug-образ с тремя разделами
 
-`make usb-debug` создаёт GPT-образ:
+`make usb-debug` создаёт GPT-образ с тремя томами.
 
-1. `VIBRA-ESP` — FAT32, `EFI/BOOT/BOOTX64.EFI` + `limine/limine.conf`;
-2. `VIBRA` — FAT32, `kernel.elf`; Limine грузит его как
-   `fslabel(VIBRA):/kernel.elf`;
+1. `VIBRA-ESP` — FAT32 с `EFI/BOOT/BOOTX64.EFI`,
+   `limine/limine.conf` и `kernel.elf`.
+2. `VIBRA` — FAT32 с дополнительной копией ядра и конфигурации.
 3. `VIBRALOG` — FAT32 с пустым `/VIBRA.LOG`.
 
-`make iso-debug` добавляет к ISO те же `VIBRA` и `VIBRALOG` через
-`xorriso -append_partition`. На CD/DVD запись невозможна. В debug-образах
+UEFI загружает ядро из самодостаточного ESP через `boot():/kernel.elf`.
+`scripts/build-debug-esp.sh` создаёт FAT32 ESP и проверяет чтением обратно
+все три файла перед публикацией. Размер по умолчанию равен 64 МиБ,
+для ISO он задаётся `DEBUG_ESP_MB`, для USB — `USB_DEBUG_ESP_MB`.
+Уменьшение допускается до 33 МиБ, если загрузчик, конфигурация и ядро
+помещаются в файловую систему.
+
+`make iso-debug` использует этот ESP как EFI El Torito image и добавляет
+`VIBRA` и `VIBRALOG` через `xorriso -append_partition`. Копии ядра
+и конфигурации в ISO9660 сохранены для BIOS/CD. После изменения схемы
+нужно пересобрать ISO и заново записать тестовую флешку.
+
+Сборщики запускают `scripts/check-debug-boot-image.py`, который сверяет
+содержимое ESP, VIBRA и копии ISO9660 с выбранными ядром и конфигурацией.
+`make iso-debug-test` включает `scripts/qemu-debug-boot-test.py`, который
+проверяет загрузку через xHCI USB из отдельного ESP без VIBRA и ISO9660,
+затем из полного образа. Тест использует serial и сохраняет исходный
+артефакт неизменным.
+
+На фото T450 Limine не открыл `fslabel(VIBRA):/kernel.elf` до запуска
+ядра. Этот путь существовал до последних изменений версии. Точная причина
+отказа прошивки или конкретного записанного образа пока не установлена.
+Проверки QEMU не заменяют аппаратный прогон новой схемы.
+
+На CD/DVD запись невозможна. В debug-образах
 `log=vibralog` разрешает запись на единственный подходящий доступный для
 записи том `VIBRALOG`, в том числе на отдельном накопителе.
 

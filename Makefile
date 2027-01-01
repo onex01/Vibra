@@ -252,6 +252,7 @@ check: version-check
 	@python3 scripts/test-prepare-ssh-keys.py
 	@python3 scripts/test-netlog-tools.py
 	@python3 -B scripts/test-version.py
+	@python3 -B scripts/test-debug-boot-image.py
 
 .PHONY: version-check task-version-check
 version-check:
@@ -526,6 +527,7 @@ uefi-usb:
 # Минимальный FAT32 — 33 МиБ; держим запас, но не раздуваем ISO.
 LOG_PARTITION_MB ?= 48
 KERNEL_PARTITION_MB ?= 40
+DEBUG_ESP_MB ?= 64
 USB_DEBUG_SIZE_MB ?= 256
 USB_DEBUG_ESP_MB ?= 64
 USB_DEBUG_KERNEL_MB ?= 64
@@ -546,11 +548,12 @@ boot-log-readonly-test: build
 usb-storage-test: build
 	@QEMU="$(QEMU)" bash scripts/qemu-usb-storage-test.sh
 
-# GPT-образ флешки: ESP (VIBRA-ESP) + раздел для лога (VIBRALOG).
+# GPT-образ флешки: загрузочная ESP + VIBRA + VIBRALOG.
 usb-debug: boot-log-kernel
 	@USB_DEBUG_SIZE_MB="$(USB_DEBUG_SIZE_MB)" USB_DEBUG_ESP_MB="$(USB_DEBUG_ESP_MB)" \
 		USB_DEBUG_KERNEL_MB="$(USB_DEBUG_KERNEL_MB)" \
 		KERNEL_ELF="$(KERNEL_ELF)" USB_DEBUG_IMAGE="$(USB_DEBUG_IMG)" bash scripts/build-usb-debug.sh
+	@python3 scripts/check-debug-boot-image.py "$(USB_DEBUG_IMG)" "$(KERNEL_ELF)" limine-debug.conf
 	@ln -sf $(notdir $(USB_DEBUG_IMG)) $(BUILD_DIR)/vibra-usb-debug.img
 
 # Создаёт установочный UEFI USB image как файл; никакие физические диски не пишет.
@@ -587,7 +590,10 @@ iso-debug: boot-log-kernel
 	@cp limine-debug.conf $(BUILD_DIR)/iso_debug_root/limine/limine.conf
 	@cp $(LIMINE_DIR)/BOOTX64.EFI $(BUILD_DIR)/iso_debug_root/EFI/BOOT/
 	@cp $(LIMINE_DIR)/limine-bios-cd.bin $(BUILD_DIR)/iso_debug_root/limine/
-	@cp $(LIMINE_DIR)/limine-uefi-cd.bin $(BUILD_DIR)/iso_debug_root/limine/
+# The El Torito EFI image is also the USB-visible ESP. Keep a complete boot
+# payload there so firmware does not need to expose a second FAT volume.
+	@KERNEL_ELF="$(KERNEL_ELF)" LIMINE_DIR="$(LIMINE_DIR)" \
+		bash scripts/build-debug-esp.sh $(BUILD_DIR)/iso_debug_root/limine/limine-uefi-cd.bin "$(DEBUG_ESP_MB)"
 # Без limine-bios.sys BIOS-ветка El Torito не находит stage2 — образ грузится
 # только через UEFI. Файл должен лежать внутри ISO рядом с limine-bios-cd.bin.
 	@cp $(LIMINE_DIR)/limine-bios.sys $(BUILD_DIR)/iso_debug_root/limine/
@@ -596,6 +602,8 @@ iso-debug: boot-log-kernel
 	@mkfs.fat -F 32 -n VIBRA $(BUILD_DIR)/kernel-partition.img >/dev/null
 	@mcopy -i $(BUILD_DIR)/kernel-partition.img $(KERNEL_ELF) ::/kernel.elf
 	@mcopy -i $(BUILD_DIR)/kernel-partition.img limine-debug.conf ::/limine.conf
+# Keep xorriso's automatic EFI load size (0 beyond 65535 sectors). Forcing
+# four sectors would truncate the El Torito partition view used by OVMF.
 	@LOG_IMG=$$(bash scripts/build-log-partition.sh "$(LOG_PARTITION_MB)" "$(BUILD_DIR)/log-partition.img"); \
 	xorriso -as mkisofs \
 		-b limine/limine-bios-cd.bin -no-emul-boot -boot-load-size 4 -boot-info-table \
@@ -604,6 +612,7 @@ iso-debug: boot-log-kernel
 		-append_partition 2 0x0c "$(BUILD_DIR)/kernel-partition.img" \
 		-append_partition 3 0x0c "$$LOG_IMG" \
 		-o $(DEBUG_ISO_IMAGE) $(BUILD_DIR)/iso_debug_root
+	@python3 scripts/check-debug-boot-image.py "$(DEBUG_ISO_IMAGE)" "$(KERNEL_ELF)" limine-debug.conf
 # Гибридный MBR (limine bios-install) здесь не ставим: у образа GPT
 # (EFI-раздел + добавленный VIBRALOG), и limine требует отдельный BIOS boot
 # partition. Для загрузки с CD достаточно El Torito (`-b limine-bios-cd.bin`
@@ -651,6 +660,7 @@ debug-variants: iso-debug usb-debug iso-debug-noserial usb-debug-noserial
 
 iso-debug-test: iso-debug
 	@bash scripts/qemu-debug-image-test.sh "$(DEBUG_ISO_IMAGE)"
+	@QEMU="$(QEMU)" python3 scripts/qemu-debug-boot-test.py "$(DEBUG_ISO_IMAGE)"
 
 # Прочитать лог с образа/флешки без монтирования: make read-boot-log LOG_DEVICE=/dev/sdX
 read-boot-log:
