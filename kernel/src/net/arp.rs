@@ -56,7 +56,7 @@ pub fn add_entry(ip: [u8; 4], mac: [u8; 6]) {
     table.push(ArpEntry { ip, mac, updated: crate::timer::uptime_ms() });
 }
 
-fn cached(ip: [u8; 4]) -> Option<[u8; 6]> {
+pub(super) fn cached(ip: [u8; 4]) -> Option<[u8; 6]> {
     let mut table = ARP_TABLE.lock();
     expire(&mut table);
     table.iter().find(|entry| entry.ip == ip).map(|entry| entry.mac)

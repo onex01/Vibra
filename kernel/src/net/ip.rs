@@ -73,6 +73,15 @@ pub fn send_ip(dst_ip: [u8; 4], protocol: u8, payload: &[u8]) -> bool {
 }
 
 pub(super) fn send_from(src_ip: [u8; 4], dst_ip: [u8; 4], protocol: u8, payload: &[u8]) -> bool {
+    send_from_mode(src_ip, dst_ip, protocol, payload, true)
+}
+
+/// Submit one ARP request on a cache miss and return, without polling or waiting.
+pub(super) fn send_from_nonblocking(src_ip: [u8; 4], dst_ip: [u8; 4], protocol: u8, payload: &[u8]) -> bool {
+    send_from_mode(src_ip, dst_ip, protocol, payload, false)
+}
+
+fn send_from_mode(src_ip: [u8; 4], dst_ip: [u8; 4], protocol: u8, payload: &[u8], wait: bool) -> bool {
     if payload.len() > 1480 { return false; }
     let total_len = 20 + payload.len();
 
@@ -107,10 +116,19 @@ pub(super) fn send_from(src_ip: [u8; 4], dst_ip: [u8; 4], protocol: u8, payload:
     };
 
     if dst_ip == [255; 4] { return super::send_ethernet([255; 6], 0x0800, &packet); }
-    let mac = match super::arp::resolve(target_ip, super::get_local_mac(), src_ip) {
+    if !wait && target_ip == [0; 4] { return false; }
+    let resolved = if wait {
+        super::arp::resolve(target_ip, super::get_local_mac(), src_ip)
+    } else {
+        super::arp::cached(target_ip).or_else(|| {
+            super::arp::send_arp_request(target_ip, super::get_local_mac(), src_ip);
+            None
+        })
+    };
+    let mac = match resolved {
         Some(m) => m,
         None => {
-            println!("[IP] Не удалось разрешить MAC для {}", ip_to_str(target_ip));
+            if wait { println!("[IP] Не удалось разрешить MAC для {}", ip_to_str(target_ip)); }
             return false;
         }
     };

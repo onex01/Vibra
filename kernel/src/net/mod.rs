@@ -9,6 +9,7 @@ pub mod dns;
 pub mod tcp;
 pub mod tcp_server;
 pub mod ssh;
+pub mod netlog;
 pub mod http;
 pub mod icmp;
 

@@ -29,7 +29,9 @@ mod net {
         FRAME.with(|f| *f.borrow_mut() = data.to_vec());
         true
     }
+    std::thread_local! { pub static RX_POLLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
     pub fn poll_recv() {
+        RX_POLLS.with(|p| p.set(p.get()+1));
         arp::add_entry(get_gateway(), [2,1,2,3,4,5]);
     }
     pub mod icmp {
@@ -122,4 +124,24 @@ fn udp_ipv4_roundtrip_validates_checksum_options_fragments_and_queue() {
     assert_eq!(std::iter::from_fn(|| rx.recv()).count(), 8);
     drop(rx);
     assert!(Socket::bind(50002).is_ok());
+}
+
+#[test]
+fn nonblocking_udp_arp_miss_returns_without_polling_and_retries_from_cache() {
+    let _guard = ARP_TEST.lock().unwrap();
+    let target = [10,0,2,77];
+    net::arp::ARP_TABLE.lock().retain(|e| e.ip != target);
+    net::RX_POLLS.with(|p| p.set(0));
+    let socket = net::udp::Socket::bind(50009).unwrap();
+    assert_eq!(socket.send_to_nonblocking(target,5514,b"log"), Err(net::udp::Error::NoRoute));
+    assert_eq!(net::RX_POLLS.with(|p| p.get()),0);
+    net::FRAME.with(|f| assert_eq!(f.borrow().len(),28));
+    net::arp::add_entry(target,[2,7,7,7,7,7]);
+    socket.send_to_nonblocking(target,5514,b"log").unwrap();
+    net::FRAME.with(|f| {
+        let f=f.borrow(); assert_eq!(f[9],17); assert_eq!(&f[16..20], &target);
+        assert_eq!(ip::internet_checksum(&f[..20]),0);
+        assert_eq!(&f[28..],b"log");
+    });
+    assert_eq!(net::RX_POLLS.with(|p| p.get()),0);
 }

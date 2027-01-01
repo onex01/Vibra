@@ -42,6 +42,7 @@ pub mod kill;
 pub mod run;
 pub mod history;
 pub mod net;
+pub mod netlog;
 pub mod vktst;
 pub mod umount;
 pub mod sync;
@@ -70,7 +71,7 @@ pub struct Command {
 }
 
 pub const COMMANDS: &[Command] = &[
-    Command { name: "sshd", help: "serve authenticated SSH diagnostic commands", func: net::sshd },
+    Command { name: "netlog", help: "export retained logs over UDP", func: netlog::run },
     Command { name: "vktst",   help: "Vibra Kernel Tests (interactive)", func: vktst::run },
     Command { name: "help",    help: "show this help",             func: help::run },
     Command { name: "version", help: "show OS/kernel version",     func: version::run },
@@ -120,6 +121,7 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "udpecho", help: "Verify a UDP echo reply", func: net::udpecho },
     Command { name: "ifconfig", help: "show Ethernet, up enables Intel PCIe",    func: net::ifconfig },
     Command { name: "wifi",    help: "show supported Wi-Fi adapter status", func: net::wifi },
+    Command { name: "sshd", help: "serve authenticated SSH diagnostic commands", func: net::sshd },
     Command { name: "run",     help: "run Vibra Script (.vs) file or -e code", func: run::run },
     Command { name: "beep",    help: "PC speaker: beep <hz> [ms]",  func: beep::run },
     Command { name: "kill",    help: "terminate process by PID",    func: kill::run },

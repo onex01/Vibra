@@ -73,7 +73,7 @@ virtual device driver.
 
 The acceptance target exercises forced legacy-only DHCP acquire and renew,
 ICMP, truncated and complete HTTP downloads, actual OpenSSH authentication,
-modern-only refusal with a responsive console.
+concurrent UDP logging, and modern-only refusal with a responsive console.
 
     make virtio-net-test
 

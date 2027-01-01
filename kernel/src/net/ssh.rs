@@ -234,6 +234,7 @@ pub fn run(host_seed_path: &str, authorized_key_path: &str, port: u16, mut repor
     let mut last_report = None;
     while !crate::poll_cancel() {
         super::poll_recv_once();
+        super::netlog::poll();
         tcp_server::poll();
         if !tcp_server::is_connected() {
             session = None;

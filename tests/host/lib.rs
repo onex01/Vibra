@@ -25,7 +25,7 @@ mod log_policy;
 mod ls;
 mod ls_metadata;
 pub mod memdisk;
-mod net { pub mod profile { include!("../../kernel/src/net/profile.rs"); } }
+mod net { pub fn poll_recv_once() {} pub mod netlog { pub fn poll() {} } pub mod profile { include!("../../kernel/src/net/profile.rs"); } }
 #[path = "../mount_args.rs"]
 mod mount_args;
 #[path = "../../kernel/src/commands/mv.rs"]

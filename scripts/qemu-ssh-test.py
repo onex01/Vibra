@@ -46,8 +46,12 @@ def host_seed(private):
 
 
 def verify(nic, entropy=True):
-    with tempfile.TemporaryDirectory(prefix='vibra-ssh-') as tmp:
+    with tempfile.TemporaryDirectory(prefix='vibra-ssh-') as tmp, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as log_peer:
         temp = Path(tmp)
+        log_peer.bind(('127.0.0.1', 0))
+        log_peer.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
+        log_peer.settimeout(0.2)
+        log_port = log_peer.getsockname()[1]
         for name in ('host', 'client', 'other'):
             subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '',
                             '-f', str(temp / name)], check=True)
@@ -155,8 +159,24 @@ def verify(nic, entropy=True):
                     refused('sshd /keys/bad31.seed /keys/client.pub', b'InvalidHostKey')
                     refused('sshd /keys/bad33.seed /keys/client.pub', b'InvalidHostKey')
                     refused('sshd /keys/host.seed /keys/invalid.pub', b'InvalidAuthorizedKey')
+                    wait_for(b'Network log enabled, retained', send(f'netlog on 10.0.2.2 {log_port}'))
                     wait_for(b'SSH listening', send('sshd /keys/host.seed /keys/client.pub'))
                     assert b'Vibra' in ssh('version').stdout
+                    # Both streams must reach the host while SSH owns the foreground.
+                    log_streams = {b'boot': bytearray(), b'shell': bytearray()}
+                    deadline = time.monotonic() + 15
+                    while time.monotonic() < deadline:
+                        try:
+                            datagram = log_peer.recv(2048)
+                        except socket.timeout:
+                            continue
+                        fields = dict(field.split(b'=', 1) for field in datagram.split()[7:])
+                        log_streams[fields[b'stream']].extend(bytes.fromhex(fields[b'hex'].decode()))
+                        if b'[BOOT]' in log_streams[b'boot'] and b'SSH listening' in log_streams[b'shell']:
+                            break
+                    assert b'[BOOT]' in log_streams[b'boot'], 'boot log export stalled during SSH'
+                    assert b'SSH listening' in log_streams[b'shell'], 'live shell log export stalled during SSH'
+
                     denied = ssh('version', key='other', success=False)
                     assert b'Permission denied' in denied.stderr, denied.stderr
                     wrong_user = ssh('version', user='root', success=False)

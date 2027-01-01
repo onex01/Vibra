@@ -409,6 +409,7 @@ pub fn shell_loop(mut bc: BootConsole) -> ! {
     loop {
         // Опрос сетевых пакетов
         crate::net::poll_recv_once();
+        crate::net::netlog::poll();
 
         let current_dir = fs::get_current_dir();
         let mut prompt_buf = [0u8; 128];

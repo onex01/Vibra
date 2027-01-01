@@ -250,6 +250,7 @@ check:
 	@$(MAKE) build-script-test
 	@$(MAKE) host-test
 	@python3 scripts/test-prepare-ssh-keys.py
+	@python3 scripts/test-netlog-tools.py
 
 # Локальная сборка релиза: все образы текущей версии, контрольные суммы,
 # манифест и текст описания релиза — в `dist/`. То же самое делает
@@ -667,6 +668,16 @@ http-test:
 	@$(MAKE) kernel RELEASE=1 SERIAL_DEBUG=1
 	@QEMU="$(QEMU)" python3 scripts/qemu-http-test.py
 
+.PHONY: ssh-test
+ssh-test:
+	@$(MAKE) kernel RELEASE=1 SERIAL_DEBUG=1
+	@QEMU="$(QEMU)" python3 scripts/qemu-ssh-test.py
+
+.PHONY: ssh-noserial-test
+ssh-noserial-test:
+	@$(MAKE) kernel RELEASE=1 SERIAL_DEBUG=0
+	@QEMU="$(QEMU)" python3 scripts/qemu-ssh-noserial-test.py
+
 # Diagnostic UEFI stick with RAM logging and a known, unaligned test file.
 FIELD_IMG ?= $(BUILD_DIR)/vibra-field-$(shell git rev-parse --short HEAD).img
 .PHONY: field-image field-test
@@ -678,15 +689,10 @@ field-image:
 field-test:
 	@QEMU="$(QEMU)" python3 scripts/qemu-field-test.py "$(FIELD_IMG)"
 
-.PHONY: ssh-test
-ssh-test:
+.PHONY: netlog-test
+netlog-test:
 	@$(MAKE) kernel RELEASE=1 SERIAL_DEBUG=1
-	@QEMU="$(QEMU)" python3 scripts/qemu-ssh-test.py
-
-.PHONY: ssh-noserial-test
-ssh-noserial-test:
-	@$(MAKE) kernel RELEASE=1 SERIAL_DEBUG=0
-	@QEMU="$(QEMU)" python3 scripts/qemu-ssh-noserial-test.py
+	@QEMU="$(QEMU)" python3 scripts/qemu-netlog-test.py
 
 .PHONY: virtio-net-test
 virtio-net-test:

@@ -43,3 +43,7 @@ path = "../ssh_keys.rs"
 [[test]]
 name = "virtio_net"
 path = "../virtio_net.rs"
+
+[[test]]
+name = "netlog"
+path = "../netlog.rs"
