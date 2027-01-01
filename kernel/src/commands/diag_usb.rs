@@ -327,7 +327,28 @@ pub fn diag_usb(console: &mut Console) {
         console.print(&format!("    connection {}: {}{}\n", disk.connection,
             name.as_deref().unwrap_or("not registered"), info.map_or_else(alloc::string::String::new,
                 |d| format!(" (port{}, {:04x}:{:04x})", d.port, d.vendor, d.product))));
+        let failure = crate::fs::get_disk_manager().lock().usb_probe_failure(disk.connection);
+        if let Some(failure) = failure {
+            console.print_colored(&format!(
+                "    last registration failure: {} ({:?})\n", failure.stage, failure.error,
+            ), COLOR_RED);
+        }
         console.print(&format!("    last SYNCHRONIZE CACHE: {}\n", disk.flush_status()));
+    }
+
+    // Failed probes may invalidate DiskInfo. Keep their explanation visible
+    // even when the live SCSI inventory no longer contains the connection.
+    let failures = crate::fs::get_disk_manager().lock().usb_probe_failures().to_vec();
+    if failures.iter().any(|(connection, _)| !disks.iter().any(|disk| disk.connection == *connection)) {
+        console.print_colored("[retained USB registration failure history]\n", COLOR_YELLOW);
+        console.print("  entries may refer to disconnected devices\n");
+    }
+    for (connection, failure) in failures {
+        if disks.iter().any(|disk| disk.connection == connection) { continue; }
+        console.print_colored(&format!(
+            "  connection {}: no live SCSI disk\n    last registration failure: {} ({:?})\n",
+            connection, failure.stage, failure.error,
+        ), COLOR_RED);
     }
 
     console.print_colored("[boot log sink]\n", COLOR_YELLOW);

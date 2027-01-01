@@ -1,7 +1,7 @@
 //! Single polling Intel Ethernet queue. Only 82540EM is reset at boot.
 //! PCIe/PCH handoff is explicit and leaves firmware PHY/NVM state intact.
 use super::{
-    intel_lan::{self, State, LEGACY, PCH, PCIE},
+    intel_lan::{self, pch_reuse, State, LEGACY, PCH, PCIE},
     pci::{self, PciDevice},
 };
 use crate::memory::{dma::DmaBuffer, paging};
@@ -75,6 +75,32 @@ impl Registers {
     }
 }
 
+struct PchIo {
+    regs: Registers,
+    deadline: crate::timer::Deadline,
+}
+
+impl pch_reuse::Io for PchIo {
+    fn read(&mut self, offset: u64) -> u32 {
+        self.regs.read(offset)
+    }
+
+    fn write(&mut self, offset: u64, value: u32) {
+        self.regs.write(offset, value);
+    }
+
+    fn wait(&mut self) -> Result<(), &'static str> {
+        if crate::poll_cancel() {
+            return Err("I218-V handoff cancelled");
+        }
+        if self.deadline.expired() {
+            return Err("PCIe master drain timeout");
+        }
+        core::hint::spin_loop();
+        Ok(())
+    }
+}
+
 // Both legacy descriptor formats place DD at byte 12. TX requests a
 // write-back for every frame. TDH alone is not a DMA completion signal.
 #[repr(C)]
@@ -131,6 +157,7 @@ struct Controller {
     rx: Ring,
     tx: Ring,
     discarding: bool,
+    rx_includes_fcs: bool,
     dropped: u64,
     busy: u64,
     ready: bool,
@@ -188,6 +215,8 @@ fn start(d: PciDevice) -> Result<[u8; 6], &'static str> {
                     return Err("reset timeout");
                 }
             }
+        } else if d.device_id == PCH {
+            r.state(PCH).check_pch_reuse()?;
         } else {
             r.state(d.device_id).check()?;
         }
@@ -201,6 +230,7 @@ fn start(d: PciDevice) -> Result<[u8; 6], &'static str> {
             rx,
             tx,
             discarding: false,
+            rx_includes_fcs: false,
             dropped: 0,
             busy: 0,
             ready: false,
@@ -213,7 +243,22 @@ fn start(d: PciDevice) -> Result<[u8; 6], &'static str> {
             return Err(e);
         }
     };
-    if d.device_id != LEGACY {
+    let mut pch_io = PchIo {
+        regs: r,
+        deadline: crate::timer::deadline_ms(100),
+    };
+    let reuse = if d.device_id == PCH {
+        match pch_reuse::prepare(&mut pch_io) {
+            Ok(plan) => Some(plan),
+            Err(error) => {
+                set_command(command);
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
+    if d.device_id == PCIE {
         // Drain outstanding firmware requests before replacing queue addresses.
         let ctrl = r.read(CTRL);
         r.write(CTRL, ctrl | GIO_DISABLE);
@@ -229,7 +274,7 @@ fn start(d: PciDevice) -> Result<[u8; 6], &'static str> {
     let mac = port.mac;
     // No fallible allocation or early return after exposing the rings.
     r.write(IMC, u32::MAX);
-    if d.device_id != LEGACY {
+    if d.device_id == PCIE {
         r.write(CTRL_EXT, r.read(CTRL_EXT) | DRV_LOAD);
         r.write(MRQC, 0);
         r.write(RFCTL, r.read(RFCTL) & !(1 << 15)); // 16-byte legacy RX
@@ -241,16 +286,23 @@ fn start(d: PciDevice) -> Result<[u8; 6], &'static str> {
     fence(Ordering::Release);
     port.rx.publish(r, RX);
     port.tx.publish(r, TX);
-    r.write(TIPG, 8 | (8 << 10) | (6 << 20));
-    r.write(CTRL, (r.read(CTRL) & !GIO_DISABLE) | SLU);
-    set_command(command | 6);
-    r.write(TCTL, 2 | 8 | (15 << 4) | (64 << 12) | (1 << 24));
-    r.write(RCTL, 2 | (1 << 15) | (1 << 26)); // enable, broadcasts, strip FCS
+    if let Some(plan) = reuse {
+        port.rx_includes_fcs = plan.rx_includes_fcs;
+        set_command(command | 6);
+        // Both initialized DMA rings are now visible. Any failure from this
+        // point retains them in PORT until reboot, including failed enable.
+        plan.enable_after_publish(&mut pch_io);
+    } else {
+        r.write(TIPG, 8 | (8 << 10) | (6 << 20));
+        r.write(CTRL, (r.read(CTRL) & !GIO_DISABLE) | SLU);
+        set_command(command | 6);
+        r.write(TCTL, 2 | 8 | (15 << 4) | (64 << 12) | (1 << 24));
+        r.write(RCTL, 2 | (1 << 15) | (1 << 26)); // enable, broadcasts, strip FCS
+    }
     r.write(RX + TAIL, COUNT as u32 - 1);
-    let ready = pci_command(d) & 6 == 6
-        && r.read(STATUS) != u32::MAX
-        && r.read(RCTL) & 2 != 0
-        && r.read(TCTL) & 2 != 0;
+    let ready = intel_lan::host_ready(
+        pci_command(d), r.read(CTRL), r.read(STATUS), r.read(RCTL), r.read(TCTL),
+    );
     port.ready = ready;
     *PORT.lock() = Some(port);
     if !ready {
@@ -332,13 +384,12 @@ pub fn recv_packet(buf: &mut [u8]) -> Option<usize> {
                 return None;
             }
             fence(Ordering::Acquire);
-            let len = read_volatile(&raw const (*d).length) as usize;
+            let reported = read_volatile(&raw const (*d).length) as usize;
+            let frame_len = intel_lan::received_frame_len(reported, c.rx_includes_fcs, buf.len());
+            let len = frame_len.unwrap_or(0);
             let errors = read_volatile(&raw const (*d).errors);
-            let valid = !c.discarding
-                && status & 2 != 0
-                && errors & 0x97 == 0
-                && (14..=1514).contains(&len)
-                && len <= buf.len();
+            let valid =
+                !c.discarding && status & 2 != 0 && errors & 0x97 == 0 && frame_len.is_some();
             c.discarding = status & 2 == 0;
             if valid {
                 core::ptr::copy_nonoverlapping(
@@ -393,6 +444,24 @@ pub fn diagnostic(d: PciDevice) -> alloc::string::String {
         "  CTRL={:08x} EXT={:08x} FWSM={:08x} RCTL={:08x} TCTL={:08x}",
         state.ctrl, state.ext, state.fwsm, state.rx, state.tx
     );
+    if d.device_id == PCH {
+        let _ = writeln!(
+            out,
+            "  DRV_LOAD={} FW_VALID={} FW_MODE={} PHY_RESET_ALLOWED={}",
+            state.driver_loaded(),
+            state.firmware_valid(),
+            state.firmware_mode(),
+            state.phy_reset_allowed()
+        );
+        let _ = writeln!(
+            out,
+            "  queues RX0={} TX0={} RX1_LEN={} TX1_LEN={}",
+            state.rx & 2 != 0,
+            state.tx & 2 != 0,
+            state.rx1_len,
+            state.tx1_len
+        );
+    }
     let active = PORT
         .lock()
         .as_ref()
@@ -408,8 +477,12 @@ pub fn diagnostic(d: PciDevice) -> alloc::string::String {
             r.read(TX + TAIL)
         );
     } else if d.device_id != LEGACY {
-        let msg = state
-            .check()
+        let admission = if d.device_id == PCH {
+            state.check_pch_reuse()
+        } else {
+            state.check()
+        };
+        let msg = admission
             .and_then(|_| intel_lan::station(r.read(RAL), r.read(RAH)))
             .err()
             .unwrap_or("idle");

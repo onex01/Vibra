@@ -703,3 +703,9 @@ virtio-net-test:
 icmp-recv-test:
 	@$(MAKE) kernel RELEASE=1 SERIAL_DEBUG=1
 	@QEMU="$(QEMU)" python3 scripts/qemu-icmp-recv-test.py
+
+HYBRID_USB_ISO ?= $(BUILD_DIR)/vibra-debug-noserial.iso
+.PHONY: hybrid-usb-probe-test
+hybrid-usb-probe-test:
+	@$(MAKE) kernel RELEASE=1 SERIAL_DEBUG=1
+	@QEMU="$(QEMU)" python3 scripts/qemu-hybrid-usb-probe-test.py "$(HYBRID_USB_ISO)"

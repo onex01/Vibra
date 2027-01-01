@@ -100,3 +100,30 @@ mod drivers;
 
 #[path = "usb_host/shared_disk.rs"]
 mod fs;
+
+#[test]
+fn intel_routing_uses_available_masks_and_superspeed_before_usb2() {
+    drivers::pci::set_config(&[(0xd0, 0), (0xd4, 0x0003_07ff), (0xd8, 0), (0xdc, 0x3f)]);
+    assert_eq!(drivers::usb::xhci::enable_intel_port_routing(0, 0x14, 0),
+        Some((0, 0x0003_07ff, 0, 0x3f)));
+    assert_eq!(drivers::pci::writes(), vec![(0xd8, 0x3f), (0xd0, 0x0003_07ff)]);
+}
+
+#[test]
+fn intel_routing_missing_or_unreadable_masks_never_write() {
+    for masks in [(0, 0), (u32::MAX, 0xf), (0x7ff, u32::MAX), (u32::MAX, u32::MAX)] {
+        drivers::pci::set_config(&[(0xd4, masks.0), (0xdc, masks.1)]);
+        assert_eq!(drivers::usb::xhci::enable_intel_port_routing(0, 0x14, 0), None);
+        assert!(drivers::pci::writes().is_empty());
+    }
+}
+
+#[test]
+fn intel_routing_keeps_usb2_only_and_usb3_only_masks() {
+    for masks in [(0x7ff, 0), (0, 0x1f)] {
+        drivers::pci::set_config(&[(0xd4, masks.0), (0xdc, masks.1)]);
+        assert_eq!(drivers::usb::xhci::enable_intel_port_routing(0, 0x14, 0),
+            Some((0, masks.0, 0, masks.1)));
+        assert_eq!(drivers::pci::writes(), vec![(0xd8, masks.1), (0xd0, masks.0)]);
+    }
+}

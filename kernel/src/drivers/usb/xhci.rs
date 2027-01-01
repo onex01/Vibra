@@ -2258,6 +2258,12 @@ unsafe fn bios_handoff(mmio: u64, hccparams1: u32) {
     }
 }
 
+/// Snapshot only after requesting firmware ownership transfer.
+unsafe fn handoff_caps(mmio: u64, hccparams1: u32) -> ExtendedCaps {
+    bios_handoff(mmio, hccparams1);
+    parse_extended_caps(mmio, hccparams1)
+}
+
 /// Регистры маршрутизации портов Intel в PCI-конфигурации xHCI.
 ///
 /// На чипсетах Intel USB2-порт физически может быть отдан либо EHCI, либо
@@ -2289,14 +2295,18 @@ pub fn enable_intel_port_routing(bus: u8, dev: u8, func: u8) -> Option<(u32, u32
         // Маска 0 у обоих регистров означает, что маршрутизации здесь нет
         // (не Intel PCH или порты не переключаются). Тогда не пишем ничего:
         // 0xD0..0xDC у чужих контроллеров заняты под другое.
-        if mask2 == 0 && mask3 == 0 {
+        if (mask2 == 0 && mask3 == 0)
+            || [before2, mask2, before3, mask3].contains(&u32::MAX)
+        {
             return None;
         }
 
-        // Значения те же, что у Linux: все 16 линий USB2 и 4 линии USB3.
-        // Контроллер сам оставит только реализованные биты.
-        crate::drivers::pci::pci_write_u32_config(bus, dev, func, USB_INTEL_XUSB2PR, 0x0000_FFFF);
-        crate::drivers::pci::pci_write_u32_config(bus, dev, func, USB_INTEL_USB3_PSSEN, 0x0000_000F);
+        // Enable SuperSpeed terminations before switching the USB2 wires.
+        // Otherwise a USB3 device may initially connect at USB2 speed.
+        // USB2PRM/USB3PRM identify the switchable ports. Fixed 16/4-port
+        // constants both write unadvertised bits and miss larger port sets.
+        crate::drivers::pci::pci_write_u32_config(bus, dev, func, USB_INTEL_USB3_PSSEN, mask3);
+        crate::drivers::pci::pci_write_u32_config(bus, dev, func, USB_INTEL_XUSB2PR, mask2);
 
         let after2 = crate::drivers::pci::pci_read_u32_config(
             bus, dev, func, USB_INTEL_XUSB2PR,
@@ -2378,7 +2388,9 @@ pub fn init_controller(bar_phys: u64, mmio_virt: u64) -> bool {
             println!("[xHCI] no xECP (no supported protocol info)");
         }
 
-        bios_handoff(mmio_virt, hccparams1);
+        // Store the state after the ownership request. A pre-handoff snapshot
+        // would keep reporting bios_owned even after firmware released it.
+        let extended = handoff_caps(mmio_virt, hccparams1);
 
         // 1. Останавливаем контроллер, если он запущен.
         if rd32(op + USBSTS) & USBSTS_HCH == 0 {
@@ -2623,6 +2635,25 @@ mod tests {
 
     unsafe fn completion(ctrl: &Controller, index: usize, ptr: u64, slot: u8, code: u32) {
         ctrl.ev.write_trb(index, ptr, code << 24, command_control(TRB_COMMAND_COMPLETION, slot, 0) | 1);
+    }
+
+    #[test]
+    fn legacy_diagnostics_use_post_handoff_ownership() {
+        let mut mmio = [0u32; 64];
+        let base = mmio.as_mut_ptr() as u64;
+        let hcc = 0x10 << 16; // extended capability at byte 0x40
+        mmio[0x40 / 4] = 1 | (1 << 16);
+        mmio[0x44 / 4] = u32::MAX;
+        assert!(unsafe { parse_extended_caps(base, hcc) }.bios_owned);
+        crate::timer::with_ticking_clock(4, move || unsafe {
+            wr32(base + 0x40, rd32(base + 0x40) & !(1 << 16));
+        }, || {
+            let caps = unsafe { handoff_caps(base, hcc) };
+            assert!(caps.legacy_support);
+            assert!(!caps.bios_owned);
+            assert!(caps.os_owned);
+        });
+        assert_eq!(mmio[0x44 / 4], 0);
     }
 
     #[test]

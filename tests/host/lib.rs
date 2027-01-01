@@ -11,6 +11,8 @@ mod file_operations;
 mod vibrafs;
 #[path = "../../kernel/src/boot_log/append.rs"]
 mod log_append;
+#[path = "../../kernel/src/boot_log/query.rs"]
+mod log_query;
 #[path = "../../kernel/src/drivers/ahci_protocol.rs"]
 mod ahci_protocol;
 #[path = "../../kernel/src/commands/cp.rs"]

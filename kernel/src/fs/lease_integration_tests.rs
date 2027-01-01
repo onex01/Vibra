@@ -124,3 +124,65 @@ fn revocation_during_backend_io_cannot_publish_completion_or_reconnect() {
     assert_eq!(rw.write(0, &[0; 512]), Err(FsError::IoError));
     assert!(matches!(mgr.staging().register_disk(2, 128, true, Box::new(MemDisk::fat32())), Err(FsError::IoError)));
 }
+
+#[test]
+fn usb_probe_failure_survives_staging_quarantine_and_disconnect() {
+    let mut manager = DiskManager::new();
+    let failure = UsbProbeFailure { stage: "partition table", error: FsError::InvalidPath };
+    let mut pending = manager.staging();
+    pending.record_usb_probe_failure(42, failure);
+    assert!(manager.usb_probe_failure(42).is_none());
+    manager.append_usb(&mut pending);
+    assert_eq!(manager.usb_probe_failure(42), Some(failure));
+    assert!(pending.usb_probe_failure(42).is_none());
+
+    // Repeated probes update one retained status instead of growing history.
+    let retry = UsbProbeFailure { stage: "read-only probe window", error: FsError::Busy };
+    let mut pending = manager.staging();
+    pending.record_usb_probe_failure(42, retry);
+    manager.append_usb(&mut pending);
+    assert_eq!(manager.usb_probe_failures.len(), 1);
+    assert_eq!(manager.usb_probe_failure(42), Some(retry));
+    manager.record_usb_probe_failure(43, failure);
+
+    // A successful registration clears its previous failure, preserving peers.
+    let mut pending = manager.staging();
+    let disk = pending.register_disk(0x102a, 128, true, Box::new(MemDisk::fat32())).unwrap();
+    pending.track_usb(42, &disk);
+    manager.append_usb(&mut pending);
+    assert!(manager.usb_probe_failure(42).is_none());
+    assert_eq!(manager.usb_probe_failure(43), Some(failure));
+
+    // Removing an unusable transport can mean quarantine. Keep the evidence
+    // even after unplug, without describing this history as live inventory.
+    manager.remove_disconnected_usb(|_| false);
+    assert_eq!(manager.usb_probe_failure(43), Some(failure));
+    assert_eq!(manager.usb_disk_name(42), None);
+    assert_eq!(manager.usb_probe_failures.len(), 1);
+}
+
+#[test]
+fn usb_probe_failure_history_is_bounded_and_snapshots_need_no_io() {
+    let mut manager = DiskManager::new();
+    let media = MemDisk::fat32();
+    let _disk = manager.register_disk(1, 128, true, Box::new(media.clone())).unwrap();
+    let failure = UsbProbeFailure { stage: "partition table", error: FsError::IoError };
+    for connection in 0..65 {
+        manager.record_usb_probe_failure(connection, failure);
+    }
+    assert_eq!(manager.usb_probe_failures().len(), 64);
+    assert!(manager.usb_probe_failure(0).is_none());
+    assert_eq!(manager.usb_probe_failures()[0].0, 1);
+    let snapshot = manager.usb_probe_failures().to_vec();
+    let mut pending = manager.staging();
+    assert!(pending.usb_probe_failures().is_empty());
+    pending.record_usb_probe_failure(1, UsbProbeFailure { stage: "read-only probe window", error: FsError::Busy });
+    manager.append_usb(&mut pending);
+    assert_eq!(manager.usb_probe_failures().len(), 64);
+    assert_eq!(manager.usb_probe_failures().last().unwrap().0, 1);
+    manager.record_usb_probe_failure(65, failure);
+    assert!(manager.usb_probe_failure(2).is_none());
+    assert_eq!(snapshot[0], (1, failure)); // Owned snapshot outlives mutations.
+    let state = media.0.lock().unwrap();
+    assert_eq!((state.reads, state.writes, state.flushes), (0, 0, 0));
+}

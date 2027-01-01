@@ -24,6 +24,7 @@ pub mod partition;
 #[cfg(not(test))]
 pub mod blockdev;
 pub mod disk_manager;
+mod disk_probe;
 #[cfg(not(test))]
 pub mod procfs;
 #[cfg(not(test))]

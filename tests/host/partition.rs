@@ -314,3 +314,14 @@ fn gpt_entries_spanning_blocks_are_fully_compared() {
     disk.0.lock().unwrap().image[BACKUP_TABLE * 512 + 2047] ^= 1;
     assert!(matches!(read_partitions(&mut disk, GPT_BLOCKS as u64), Err(FsError::InvalidPath)));
 }
+
+#[test]
+fn image_gpt_on_larger_usb_keeps_backup_at_header_declared_lba() {
+    let mut disk = gpt_disk(512, &[(0, FIRST_USABLE, 100), (1, 120, 130)]);
+    // A dd-written image can occupy only the beginning of a larger stick.
+    // No read should use the physical end in place of alternate_lba.
+    let parts = read_partitions(&mut disk, 7_864_320).unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!((parts[0].start_lba, parts[0].sectors), (FIRST_USABLE, 34));
+    assert_eq!((parts[1].start_lba, parts[1].sectors), (120, 11));
+}

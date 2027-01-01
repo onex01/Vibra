@@ -37,6 +37,9 @@
 command ring → event ring/ERST → port reset → Enable Slot → Address Device →
 дескрипторы → `SET_CONFIGURATION` → Configure Endpoint.
 
+- Маршрутизация Intel использует USB2PRM/USB3PRM и включает SuperSpeed
+  до переключения USB2. Недоступная PCI-конфигурация отклоняется без записи.
+  Снимок legacy ownership для диагностики сохраняется после handoff.
 - EP0 для SuperSpeed — 512 байт; `bMaxBurst` из Endpoint Companion попадает
   в endpoint context, `max_transfer` считается по burst.
 - EP0 принимает успешное завершение по адресу Status Stage TRB. Short IN

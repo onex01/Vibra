@@ -60,21 +60,31 @@ impl DiskEntry {
     pub fn size_mb(&self) -> u64 { (self.sectors * 512) / (1024 * 1024) }
 }
 
+/// Last failed probe for one USB attachment, retained without a DiskEntry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct UsbProbeFailure {
+    pub stage: &'static str,
+    pub error: FsError,
+}
+
+const USB_PROBE_FAILURE_HISTORY: usize = 64;
+
 /// Менеджер дисков для монтирования
 pub struct DiskManager {
     disks: Vec<DiskEntry>,
     usb_connections: Vec<(u64, SharedDisk)>,
+    usb_probe_failures: Vec<(u64, UsbProbeFailure)>,
     registry: Registry,
 }
 
 impl DiskManager {
     pub fn new() -> Self {
-        Self { disks: Vec::new(), usb_connections: Vec::new(), registry: Arc::new(Mutex::new(Default::default())) }
+        Self { disks: Vec::new(), usb_connections: Vec::new(), usb_probe_failures: Vec::new(), registry: Arc::new(Mutex::new(Default::default())) }
     }
 
     /// Staging area for probes, using the live registry's admission table.
     pub(super) fn staging(&self) -> Self {
-        Self { disks: Vec::new(), usb_connections: Vec::new(), registry: self.registry.clone() }
+        Self { disks: Vec::new(), usb_connections: Vec::new(), usb_probe_failures: Vec::new(), registry: self.registry.clone() }
     }
 
     pub(crate) fn register_disk(&self, slot: u64, sectors: u64, usb: bool, device: Box<dyn DiskIo>) -> Result<SharedDisk, FsError> {
@@ -126,7 +136,30 @@ impl DiskManager {
     }
 
     pub(super) fn track_usb(&mut self, connection: u64, disk: &SharedDisk) {
+        self.usb_probe_failures.retain(|(id, _)| *id != connection);
         self.usb_connections.push((connection, disk.clone()));
+    }
+
+    /// Bounded RAM history survives quarantine and unplug. An absent usable
+    /// transport is not proof of physical disconnection. Connection IDs are
+    /// never reused, and a successful probe clears its previous failure.
+    pub(super) fn record_usb_probe_failure(&mut self, connection: u64, failure: UsbProbeFailure) {
+        if let Some(index) = self.usb_probe_failures.iter().position(|(id, _)| *id == connection) {
+            self.usb_probe_failures.remove(index);
+        } else if self.usb_probe_failures.len() == USB_PROBE_FAILURE_HISTORY {
+            self.usb_probe_failures.remove(0);
+        }
+        self.usb_probe_failures.push((connection, failure));
+    }
+
+    pub(crate) fn usb_probe_failure(&self, connection: u64) -> Option<UsbProbeFailure> {
+        self.usb_probe_failures.iter().find(|(id, _)| *id == connection).map(|(_, failure)| *failure)
+    }
+
+    /// Snapshot under the registry lock, then format after releasing it.
+    /// History can include previous attachments and is not a live inventory.
+    pub(crate) fn usb_probe_failures(&self) -> &[(u64, UsbProbeFailure)] {
+        &self.usb_probe_failures
     }
 
     pub(super) fn remove_device(&mut self, disk: &SharedDisk) {
@@ -147,6 +180,12 @@ impl DiskManager {
 
     pub(super) fn append_usb(&mut self, pending: &mut Self) {
         assert!(Arc::ptr_eq(&self.registry, &pending.registry));
+        for (connection, failure) in pending.usb_probe_failures.drain(..) {
+            self.record_usb_probe_failure(connection, failure);
+        }
+        for (connection, _) in &pending.usb_connections {
+            self.usb_probe_failures.retain(|(id, _)| id != connection);
+        }
         self.usb_connections.append(&mut pending.usb_connections);
         self.disks.append(&mut pending.disks);
     }

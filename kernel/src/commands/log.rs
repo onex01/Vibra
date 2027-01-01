@@ -12,6 +12,7 @@
 // Подкоманды:
 //   log            — последние 40 строк boot-лога
 //   log <N>        — последние N строк boot-лога
+//   log find <text> — строки boot-лога с буквальным совпадением
 //   log flush      — принудительный checkpoint (ramfs + носитель)
 //   log sink       — куда сейчас пишется лог
 //   log path       — путь файлов-приёмников
@@ -29,6 +30,22 @@ const DEFAULT_LINES: usize = 40;
 
 pub fn run(args: &[&str], console: &mut Console) -> CmdResult {
     match args.first().copied() {
+        Some("find") => {
+            let needle = args[1..].join(" ");
+            if needle.is_empty() {
+                console.print_colored("usage: log find <text>\n", COLOR_YELLOW);
+                return CmdResult::Ok;
+            }
+            let raw = crate::boot_log::get_log_bytes();
+            let text = String::from_utf8_lossy(&raw);
+            console.print_colored("[BOOT LOG MATCHES]\n", COLOR_YELLOW);
+            match crate::boot_log::query::visit_matches(&text, &needle,
+                crate::poll_cancel, |line| { console.print(line); console.print("\n"); }) {
+                Ok(count) => console.print(&format!("{count} matching lines\n")),
+                Err(()) => console.print_colored("log: cancelled\n", COLOR_YELLOW),
+            }
+            return CmdResult::Ok;
+        }
         Some("flush") => return flush(console),
         Some("sink") => return sink(console),
         Some("path") => return path(console),
