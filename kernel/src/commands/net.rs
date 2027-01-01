@@ -154,8 +154,25 @@ pub fn ifconfig(args: &[&str], console: &mut Console) -> CmdResult {
 
 /// Show recognized Intel Wireless 7260/7265/8260 hardware and readiness.
 pub fn wifi(args: &[&str], console: &mut Console) -> CmdResult {
+    if args == ["diag"] {
+        for line in crate::drivers::iwlwifi::diagnostics() {
+            console.print(&line);
+            console.print("\n");
+        }
+        return CmdResult::Ok;
+    }
+    if let ["firmware", path] = args {
+        match crate::drivers::iwlwifi::firmware_check(path) {
+            Ok(summary) => {
+                console.print(&alloc::format!("{summary}\n"));
+                console.print("Container inspected. Firmware has not been loaded into the adapter.\n");
+            }
+            Err(error) => console.print(&alloc::format!("Firmware check failed {error}\n")),
+        }
+        return CmdResult::Ok;
+    }
     if !args.is_empty() && args != ["status"] {
-        console.print_colored("Usage: wifi status\n", COLOR_YELLOW);
+        console.print_colored("Usage: wifi [status|diag|firmware <path>]\n", COLOR_YELLOW);
         console.print("Wi-Fi association is not implemented yet.\n");
         return CmdResult::Ok;
     }

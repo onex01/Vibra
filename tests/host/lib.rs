@@ -155,6 +155,13 @@ pub mod intel_lan;
 #[path = "../../kernel/src/random.rs"]
 pub mod random;
 
+#[path = "../../kernel/src/drivers/iwlwifi/firmware.rs"]
+mod wifi_firmware;
+
+#[path = "../../kernel/src/drivers/iwlwifi/registers.rs"]
+#[allow(dead_code)]
+mod wifi_registers;
+
 #[path = "../../kernel/src/drivers/virtio_net_protocol.rs"]
 #[allow(dead_code)]
 mod virtio_net_protocol;
