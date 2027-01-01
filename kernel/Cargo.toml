@@ -6,6 +6,10 @@ edition = "2021"
 [dependencies]
 limine = "0.6"
 spin = "0.9.8"
+sunset = { version = "=0.6.0", path = "../vendor/sunset", default-features = false, features = ["alloc"] }
+getrandom = { version = "0.4", default-features = false }
+base64ct = { version = "1", default-features = false }
+zeroize = { version = "1", default-features = false }
 
 [features]
 default = ["serial-debug"]

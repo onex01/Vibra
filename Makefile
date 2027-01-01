@@ -249,6 +249,7 @@ check:
 	@python3 scripts/check-warning-budget.py
 	@$(MAKE) build-script-test
 	@$(MAKE) host-test
+	@python3 scripts/test-prepare-ssh-keys.py
 
 # Локальная сборка релиза: все образы текущей версии, контрольные суммы,
 # манифест и текст описания релиза — в `dist/`. То же самое делает
@@ -676,3 +677,13 @@ field-image:
 
 field-test:
 	@QEMU="$(QEMU)" python3 scripts/qemu-field-test.py "$(FIELD_IMG)"
+
+.PHONY: ssh-test
+ssh-test:
+	@$(MAKE) kernel RELEASE=1 SERIAL_DEBUG=1
+	@QEMU="$(QEMU)" python3 scripts/qemu-ssh-test.py
+
+.PHONY: ssh-noserial-test
+ssh-noserial-test:
+	@$(MAKE) kernel RELEASE=1 SERIAL_DEBUG=0
+	@QEMU="$(QEMU)" python3 scripts/qemu-ssh-noserial-test.py

@@ -10,6 +10,7 @@ doctest = false
 
 [dependencies]
 spin = "0.9.8"
+base64ct = { version = "1", default-features = false }
 
 [[test]]
 name = "editor"
@@ -34,3 +35,7 @@ path = "../vibra_script.rs"
 [[test]]
 name = "net_tcp_server"
 path = "../net_tcp_server.rs"
+
+[[test]]
+name = "ssh_keys"
+path = "../ssh_keys.rs"

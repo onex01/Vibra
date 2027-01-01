@@ -70,6 +70,7 @@ pub struct Command {
 }
 
 pub const COMMANDS: &[Command] = &[
+    Command { name: "sshd", help: "serve authenticated SSH diagnostic commands", func: net::sshd },
     Command { name: "vktst",   help: "Vibra Kernel Tests (interactive)", func: vktst::run },
     Command { name: "help",    help: "show this help",             func: help::run },
     Command { name: "version", help: "show OS/kernel version",     func: version::run },

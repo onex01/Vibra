@@ -5,6 +5,24 @@ use crate::net::dns::{self, Type};
 use core::net::{IpAddr, Ipv4Addr};
 use crate::framebuffer::{Console, COLOR_CYAN, COLOR_YELLOW};
 
+/// Serve diagnostic exec requests until local cancellation.
+pub fn sshd(args: &[&str], console: &mut Console) -> CmdResult {
+    let params = match args {
+        [seed, authorized] => Some((*seed, *authorized, 22)),
+        [seed, authorized, port] => port.parse::<u16>().ok()
+            .filter(|port| *port != 0).map(|port| (*seed, *authorized, port)),
+        _ => None,
+    };
+    let Some((seed, authorized, port)) = params else {
+        console.print("Usage: sshd <host-seed32-file> <authorized.pub> [port]\n");
+        return CmdResult::Ok;
+    };
+    if let Err(error) = crate::net::ssh::run(seed, authorized, port, |text| console.print(text)) {
+        console.print(&alloc::format!("SSH refused {error:?}\n"));
+    }
+    CmdResult::Ok
+}
+
 /// ping <ip> — ICMP ping
 pub fn ping(args: &[&str], console: &mut Console) -> CmdResult {
     if !crate::net::is_initialized() {
