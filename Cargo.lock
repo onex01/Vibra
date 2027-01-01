@@ -793,7 +793,7 @@ dependencies = [
 
 [[package]]
 name = "vibra-kernel"
-version = "0.2.0-rc.26.3-dev"
+version = "0.2.1"
 dependencies = [
  "base64ct",
  "getrandom",

@@ -242,7 +242,7 @@ foreign-disk-test: build
 	@QEMU="$(QEMU)" python3 scripts/qemu-foreign-disk-test.py
 
 # Два dev-профиля с контролем предупреждений и настоящая release-сборка.
-check:
+check: version-check
 	@$(MAKE) kernel
 	@$(MAKE) kernel SERIAL_DEBUG=0
 	@$(MAKE) kernel RELEASE=1 SERIAL_DEBUG=0
@@ -251,6 +251,15 @@ check:
 	@$(MAKE) host-test
 	@python3 scripts/test-prepare-ssh-keys.py
 	@python3 scripts/test-netlog-tools.py
+	@python3 -B scripts/test-version.py
+
+.PHONY: version-check task-version-check
+version-check:
+	@python3 -B scripts/version.py check
+
+VERSION_BASE ?= HEAD
+task-version-check:
+	@python3 -B scripts/version.py check --base "$(VERSION_BASE)"
 
 # Локальная сборка релиза: все образы текущей версии, контрольные суммы,
 # манифест и текст описания релиза — в `dist/`. То же самое делает

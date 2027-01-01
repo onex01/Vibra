@@ -24,7 +24,9 @@ make host-test
 
 | Команда | Что проверяет | Обязательные пакеты |
 |---|---|---|
-| `make check` | два варианта dev с бюджетом предупреждений, release без COM1, таблица команд и хостовые тесты | rustup/nightly, python3 |
+| `make check` | два варианта dev с бюджетом предупреждений, release без COM1, таблица команд, версии и хостовые тесты | rustup/nightly, python3 ≥ 3.11 |
+| `make version-check` | совпадение версии в Rust, Cargo.toml и Cargo.lock | python3 ≥ 3.11 |
+| `make task-version-check` | совпадение версии и её рост относительно `VERSION_BASE` (по умолчанию HEAD) | python3 ≥ 3.11, git |
 | `make host-test` | хостовые регрессии без загрузки QEMU и без образов | cargo, rustc |
 | `make ext2-image-write-test` | замена содержимого существующего файла, отказы и `e2fsck -fn` на одноразовых чистых ext2-образах, вне VFS | cargo, rustc, e2fsprogs |
 | `make ntfs-image-admission-test` | проверка метаданных кандидата на фиксированную замену, отказы чтения и диагностика `ntfsfix -n` на одноразовых NTFS-образах, без записи анализатором | Linux, python3 ≥ 3.10, ntfs-3g |

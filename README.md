@@ -3,7 +3,7 @@
 <p align="center"><b>Экспериментальное x86_64-ядро на Rust</b></p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.2.0--rc.25.8--Foundation-blue?style=flat-square" alt="Version"/>
+  <img src="https://img.shields.io/badge/status-experimental-blue?style=flat-square" alt="Experimental"/>
   <img src="https://img.shields.io/badge/target-x86__64-orange?style=flat-square" alt="Target"/>
   <img src="https://img.shields.io/badge/Rust-no__std-red?style=flat-square" alt="Rust"/>
   <img src="https://img.shields.io/badge/license-MIT-yellow?style=flat-square" alt="License"/>
@@ -13,9 +13,11 @@
 
 Vibra — **не операционная система и не готовый дистрибутив**. Это раннее
 монолитное ядро для x86_64, разрабатываемое для освоения bare-metal Rust и
-достижения устойчивой работы на реальном оборудовании. Версия `0.2.0-rc.25.8`
-обозначает prerelease этапа Foundation; API, структура репозитория и форматы образов могут
-меняться без обратной совместимости.
+достижения устойчивой работы на реальном оборудовании. Текущая версия
+указана в [kernel/src/version.rs](kernel/src/version.rs), правила её изменения —
+в [документации релиза](docs/release.md). API, структура репозитория и форматы
+образов могут меняться без обратной совместимости. Аппаратная готовность
+подтверждается отдельно для каждой платформы.
 
 Текущая цель — надёжный запуск с UEFI/Limine, диагностика через serial и
 framebuffer, безопасная память, прерывания, PCI, блочное I/O и базовые

@@ -43,6 +43,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check kernel version sources and tooling
+        run: |
+          make version-check
+          python3 -B scripts/test-version.py
+
       - name: Install host packages
         run: |
           sudo apt-get update
