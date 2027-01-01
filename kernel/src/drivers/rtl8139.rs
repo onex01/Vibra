@@ -18,7 +18,7 @@
 //   TXSTATUS0 (0x10) — Transmit Status of Descriptor 0
 //   TSAD0    (0x10) — Transmit Status of Address
 
-use crate::println;
+use crate::{println, memory::dma::DmaBuffer};
 use spin::Mutex;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -40,27 +40,11 @@ const CMD_RX_EN: u8 = 0x08;     // Receiver Enable
 const CMD_TX_EN: u8 = 0x04;     // Transmitter Enable
 const CMD_RXBUF_EMPTY: u8 = 0x01; // Rx Buffer Empty
 
-// RCR биты
-const RCR_AAM: u8 = 0x01;      // Accept All Multicast
-const RCR_APM: u8 = 0x02;      // Accept Physical Match
-const RCR_AB: u8 = 0x04;       // Accept Broadcast
-const RCR_AR: u8 = 0x08;       // Accept Runt (< 64 bytes)
-const RCR_AER: u8 = 0x10;      // Accept Error Packets
-const RCR_WRAP: u8 = 0x80;     // Wrap (не переполнять RX буфер)
-const RCR_CONFIG: u8 = RCR_AAM | RCR_APM | RCR_AB | RCR_WRAP;
-
-// TCR биты
-const TCR_IFG: u32 = 11 << 24; // Interframe Gap
-
-// ISR биты
-const ISR_ROK: u16 = 0x01;     // Receive OK
-const ISR_TOK: u16 = 0x10;     // Transmit OK
-const ISR_RER: u16 = 0x02;     // Receive Error
-const ISR_TER: u16 = 0x20;     // Transmit Error
-
-// RX буфер: 16K + 1518 + 16 (для wraparound)
-const RX_BUFFER_SIZE: usize = 16384 + 1518 + 16;
-// RX дескрипторы — RTL8139 не использует отдельные дескрипторы, просто кольцевой буфер
+// Physical MAC + broadcast, contiguous overflow area, 16 KiB ring.
+const RCR_CONFIG: u32 = 0x02 | 0x08 | (1 << 7) | (7 << 8) | (1 << 11) | (7 << 13);
+const TCR_IFG: u32 = (3 << 24) | (6 << 8);
+const RX_RING: usize = 16384;
+const RX_BUFFER_SIZE: usize = RX_RING + 1536;
 
 // TX буферы: 4 порта по 1536 байт
 const TX_BUFFER_SIZE: usize = 1536;
@@ -102,31 +86,26 @@ unsafe fn rtl_outl(port: u16, val: u32) {
     core::arch::asm!("out dx, eax", in("dx") port, in("eax") val, options(nomem, nostack, preserves_flags));
 }
 
-/// DMA-адрес через таблицы страниц (RTL8139 адресует 32-битную физику).
-fn dma_phys(virt: u64) -> Option<u64> {
-    crate::memory::paging::dma_address(virt).filter(|phys| *phys < 0xFFFF_F000)
+fn dma32(size: usize) -> Option<DmaBuffer> {
+    let buf = DmaBuffer::allocate(size)?;
+    (buf.physical_address().checked_add(size - 1)? <= u32::MAX as usize).then_some(buf)
 }
 
-/// RTL8139 контроллер
 pub struct Rtl8139Controller {
     io_base: u16,
     mac: [u8; 6],
-    // RX
-    rx_buffer: *mut u8,
-    rx_buffer_phys: u64,
-    rx_pos: usize,      // Текущая позиция чтения
-    // TX
-    tx_buffers: [*mut u8; TX_PORT_COUNT],
-    tx_buffers_phys: [u64; TX_PORT_COUNT],
-    tx_cur_port: usize, // Текущий TX порт (0-3)
+    rx_buffer: DmaBuffer,
+    rx_pos: usize,
+    tx_buffers: DmaBuffer,
+    tx_cur_port: usize,
 }
 
+// Permanent controller, all CPU access serialized by RTL8139_CONTROLLER.
 unsafe impl Send for Rtl8139Controller {}
-unsafe impl Sync for Rtl8139Controller {}
 
 impl Rtl8139Controller {
     /// Программный сброс
-    unsafe fn reset(&self) {
+    unsafe fn reset(&self) -> bool {
         rtl_outb(self.io_base + RTL_CMD, CMD_RESET);
 
         // Ждём завершения сброса
@@ -135,8 +114,10 @@ impl Rtl8139Controller {
             timeout -= 1;
         }
         if timeout == 0 {
-            println!("[RTL8139] Warning: reset timed out");
+            println!("[RTL8139] reset timed out");
+            return false;
         }
+        true
     }
 
     /// Прочитать MAC адрес из регистра
@@ -146,58 +127,15 @@ impl Rtl8139Controller {
         }
     }
 
-    /// Настроить RX буфер
-    unsafe fn setup_rx(&mut self) {
-        let buf_layout = core::alloc::Layout::from_size_align(RX_BUFFER_SIZE, 256).unwrap();
-        self.rx_buffer = alloc::alloc::alloc_zeroed(buf_layout);
-        if self.rx_buffer.is_null() {
-            println!("[RTL8139] ERROR: failed to allocate RX buffer");
-            return;
-        }
-        let Some(rx_phys) = dma_phys(self.rx_buffer as u64) else {
-            println!("[RTL8139] ERROR: RX buffer is not 32-bit DMA-addressable");
-            self.rx_buffer = core::ptr::null_mut();
-            return;
-        };
-        self.rx_buffer_phys = rx_phys;
-        self.rx_pos = 0;
-
-        // Устанавливаем RBSTART
-        rtl_outl(self.io_base + RTL_RBSTART, self.rx_buffer_phys as u32);
-    }
-
-    /// Настроить TX буферы
-    unsafe fn setup_tx(&mut self) {
-        for i in 0..TX_PORT_COUNT {
-            let buf_layout = core::alloc::Layout::from_size_align(TX_BUFFER_SIZE, 256).unwrap();
-            self.tx_buffers[i] = alloc::alloc::alloc_zeroed(buf_layout);
-            if self.tx_buffers[i].is_null() {
-                println!("[RTL8139] ERROR: failed to allocate TX buffer {}", i);
-                return;
-            }
-            let Some(tx_phys) = dma_phys(self.tx_buffers[i] as u64) else {
-                println!("[RTL8139] ERROR: TX buffer {} is not 32-bit DMA-addressable", i);
-                self.tx_buffers[i] = core::ptr::null_mut();
-                return;
-            };
-            self.tx_buffers_phys[i] = tx_phys;
-
-            // Устанавливаем TXADDR0 + i*4
-            rtl_outl(self.io_base + RTL_TXADDR0 + (i as u16) * 4, self.tx_buffers_phys[i] as u32);
-        }
-        self.tx_cur_port = 0;
-    }
-
-    /// Включить приёмник и передатчик
     unsafe fn enable(&self) {
-        // RCR — конфигурация приёмника
-        rtl_outb(self.io_base + RTL_RCR, RCR_CONFIG);
-
-        // TCR — конфигурация передатчика
-        rtl_outl(self.io_base + RTL_TCR, TCR_IFG);
-
-        // Включаем RX и TX
+        rtl_outl(self.io_base + RTL_RBSTART, self.rx_buffer.physical_address() as u32);
+        for i in 0..TX_PORT_COUNT {
+            let addr = self.tx_buffers.physical_address() + i * TX_BUFFER_SIZE;
+            rtl_outl(self.io_base + RTL_TXADDR0 + i as u16 * 4, addr as u32);
+        }
         rtl_outb(self.io_base + RTL_CMD, CMD_RX_EN | CMD_TX_EN);
+        rtl_outl(self.io_base + RTL_RCR, RCR_CONFIG);
+        rtl_outl(self.io_base + RTL_TCR, TCR_IFG);
     }
 }
 
@@ -227,7 +165,7 @@ pub fn init() {
 
     // Включаем Bus Master и I/O Space
     unsafe {
-        super::pci::enable_bus_master(rtl_device.bus, rtl_device.dev, rtl_device.func);
+        super::pci::enable_io_bus_master(rtl_device.bus, rtl_device.dev, rtl_device.func);
     }
 
     // BAR0 — I/O порты (RTL8139 использует I/O BAR)
@@ -244,20 +182,15 @@ pub fn init() {
 
     println!("[RTL8139] I/O base: {:#x}", io_base);
 
-    let mut controller = Rtl8139Controller {
-        io_base,
-        mac: [0u8; 6],
-        rx_buffer: core::ptr::null_mut(),
-        rx_buffer_phys: 0,
-        rx_pos: 0,
-        tx_buffers: [core::ptr::null_mut(); TX_PORT_COUNT],
-        tx_buffers_phys: [0; TX_PORT_COUNT],
-        tx_cur_port: 0,
+    let (Some(rx_buffer), Some(tx_buffers)) = (dma32(RX_BUFFER_SIZE), dma32(TX_BUFFER_SIZE * TX_PORT_COUNT)) else {
+        println!("[RTL8139] DMA32 allocation failed");
+        return;
     };
-
+    let mut controller = Rtl8139Controller {
+        io_base, mac: [0; 6], rx_buffer, tx_buffers, rx_pos: 0, tx_cur_port: 0,
+    };
     unsafe {
-        // Сброс контроллера
-        controller.reset();
+        if !controller.reset() { return; }
         println!("[RTL8139] Controller reset");
 
         // Читаем MAC
@@ -266,12 +199,6 @@ pub fn init() {
             controller.mac[0], controller.mac[1], controller.mac[2],
             controller.mac[3], controller.mac[4], controller.mac[5]);
 
-        // Настраиваем RX/TX
-        controller.setup_rx();
-        controller.setup_tx();
-        println!("[RTL8139] RX/TX buffers configured");
-
-        // Включаем приёмник и передатчик
         controller.enable();
         println!("[RTL8139] RX/TX enabled");
     }
@@ -298,19 +225,15 @@ pub fn send_packet(data: &[u8]) -> bool {
 
     unsafe {
         let port = ctrl.tx_cur_port;
-        let data_len = data.len().min(TX_BUFFER_SIZE);
-
-        // Копируем данные в TX буфер
-        core::ptr::copy_nonoverlapping(
-            data.as_ptr(),
-            ctrl.tx_buffers[port],
-            data_len,
-        );
-
-        // Устанавливаем статус передачи:
-        // биты [12:0] = размер, бит 13 = OWN (1 = передача завершена)
-        let status = (data_len as u32) | (1 << 13);
-        rtl_outl(ctrl.io_base + RTL_TXSTATUS0 + (port as u16) * 4, status);
+        let status = ctrl.io_base + RTL_TXSTATUS0 + (port as u16) * 4;
+        if data.len() > TX_BUFFER_SIZE || rtl_inl(status) & (1 << 13) == 0 { return false; }
+        let dst = ctrl.tx_buffers.as_mut_ptr().add(port * TX_BUFFER_SIZE);
+        core::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+        let len = data.len().max(60);
+        core::ptr::write_bytes(dst.add(data.len()), 0, len - data.len());
+        core::sync::atomic::fence(Ordering::Release);
+        // Clear host ownership to start DMA.
+        rtl_outl(status, len as u32);
 
         // Переключаемся на следующий порт
         ctrl.tx_cur_port = (ctrl.tx_cur_port + 1) % TX_PORT_COUNT;
@@ -328,48 +251,18 @@ pub fn recv_packet(buf: &mut [u8]) -> Option<usize> {
     };
 
     unsafe {
-        // Проверяем CBR (Current Buffer Read)
-        let cbr = rtl_inw(ctrl.io_base + RTL_CBR) as usize;
-
-        if ctrl.rx_pos == cbr {
-            return None; // Нет новых пакетов
+        if rtl_inb(ctrl.io_base + RTL_CMD) & CMD_RXBUF_EMPTY != 0 { return None; }
+        let hdr = ctrl.rx_buffer.as_ptr().add(ctrl.rx_pos).cast::<u32>().read_volatile();
+        let len = (hdr >> 16) as usize;
+        if !(4..=1522).contains(&len) { return None; }
+        core::sync::atomic::fence(Ordering::Acquire);
+        let valid = hdr & 1 != 0 && len - 4 <= buf.len();
+        if valid {
+            core::ptr::copy_nonoverlapping(ctrl.rx_buffer.as_ptr().add(ctrl.rx_pos + 4), buf.as_mut_ptr(), len - 4);
         }
-
-        // Читаем заголовок пакета: 2 байта статус, 2 байта длина
-        let hdr_ptr = (ctrl.rx_buffer.add(ctrl.rx_pos)) as *const u16;
-        let pkt_status = core::ptr::read_volatile(hdr_ptr);
-        let pkt_len = core::ptr::read_volatile(hdr_ptr.add(1)) as usize;
-
-        // Проверяем статус — пакет принят без ошибок
-        if pkt_status & 0x01 == 0 {
-            // Ошибка приёма, пропускаем пакет
-            ctrl.rx_pos = (ctrl.rx_pos + 4 + pkt_len + 3) & !3; // Выравнивание по 4 байта
-            if ctrl.rx_pos >= RX_BUFFER_SIZE {
-                ctrl.rx_pos = 0;
-                rtl_outb(ctrl.io_base + RTL_CAPR, (RX_BUFFER_SIZE - 16) as u8);
-            }
-            return None;
-        }
-
-        // Копируем данные (без заголовка 4 байта)
-        let data_offset = ctrl.rx_pos + 4;
-        let copy_len = (pkt_len - 4).min(buf.len()); // -4 убираем CRC
-
-        core::ptr::copy_nonoverlapping(
-            ctrl.rx_buffer.add(data_offset),
-            buf.as_mut_ptr(),
-            copy_len,
-        );
-
-        // Обновляем позицию (с выравниванием по 4 байта)
-        ctrl.rx_pos = (ctrl.rx_pos + 4 + pkt_len + 3) & !3;
-        if ctrl.rx_pos >= RX_BUFFER_SIZE {
-            ctrl.rx_pos = 0;
-        }
-
-        // Уведомляем контроллер о новой позиции
+        ctrl.rx_pos = ((ctrl.rx_pos + 4 + len + 3) & !3) % RX_RING;
+        core::sync::atomic::fence(Ordering::SeqCst);
         rtl_outw(ctrl.io_base + RTL_CAPR, (ctrl.rx_pos as u16).wrapping_sub(16));
-
-        Some(copy_len)
+        valid.then_some(len - 4)
     }
 }

@@ -26,9 +26,11 @@ pub enum Stmt {
     Print(Vec<Expr>),
     If { cond: Expr, then_body: Vec<Stmt>, else_body: Vec<Stmt> },
     While { cond: Expr, body: Vec<Stmt> },
+    For { name: String, start: Expr, end: Expr, body: Vec<Stmt> },
     Beep(Expr),
     Sleep(Expr),
     Exit,
+    Block(Vec<Stmt>),
     Expr(Expr),
 }
 
@@ -69,6 +71,7 @@ impl<'a> Parser<'a> {
             }
             Token::If => self.parse_if(),
             Token::While => self.parse_while(),
+            Token::For => self.parse_for(),
             Token::Print => {
                 self.advance();
                 let mut args = Vec::new();
@@ -81,8 +84,8 @@ impl<'a> Parser<'a> {
             Token::LBrace => {
                 self.advance();
                 let mut s = Vec::new();
-                loop { match self.peek() { Token::RBrace | Token::Eof => { self.advance(); break; }, Token::Newline => { self.advance(); }, _ => s.push(self.stmt()?) } }
-                Ok(Stmt::Expr(Expr::Number(0))) // block handled inline
+                loop { match self.peek() { Token::RBrace => { self.advance(); break; }, Token::Eof => return Err(String::from("Unclosed block")), Token::Newline | Token::Semicolon => { self.advance(); }, _ => s.push(self.stmt()?) } }
+                Ok(Stmt::Block(s))
             }
             Token::Ident(name) => {
                 let n = name.clone(); self.advance();
@@ -99,11 +102,11 @@ impl<'a> Parser<'a> {
         let cond = self.expr()?;
         self.expect(&Token::LBrace)?;
         let mut then_body = Vec::new();
-        loop { match self.peek() { Token::RBrace | Token::Eof => { self.advance(); break; }, Token::Newline => { self.advance(); }, _ => then_body.push(self.stmt()?) } }
+        loop { match self.peek() { Token::RBrace => { self.advance(); break; }, Token::Eof => return Err(String::from("Unclosed if block")), Token::Newline | Token::Semicolon => { self.advance(); }, _ => then_body.push(self.stmt()?) } }
         let else_body = if self.peek() == Token::Else {
             self.advance(); self.expect(&Token::LBrace)?;
             let mut eb = Vec::new();
-            loop { match self.peek() { Token::RBrace | Token::Eof => { self.advance(); break; }, Token::Newline => { self.advance(); }, _ => eb.push(self.stmt()?) } }
+            loop { match self.peek() { Token::RBrace => { self.advance(); break; }, Token::Eof => return Err(String::from("Unclosed else block")), Token::Newline | Token::Semicolon => { self.advance(); }, _ => eb.push(self.stmt()?) } }
             eb
         } else { Vec::new() };
         Ok(Stmt::If { cond, then_body, else_body })
@@ -114,8 +117,21 @@ impl<'a> Parser<'a> {
         let cond = self.expr()?;
         self.expect(&Token::LBrace)?;
         let mut body = Vec::new();
-        loop { match self.peek() { Token::RBrace | Token::Eof => { self.advance(); break; }, Token::Newline | Token::Semicolon => { self.advance(); }, _ => body.push(self.stmt()?) } }
+        loop { match self.peek() { Token::RBrace => { self.advance(); break; }, Token::Eof => return Err(String::from("Unclosed while block")), Token::Newline | Token::Semicolon => { self.advance(); }, _ => body.push(self.stmt()?) } }
         Ok(Stmt::While { cond, body })
+    }
+
+    fn parse_for(&mut self) -> Result<Stmt, String> {
+        self.advance();
+        let name = match self.advance() { Token::Ident(name) => name, token => return Err(alloc::format!("Expected loop variable, got {:?}", token)) };
+        self.expect(&Token::Assign)?;
+        let start = self.expr()?;
+        self.expect(&Token::To)?;
+        let end = self.expr()?;
+        self.expect(&Token::LBrace)?;
+        let mut body = Vec::new();
+        loop { match self.peek() { Token::RBrace => { self.advance(); break; }, Token::Eof => return Err(String::from("Unclosed for block")), Token::Newline | Token::Semicolon => { self.advance(); }, _ => body.push(self.stmt()?) } }
+        Ok(Stmt::For { name, start, end, body })
     }
 
     fn expr(&mut self) -> Result<Expr, String> {
@@ -145,7 +161,20 @@ impl<'a> Parser<'a> {
         match self.peek().clone() {
             Token::Number(n) => { self.advance(); Ok(Expr::Number(n)) }
             Token::Str(s) => { self.advance(); Ok(Expr::Str(s)) }
-            Token::Ident(name) => { self.advance(); Ok(Expr::Var(name)) }
+            Token::Ident(name) => {
+                self.advance();
+                if self.peek() == Token::LParen {
+                    self.advance();
+                    let mut args = Vec::new();
+                    while self.peek() != Token::RParen {
+                        if self.peek() == Token::Eof { return Err(String::from("Unclosed function call")); }
+                        args.push(self.expr()?);
+                        if self.peek() != Token::RParen { self.expect(&Token::Comma)?; }
+                    }
+                    self.advance();
+                    Ok(Expr::Call(name, args))
+                } else { Ok(Expr::Var(name)) }
+            }
             Token::LParen => { self.advance(); let e = self.expr()?; self.expect(&Token::RParen)?; Ok(e) }
             t => Err(alloc::format!("Unexpected: {:?}", t)),
         }

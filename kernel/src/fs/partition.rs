@@ -59,7 +59,7 @@ impl Partition {
 // CRC32 (нужен для проверки GPT)
 // ==========================================
 
-fn crc32(data: &[u8]) -> u32 {
+pub(super) fn crc32(data: &[u8]) -> u32 {
     !crc32_update(u32::MAX, data)
 }
 
@@ -270,6 +270,7 @@ const GUID_LINUX_DATA: [u8; 16] = [
 ];
 
 struct GptHeader {
+    disk_guid: [u8; 16],
     current_lba: u64,
     alternate_lba: u64,
     first_usable: u64,
@@ -293,6 +294,7 @@ impl GptHeader {
         if crc32(&hdr[..header_size]) != stored_crc { return Err(FsError::InvalidPath); }
 
         Ok(Self {
+            disk_guid: hdr[56..72].try_into().map_err(|_| FsError::InvalidPath)?,
             current_lba: u64_at(hdr, 24),
             alternate_lba: u64_at(hdr, 32),
             first_usable: u64_at(hdr, 40),
@@ -307,7 +309,8 @@ impl GptHeader {
 
 /// Читает GPT и проверяет, что ни один раздел не накрывает её метаданные.
 fn parse_gpt(disk: &mut dyn DiskIo, capacity: u64) -> Result<Option<Vec<Partition>>, FsError> {
-    let ss = disk.sector_size().max(512);
+    let ss = disk.sector_size();
+    if !matches!(ss, 512 | 2048 | 4096) { return Err(FsError::NotSupported); }
     let ratio = (ss / 512) as u64;
     let blocks = capacity / ratio;
     if blocks <= 1 { return Err(FsError::InvalidPath); }
@@ -318,7 +321,7 @@ fn parse_gpt(disk: &mut dyn DiskIo, capacity: u64) -> Result<Option<Vec<Partitio
     let primary = GptHeader::parse(&mut hdr)?;
     let (num_entries, entry_size) = (primary.num_entries, primary.entry_size);
     if !(128..=4096).contains(&entry_size) || num_entries == 0 || num_entries > 1024
-        || entry_size > ss
+        || !entry_size.is_power_of_two()
     {
         return Err(FsError::NotSupported);
     }
@@ -340,6 +343,7 @@ fn parse_gpt(disk: &mut dyn DiskIo, capacity: u64) -> Result<Option<Vec<Partitio
     disk.read_lba(backup_lba, &mut hdr)?;
     let backup = GptHeader::parse(&mut hdr)?;
     if backup.current_lba != backup_lba || backup.alternate_lba != 1
+        || backup.disk_guid != primary.disk_guid
         || backup.first_usable != primary.first_usable || backup.last_usable != primary.last_usable
         || backup.num_entries != num_entries || backup.entry_size != entry_size
         || backup.entries_crc != primary.entries_crc || backup.entries_lba <= primary.last_usable
@@ -348,32 +352,33 @@ fn parse_gpt(disk: &mut dyn DiskIo, capacity: u64) -> Result<Option<Vec<Partitio
         return Err(FsError::InvalidPath);
     }
 
-    let mut part = [0u8; 4096];
+    // Read each table block once and compare only bytes covered by the CRC.
+    // A single entry can span several 512-byte blocks.
+    let mut part = vec![0u8; entry_size];
+    let mut mirror = vec![0u8; ss];
     let mut parts = Vec::new();
     let mut entries_crc = u32::MAX;
-
-    // Записи GPT лежат подряд в LBA-секторах устройства. На 4Kn одна
-    // запись может занимать часть 4096-байтного сектора, поэтому читаем
-    // по Logical Block Address, а не байтовым смещением/512.
+    let table_bytes = num_entries * entry_size;
+    let mut offset = 0;
     for i in 0..num_entries {
-        let byte_offset = i * entry_size;
-        let lba = primary.entries_lba.checked_add((byte_offset / ss) as u64).ok_or(FsError::InvalidPath)?;
-        let in_sector = byte_offset % ss;
-        if in_sector + entry_size > ss {
-            // Запись на границе секторов — читаем два сектора подряд.
-            let mut two = alloc::vec![0u8; ss * 2];
-            disk.read_lba(lba, &mut two[..ss])?;
-            disk.read_lba(lba.checked_add(1).ok_or(FsError::InvalidPath)?, &mut two[ss..])?;
-            part[..entry_size]
-                .copy_from_slice(&two[in_sector..in_sector + entry_size]);
-        } else {
-            let mut sector = alloc::vec![0u8; ss];
-            disk.read_lba(lba, &mut sector)?;
-            part[..entry_size]
-                .copy_from_slice(&sector[in_sector..in_sector + entry_size]);
+        let mut copied = 0;
+        while copied < entry_size {
+            let within = offset % ss;
+            if within == 0 {
+                let block = (offset / ss) as u64;
+                // Checked exclusive table ends above bound both additions.
+                disk.read_lba(primary.entries_lba + block, &mut hdr)?;
+                disk.read_lba(backup.entries_lba + block, &mut mirror)?;
+                let n = ss.min(table_bytes - offset);
+                if hdr[..n] != mirror[..n] { return Err(FsError::InvalidPath); }
+                entries_crc = crc32_update(entries_crc, &hdr[..n]);
+            }
+            let n = (entry_size - copied).min(ss - within);
+            part[copied..copied + n].copy_from_slice(&hdr[within..within + n]);
+            copied += n;
+            offset += n;
         }
-        let entry = &part[..entry_size];
-        entries_crc = crc32_update(entries_crc, entry);
+        let entry = &part[..];
 
         // Нулевой type GUID = неиспользуемая запись.
         if entry[..16].iter().all(|&b| b == 0) { continue; }
@@ -383,7 +388,6 @@ fn parse_gpt(disk: &mut dyn DiskIo, capacity: u64) -> Result<Option<Vec<Partitio
         if first < primary.first_usable || first > last || last > primary.last_usable {
             return Err(FsError::InvalidPath);
         }
-
         // GPT хранит LBA в логических секторах устройства. Внутри ядра все
         // разделы живут в 512-байтных единицах, поэтому на 4Kn умножаем на 8.
         let start_lba = first.checked_mul(ratio).ok_or(FsError::InvalidPath)?;
@@ -441,6 +445,8 @@ pub fn read_partitions(disk: &mut dyn DiskIo, capacity: u64) -> Result<Vec<Parti
         }
     };
     if parts.iter().any(|p| !p.fits(capacity)) { return Err(FsError::InvalidPath); }
+    // GPT entries are untrusted even when their CRC is valid. Reject aliases
+    // here just like MBR/EBR so mount windows cannot expose the same sectors twice.
     for (i, p) in parts.iter().enumerate() {
         if parts[..i].iter().any(|q| {
             p.start_lba < q.start_lba + q.sectors && q.start_lba < p.start_lba + p.sectors
@@ -521,6 +527,10 @@ pub(super) fn probe_fs_type(disk: &mut dyn DiskIo) -> Result<&'static str, FsErr
     // "сектор 2" как 512-байтный.
     let mut s = [0u8; 2048];
     disk.read(0, &mut s)?;
+
+    if &s[..8] == b"VIBRAFS1" && u32::from_le_bytes([s[8], s[9], s[10], s[11]]) == 1 {
+        return Ok("vibrafs");
+    }
 
     // NTFS: OEM ID "NTFS    " по смещению 3.
     if &s[3..11] == b"NTFS    " { return Ok("ntfs"); }

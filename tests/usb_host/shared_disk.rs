@@ -45,7 +45,9 @@ fn reject_cache(asc: u8, deferred: bool) {
         model.attention_on = Some(0x35);
         model.sense = Some([5, asc, 0]);
         model.deferred_sense = deferred;
-        model.reject_cache_16 = asc == 0x20;
+        model.reject_cache_10 = asc == 0x24 && !deferred;
+        model.reject_cache_16 = !deferred;
+        model.cache_16_sense = Some([5, 0x20, 0]);
     });
 }
 
@@ -56,7 +58,8 @@ fn clean_usb_cache_rejection_preserves_ro_and_admits_new_usb_devices() {
         let mut other_volume = disk.open_ro(32, 32).unwrap();
         let mut rw = disk.open_rw(0, 32).unwrap();
         reject_cache(asc, false);
-        let rejected = Err(FsError::UsbCacheRejected(asc));
+        let rejected_asc = if asc == 0x24 { 0x20 } else { asc };
+        let rejected = Err(FsError::UsbCacheRejected(rejected_asc));
         assert_eq!(rw.flush(), rejected);
         assert_eq!(rw.flush(), rejected);
         assert_eq!(rw.write(0, &[42; 512]), rejected);
@@ -67,12 +70,17 @@ fn clean_usb_cache_rejection_preserves_ro_and_admits_new_usb_devices() {
         disk.open_ro(0, 32).unwrap().read(0, &mut [0; 512]).unwrap();
         configure(|model| {
             let mut expected = vec![0, 0x12, 0x25, 0x35, 3];
-            if asc == 0x20 { expected.extend([0x91, 3]); }
+            expected.extend([0x91, 3]);
             expected.extend([0x28, 0x28]);
             assert_eq!(model.commands, expected); // no WRITE or repeated barrier
         });
 
         let another = register(&table, 43, 2).unwrap();
+        configure(|model| {
+            model.reject_cache_10 = false;
+            model.reject_cache_16 = false;
+            model.attention_on = None;
+        });
         another.open_rw(0, 32).unwrap().flush().unwrap();
         disk.revoke();
         let replacement = register(&table, 44, 1).unwrap();
@@ -90,7 +98,7 @@ fn usb_cache_rejection_with_unflushed_write_on_another_volume_quarantines() {
     writer.write(0, &[42; 512]).unwrap();
     let mut barrier = disk.open_rw(32, 32).unwrap();
     reject_cache(0x24, false);
-    assert_eq!(barrier.flush(), Err(FsError::UsbCacheRejected(0x24)));
+    assert_eq!(barrier.flush(), Err(FsError::UsbCacheRejected(0x20)));
     assert_quarantined(&table, &disk, &mut writer);
 }
 

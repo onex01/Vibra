@@ -1,9 +1,16 @@
-// Network — базовый TCP/IP стек Vibra OS.
-// Ethernet + ARP + IP + ICMP.
-// Использует e1000 драйвер для передачи кадров.
+// Polling Ethernet/IPv4 stack for e1000, RTL8139 and virtio-net.
 
 pub mod arp;
+pub mod dhcp;
+pub mod profile;
 pub mod ip;
+pub mod udp;
+pub mod dns;
+pub mod tcp;
+pub mod tcp_server;
+pub mod ssh;
+pub mod netlog;
+pub mod http;
 pub mod icmp;
 
 use crate::println;
@@ -32,6 +39,7 @@ pub struct NetInterface {
     ip: [u8; 4],
     gateway: [u8; 4],
     subnet_mask: [u8; 4],
+    lease: Option<(dhcp::Lease, u64)>,
 }
 
 static NET_INTERFACE: Mutex<Option<NetInterface>> = Mutex::new(None);
@@ -39,11 +47,15 @@ static NET_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 /// Инициализация сети
 pub fn init(mac: [u8; 6]) {
+    init_interface(mac, true);
+}
+
+pub fn init_interface(mac: [u8; 6], qemu: bool) {
     // IP адрес QEMU user-mode networking: 10.0.2.15
     // Шлюз (DHCP server): 10.0.2.2
-    let ip = [10, 0, 2, 15];
-    let gateway = [10, 0, 2, 2];
-    let subnet_mask = [255, 255, 255, 0];
+    let ip = if qemu { [10, 0, 2, 15] } else { [0; 4] };
+    let gateway = if qemu { [10, 0, 2, 2] } else { [0; 4] };
+    let subnet_mask = if qemu { [255, 255, 255, 0] } else { [0; 4] };
 
     println!("[NET] Initializing network interface...");
     println!("[NET] MAC: {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
@@ -57,6 +69,7 @@ pub fn init(mac: [u8; 6]) {
         ip,
         gateway,
         subnet_mask,
+        lease: None,
     });
     NET_INITIALIZED.store(true, Ordering::SeqCst);
     println!("[NET] Network interface initialized");
@@ -70,8 +83,77 @@ pub fn get_local_mac() -> [u8; 6] {
     }
 }
 
+impl NetInterface {
+    fn invalidate_lease(&mut self) {
+        self.ip = [0; 4];
+        self.gateway = [0; 4];
+        self.subnet_mask = [0; 4];
+        self.lease = None;
+    }
+}
+
+fn current_lease() -> Option<(dhcp::Lease, u64)> {
+    let now = crate::timer::uptime_ms();
+    let mut guard = NET_INTERFACE.lock();
+    let iface = guard.as_mut()?;
+    let (lease, end) = iface.lease?;
+    if now >= end {
+        iface.invalidate_lease();
+        return None;
+    }
+    Some((lease, (end - now).div_ceil(1000)))
+}
+
+pub fn lease_remaining() -> Option<u64> {
+    current_lease().map(|(_, remaining)| remaining)
+}
+
+pub fn configure_dhcp(renew: bool) -> Result<dhcp::Lease, dhcp::Error> {
+    let previous = if renew { Some(current_lease().ok_or(dhcp::Error::NoLease)?.0) } else { None };
+    let response = dhcp::request(previous);
+    let now = crate::timer::uptime_ms();
+    let mut guard = NET_INTERFACE.lock();
+    let iface = guard.as_mut().ok_or(dhcp::Error::Send)?;
+    if renew && response == Err(dhcp::Error::Rejected) {
+        iface.invalidate_lease();
+    }
+    let lease = response?;
+    iface.ip = lease.ip;
+    iface.gateway = lease.router;
+    iface.subnet_mask = lease.mask;
+    iface.lease = Some((lease, now.saturating_add(u64::from(lease.seconds) * 1000)));
+    drop(guard);
+    arp::ARP_TABLE.lock().clear();
+    *dns::SERVER.lock() = lease.dns.into();
+    Ok(lease)
+}
+
+/// Apply a selected profile outside the settings disk operation. Starting
+/// DHCP must not leave the default QEMU address active on a different LAN.
+pub fn apply_profile(profile: profile::Profile) -> Result<(), dhcp::Error> {
+    use profile::Profile;
+    let (ip, mask, router) = match profile {
+        Profile::Default if crate::drivers::e1000::manual_port() => ([0; 4], [0; 4], [0; 4]),
+        Profile::Default => ([10, 0, 2, 15], [255, 255, 255, 0], [10, 0, 2, 2]),
+        Profile::Static(config) => config.parts(),
+        Profile::Dhcp => ([0; 4], [0; 4], [0; 4]),
+    };
+    {
+        let mut guard = NET_INTERFACE.lock();
+        let iface = guard.as_mut().ok_or(dhcp::Error::Send)?;
+        iface.ip = ip;
+        iface.gateway = router;
+        iface.subnet_mask = mask;
+        iface.lease = None;
+    }
+    arp::ARP_TABLE.lock().clear();
+    if profile == Profile::Dhcp { configure_dhcp(false)?; }
+    Ok(())
+}
+
 /// Получить IP адрес локального интерфейса
 pub fn get_local_ip() -> [u8; 4] {
+    current_lease();
     match NET_INTERFACE.lock().as_ref() {
         Some(iface) => iface.ip,
         None => [0; 4],
@@ -100,7 +182,7 @@ pub fn is_initialized() -> bool {
 }
 
 /// Отправить Ethernet кадр
-pub fn send_ethernet(dst: [u8; 6], ether_type: u16, payload: &[u8]) {
+pub fn send_ethernet(dst: [u8; 6], ether_type: u16, payload: &[u8]) -> bool {
     let src = get_local_mac();
 
     // Ethernet заголовок: 14 байт
@@ -110,15 +192,24 @@ pub fn send_ethernet(dst: [u8; 6], ether_type: u16, payload: &[u8]) {
     frame[12..14].copy_from_slice(&ether_type.to_be_bytes());
     frame[14..].copy_from_slice(payload);
 
-    if crate::drivers::e1000::send_packet(&frame) {
+    let sent = if crate::drivers::e1000::get_mac().is_some() {
+        crate::drivers::e1000::send_packet(&frame)
+    } else if crate::drivers::rtl8139::get_mac().is_some() {
+        crate::drivers::rtl8139::send_packet(&frame)
+    } else {
+        crate::drivers::virtio_net::send_packet(&frame)
+    };
+    if sent {
         TX_PACKETS.fetch_add(1, Ordering::Relaxed);
         TX_BYTES.fetch_add(frame.len() as u64, Ordering::Relaxed);
     }
+    sent
 }
 
 /// Получить данные из ARP таблицы (для ifconfig)
 pub fn get_arp_table() -> alloc::vec::Vec<arp::ArpEntry> {
-    let table = arp::ARP_TABLE.lock();
+    let mut table = arp::ARP_TABLE.lock();
+    arp::expire(&mut table);
     table.clone()
 }
 
@@ -165,7 +256,8 @@ pub fn poll_recv_once() {
     }
 
     let mut buf = [0u8; 2048];
-    while let Some(len) = crate::drivers::e1000::recv_packet(&mut buf) {
+    for _ in 0..64 {
+        let Some(len) = recv_driver_packet(&mut buf) else { break };
         handle_ethernet(&buf[..len]);
     }
 }
@@ -177,23 +269,17 @@ pub fn poll_recv() {
     }
 
     let mut buf = [0u8; 2048];
-    if let Some(len) = crate::drivers::e1000::recv_packet(&mut buf) {
+    if let Some(len) = recv_driver_packet(&mut buf) {
         handle_ethernet(&buf[..len]);
     }
 }
 
-// ===== Статический буфер для приёма =====
-static mut NET_BUF: [u8; 2048] = [0; 2048];
-
-/// Опрос с использованием статического буфера
-pub fn poll_recv_static() {
-    if !NET_INITIALIZED.load(Ordering::Relaxed) {
-        return;
-    }
-
-    unsafe {
-        if let Some(len) = crate::drivers::e1000::recv_packet(&mut NET_BUF) {
-            handle_ethernet(&NET_BUF[..len]);
-        }
+fn recv_driver_packet(buf: &mut [u8]) -> Option<usize> {
+    if crate::drivers::e1000::get_mac().is_some() {
+        crate::drivers::e1000::recv_packet(buf)
+    } else if crate::drivers::rtl8139::get_mac().is_some() {
+        crate::drivers::rtl8139::recv_packet(buf)
+    } else {
+        crate::drivers::virtio_net::recv_packet(buf)
     }
 }

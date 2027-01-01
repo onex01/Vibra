@@ -2,8 +2,8 @@
 # build-usb-debug.sh — загрузочная флешка с отдельными разделами для ядра и лога.
 #
 # Раскладка (GPT, UEFI):
-#   1. VIBRA-ESP  — FAT32: Limine (BOOTX64.EFI) + limine.conf
-#   2. VIBRA      — FAT32: kernel.elf (Limine грузит его как boot(2):/kernel.elf)
+#   1. VIBRA-ESP  — FAT32: Limine + limine.conf + kernel.elf (boot():)
+#   2. VIBRA      — FAT32: дополнительная копия kernel.elf
 #   3. VIBRALOG   — FAT32: пустой /VIBRA.LOG (ядро допишет)
 #
 # Ядро ищет раздел по метке тома (BPB 0x47), а не по номеру: метка VIBRALOG
@@ -58,7 +58,12 @@ if (( size_mb < esp_mb + kernel_mb + 64 )); then
 fi
 
 mkdir -p "$build_dir" "$(dirname "$image")"
-rm -f "$image"
+if [[ -e "$image" && "${USB_DEBUG_OVERWRITE:-0}" != "1" ]]; then
+    echo "refusing to overwrite existing image: $image" >&2
+    echo "choose USB_DEBUG_IMAGE=... or set USB_DEBUG_OVERWRITE=1" >&2
+    exit 1
+fi
+if [[ "${USB_DEBUG_OVERWRITE:-0}" == "1" ]]; then rm -f "$image"; fi
 
 esp_sectors=$((esp_mb * 2048))
 kernel_start=$((esp_start + esp_sectors))
@@ -71,26 +76,26 @@ kernel_image="$(mktemp "$build_dir/usb-debug-kernel.XXXXXX.img")"
 log_image="$(mktemp "$build_dir/usb-debug-log.XXXXXX.img")"
 trap 'rm -f "$esp_image" "$kernel_image" "$log_image"' EXIT
 
+image_tmp="$(mktemp "$(dirname "$image")/.vibra-usb.XXXXXX.img")"
+trap 'rm -f "$esp_image" "$kernel_image" "$log_image" "$image_tmp"' EXIT
+
 echo "==> Creating GPT image ($size_mb MiB: ESP ${esp_mb} + VIBRA ${kernel_mb} + VIBRALOG)"
-truncate -s "${size_mb}M" "$image"
+truncate -s "${size_mb}M" "$image_tmp"
 printf 'label: gpt\nunit: sectors\nfirst-lba: %s\n\nstart=%s, size=%s, type=U, name="VIBRA-ESP"\nstart=%s, size=%s, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name="VIBRA"\nstart=%s, size=%s, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name="VIBRALOG"\n' \
     "$esp_start" "$esp_start" "$esp_sectors" "$kernel_start" "$kernel_sectors" "$log_start" "$log_sectors" \
-    | sfdisk --wipe always "$image" >/dev/null
+    | sfdisk --wipe always "$image_tmp" >/dev/null
 
 echo "==> Building EFI System Partition (Limine)"
-dd if=/dev/zero of="$esp_image" bs=512 count="$esp_sectors" status=none
-mkfs.fat -F 32 -n VIBRA-ESP "$esp_image" >/dev/null
-mmd -i "$esp_image" ::/EFI ::/EFI/BOOT ::/limine
-mcopy -o -i "$esp_image" "$limine_dir/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
-mcopy -o -i "$esp_image" "$repo_root/limine-debug.conf" ::/limine/limine.conf
-dd if="$esp_image" of="$image" bs=512 seek="$esp_start" conv=notrunc status=none
+KERNEL_ELF="$kernel" LIMINE_DIR="$limine_dir" \
+    bash "$repo_root/scripts/build-debug-esp.sh" "$esp_image" "$esp_mb"
+dd if="$esp_image" of="$image_tmp" bs=512 seek="$esp_start" conv=notrunc status=none
 
 echo "==> Building VIBRA partition (kernel)"
 dd if=/dev/zero of="$kernel_image" bs=512 count="$kernel_sectors" status=none
 mkfs.fat -F 32 -n VIBRA "$kernel_image" >/dev/null
 mcopy -o -i "$kernel_image" "$kernel" ::/kernel.elf
 mcopy -o -i "$kernel_image" "$repo_root/limine-debug.conf" ::/limine.conf
-dd if="$kernel_image" of="$image" bs=512 seek="$kernel_start" conv=notrunc status=none
+dd if="$kernel_image" of="$image_tmp" bs=512 seek="$kernel_start" conv=notrunc status=none
 
 echo "==> Building VIBRALOG partition"
 dd if=/dev/zero of="$log_image" bs=512 count="$log_sectors" status=none
@@ -99,18 +104,20 @@ mkfs.fat -F 32 -n VIBRALOG "$log_image" >/dev/null
 : > "$build_dir/empty.log"
 mcopy -i "$log_image" "$build_dir/empty.log" ::/VIBRA.LOG
 rm -f "$build_dir/empty.log"
-dd if="$log_image" of="$image" bs=512 seek="$log_start" conv=notrunc status=none
+dd if="$log_image" of="$image_tmp" bs=512 seek="$log_start" conv=notrunc status=none
+sfdisk --verify "$image_tmp"
+mdir -i "$image_tmp@@$((esp_start * 512))" ::/limine >/dev/null
+mdir -i "$image_tmp@@$((kernel_start * 512))" ::/ >/dev/null
+mdir -i "$image_tmp@@$((log_start * 512))" ::/ | sed 's/^/    /'
 
-sfdisk --verify "$image"
-mdir -i "$image@@$((esp_start * 512))" ::/limine >/dev/null
-mdir -i "$image@@$((kernel_start * 512))" ::/ >/dev/null
-mdir -i "$image@@$((log_start * 512))" ::/ | sed 's/^/    /'
+mv -n "$image_tmp" "$image"
+if [[ -e "$image_tmp" ]]; then echo "refusing to replace concurrently-created image: $image" >&2; exit 1; fi
 
 echo
 echo "USB debug image ready: $image"
 echo "  ESP:      offset $((esp_start * 512)) bytes, label VIBRA-ESP"
 echo "  VIBRA:    offset $((kernel_start * 512)) bytes, label VIBRA"
 echo "  VIBRALOG: offset $((log_start * 512)) bytes, label VIBRALOG"
-echo "Flash: sudo dd if=$image of=/dev/sdX bs=4M status=progress"
+echo "Image only; no physical device was modified. Verify the target carefully before flashing."
 echo "Read the log afterwards: scripts/read-boot-log.sh /dev/sdX"
 echo "No physical device was modified."

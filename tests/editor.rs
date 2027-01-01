@@ -4,8 +4,12 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 pub use std::println;
 
+#[path = "../kernel/src/random.rs"]
+pub mod random;
+
 #[path = "../kernel/src/commands/edit.rs"]
 mod edit;
+mod net { pub fn poll_recv_once() {} pub mod netlog { pub fn poll() {} } pub mod profile { include!("../kernel/src/net/profile.rs"); } }
 #[path = "../kernel/src/fs/mod.rs"]
 pub mod fs;
 #[path = "host/memdisk.rs"]

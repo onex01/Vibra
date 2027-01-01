@@ -28,7 +28,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use limine::request::ExecutableCmdlineRequest;
 use spin::{Lazy, Mutex};
 
-static CMDLINE: ExecutableCmdlineRequest = ExecutableCmdlineRequest::new();
+pub(crate) static CMDLINE: ExecutableCmdlineRequest = ExecutableCmdlineRequest::new();
 // Запоминаем только значение политики, без ссылки на память загрузчика.
 static POLICY: Lazy<Policy> = Lazy::new(|| {
     CMDLINE

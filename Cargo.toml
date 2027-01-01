@@ -1,6 +1,7 @@
 [workspace]
 members = ["kernel", "tests/host"]
 default-members = ["kernel"]
+exclude = ["vendor/sunset"]
 resolver = "2"
 
 # Профили ОБЯЗАНЫ жить в корневом Cargo.toml: в членах workspace они

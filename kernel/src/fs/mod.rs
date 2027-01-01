@@ -1,5 +1,10 @@
 pub(crate) mod slot;
 mod operations;
+pub(crate) mod settings;
+pub(crate) mod config_archive;
+pub(crate) mod service_config;
+pub(crate) mod system_config;
+pub(crate) mod install;
 pub use operations::*;
 mod transfer;
 #[cfg_attr(not(test), allow(dead_code))] // No production backend uses the contract yet.
@@ -12,6 +17,7 @@ pub mod ramfs;
 pub mod fat32;
 mod fat_timestamp;
 pub mod ext2;
+pub mod vibrafs;
 pub mod ntfs;
 pub mod exfat;
 mod btrfs;
@@ -21,6 +27,7 @@ pub mod partition;
 #[cfg(not(test))]
 pub mod blockdev;
 pub mod disk_manager;
+mod disk_probe;
 #[cfg(not(test))]
 pub mod procfs;
 #[cfg(not(test))]
@@ -70,7 +77,7 @@ pub fn init_filesystem() {
     // (/os, /os/kernel, /os/boot, /lib, /apps/*), который дублировал данные
     // команд version/uname/mount и никем не читался.
     let dirs = [
-        "/dev", "/proc", "/sys", "/tmp", "/mnt", "/cfg",
+        "/dev", "/proc", "/sys", "/tmp", "/mnt", "/etc", "/etc/ssh",
         "/var", "/var/log",
         "/home", "/home/root", "/home/user",
     ];
@@ -78,19 +85,17 @@ pub fn init_filesystem() {
         ramfs.mkdir(dir).ok();
     }
 
-    // /cfg — единственное место конфигурации (hostname читает его напрямую).
-    let files: [(&str, &[u8]); 2] = [
-        ("/cfg/hostname", b"vibra"),
-        (
-            "/cfg/passwd",
-            b"root:x:0:0:root:/home/root:/bin/sh\nuser:x:1000:1000:user:/home/user:/bin/sh\n",
-        ),
-    ];
-
-    for (path, data) in &files {
-        let _ = ramfs.remove(path);
-        if ramfs.create(path).is_ok() {
-            let _ = ramfs.write_data(path, data);
+    // Every editable configuration file has an explicit consumer. Services
+    // and disk mounts remain opt-in after restoring the configuration text.
+    for result in [settings::initialize(&mut ramfs),
+        service_config::initialize(&mut ramfs), system_config::initialize(&mut ramfs)] {
+        if let Err(error) = result {
+            crate::println!("[CONFIG] Cannot initialize files ({:?})", error);
+        }
+    }
+    if let Ok(mut file) = ramfs.create("/etc/README") {
+        if let Err(error) = file.write(include_bytes!("../../../docs/configuration.md")) {
+            crate::println!("[CONFIG] Cannot write configuration guide ({:?})", error);
         }
     }
 
@@ -125,10 +130,6 @@ pub fn init_filesystem() {
         Err(e) => crate::println!("[FS] devtmpfs mount failed: {:?}", e),
     }
 
-    // /cfg/fstab собирается из реальной таблицы монтирования: статический
-    // текст дублировал `mount` и мог разойтись с фактическим состоянием.
-    write_fstab(&mut ramfs);
-
     // Принудительная инициализация Lazy
     Lazy::force(&VFS_MANAGER);
 }
@@ -145,20 +146,6 @@ pub(crate) fn init_block_devices() {
     *DISK_MANAGER.lock() = mgr;
     if found > 0 {
         crate::println!("[FS] block devices registered: {}", found);
-    }
-}
-
-/// Пересобрать `/cfg/fstab` из текущей таблицы монтирования.
-#[cfg(not(test))]
-fn write_fstab(ramfs: &mut ramfs::RamFs) {
-    let mut body = String::from("# mountpoint  filesystem\n");
-    for entry in list_mounts() {
-        body.push_str(&entry);
-        body.push('\n');
-    }
-    let _ = ramfs.remove("/cfg/fstab");
-    if ramfs.create("/cfg/fstab").is_ok() {
-        let _ = ramfs.write_data("/cfg/fstab", body.as_bytes());
     }
 }
 
@@ -354,7 +341,7 @@ pub fn mount_exfat(path: &str, disk: Box<dyn DiskIo>) -> Result<(), FsError> {
 
 /// Open once, before probing, and retain the same admission through mount.
 pub(crate) fn mount_entry(path: &str, entry: &disk_manager::DiskEntry, write: bool, fs_type: &str) -> Result<&'static str, FsError> {
-    if write && !matches!(fs_type, "auto" | "fat32" | "vfat") {
+    if write && !matches!(fs_type, "auto" | "fat32" | "vfat" | "vibrafs") {
         return Err(FsError::ReadOnly);
     }
     // Explicit FAT32 RW cannot alias a partition table as a superfloppy.
@@ -379,6 +366,13 @@ pub(crate) fn mount_entry(path: &str, entry: &disk_manager::DiskEntry, write: bo
             fs.mount()?;
             mount_fs(path, Box::new(fs), !write)?;
             Ok("fat32")
+        }
+        "vibrafs" => {
+            if !write { return Err(FsError::ReadOnly); }
+            let mut fs = vibrafs::VibraFs::new(disk)?;
+            fs.mount()?;
+            mount_fs(path, Box::new(fs), false)?;
+            Ok("vibrafs")
         }
         "ext" | "ext2" | "ext3" | "ext4" => {
             if write {
@@ -460,15 +454,18 @@ fn resolve_fs(path: &str) -> Result<(mount::FsHandle, String, bool), FsError> {
     Ok((handle, relative_path, readonly))
 }
 
+/// Inspect an exact mount without holding the mount table across disk I/O.
+pub fn allocation_report(path: &str, check_owners: bool) -> Result<AllocationReport, FsError> {
+    let path = resolve_path(&get_current_dir(), path);
+    let (handle, _) = VFS_MANAGER.mount_table.lock().exact_handle(&path)?;
+    handle.with(|fs| fs.allocation_report(check_owners))
+}
+
 /// Попытаться найти и открыть файл через VFS.
 pub fn vfs_open(path: &str) -> Result<Box<dyn File>, FsError> {
     let (handle, target, readonly) = resolve_fs(path)?;
     let file = handle.with(|fs| fs.open(&target))?;
-    if readonly {
-        Ok(Box::new(vfs::ReadOnlyFile { inner: file }))
-    } else {
-        Ok(file)
-    }
+    Ok(Box::new(vfs::MountedFile { inner: file, readonly, _mount: handle }))
 }
 
 /// Попытаться создать файл через VFS
@@ -477,7 +474,8 @@ pub fn vfs_create(path: &str) -> Result<Box<dyn File>, FsError> {
     if readonly {
         return Err(FsError::ReadOnly);
     }
-    handle.with(|fs| fs.create(&target))
+    let file = handle.with(|fs| fs.create(&target))?;
+    Ok(Box::new(vfs::MountedFile { inner: file, readonly, _mount: handle }))
 }
 
 /// Получить содержимое директории через VFS
@@ -548,7 +546,12 @@ fn unmount_mode(path: &str, force: bool) -> Result<Option<FsError>, FsError> {
     let path = resolve_path("/", path);
     if path == "/" { return Err(FsError::PermissionDenied); }
     let (handle, readonly) = VFS_MANAGER.mount_table.lock().exact_handle(&path)?;
-    handle.with(|fs| {
+    // Take the driver out of circulation before counting outstanding users.
+    // A racing lookup cannot reopen a detached mount after unmount succeeds.
+    let mut fs = handle.0.lock().take().ok_or(FsError::Busy)?;
+    let result = (|| {
+        // The table and this unmount each own one reference.
+        if alloc::sync::Arc::strong_count(&handle) != 2 { return Err(FsError::Busy); }
         let unsynced = match fs.unmount() {
             Ok(()) => None,
             Err(error @ FsError::IoError) if force && !readonly && fs.is_unavailable_usb() => Some(error),
@@ -556,5 +559,7 @@ fn unmount_mode(path: &str, force: bool) -> Result<Option<FsError>, FsError> {
         };
         VFS_MANAGER.mount_table.lock().remove_unmounted(&path, &handle)?;
         Ok(unsynced)
-    })
+    })();
+    if result.is_err() { *handle.0.lock() = Some(fs); }
+    result
 }

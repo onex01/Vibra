@@ -14,7 +14,8 @@ use crate::memory::dma::DmaBuffer;
 use crate::println;
 use alloc::string::String;
 use alloc::vec::Vec;
-use spin::Mutex;
+use super::controllers::Controllers;
+use super::storage::BulkWait;
 
 const TRB_SIZE: usize = 16;
 const RING_TRBS: usize = 256;
@@ -174,6 +175,7 @@ pub fn speed_name(speed: u32) -> &'static str {
 /// Ошибки HCD-уровня. Классовые драйверы (storage) переводят их в `FsError`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UsbError {
+    Busy,
     /// Устройство/контроллер исчезли (или слот не найден).
     NoDevice,
     /// Transfer/command не завершился в пределах ограниченного ожидания.
@@ -1656,17 +1658,17 @@ unsafe fn setup_storage(
     true
 }
 
-static XHCI: Mutex<Vec<Controller>> = Mutex::new(Vec::new());
+static XHCI: Controllers<Controller> = Controllers::new();
 
 /// Есть ли хотя бы один инициализированный контроллер.
 pub fn controller_count() -> usize {
-    XHCI.lock().len()
+    XHCI.take().map_or(0, |hosts| hosts.len())
 }
 
 /// Опрашивает event ring всех контроллеров и разбирает события.
 /// Вызывается из `keyboard::poll_key()` и из shell idle path.
 pub fn poll_events() {
-    let mut controllers = match XHCI.try_lock() {
+    let mut controllers = match XHCI.take() {
         Some(guard) => guard,
         None => return,
     };
@@ -1687,10 +1689,10 @@ pub fn poll_keyboard() {
 /// клавиатуры: USB-накопитель до этого не существовал, а зависший порт
 /// блокировал shell. Теперь enumeration явный.
 pub fn enumerate_now() {
-    let mut controllers = match XHCI.try_lock() {
+    let mut controllers = match XHCI.take() {
         Some(guard) => guard,
         None => {
-            println!("[xHCI] enumeration skipped: controller lock is busy");
+            println!("[xHCI] enumeration skipped: controller is busy");
             return;
         }
     };
@@ -1736,15 +1738,10 @@ unsafe fn remove_port_devices(ctrl: &mut Controller, port: u8) {
 
 /// Обработать изменения на корневых портах (hotplug).
 ///
-/// Возвращает `(подключено, отключено)`. Вызывается из shell, поэтому
-/// использует `try_lock`: если драйвер занят длинной передачей, опрос
-/// пропускается и повторится в следующий раз.
+/// Откладывает опрос, если контроллеры уже обрабатывают передачу.
 pub fn poll_hotplug() -> (usize, usize) {
-    // Область видимости лока ограничена явно: `refresh_usb` ниже перечисляет
-    // накопители через `xhci::bulk`, а тот берёт `XHCI.lock()` — с уже
-    // захваченным локом это был бы дедлок.
     let (added, removed) = {
-        let mut controllers = match XHCI.try_lock() {
+        let mut controllers = match XHCI.take() {
             Some(guard) => guard,
             None => return (0, 0),
         };
@@ -1844,7 +1841,7 @@ pub fn poll_hotplug() -> (usize, usize) {
 /// Сбросить счётчики неудачных перечислений, чтобы `diag usb retry` мог
 /// повторить попытку не дожидаясь переподключения устройства.
 pub fn retry_failed() -> usize {
-    let mut controllers = match XHCI.try_lock() {
+    let mut controllers = match XHCI.take() {
         Some(guard) => guard,
         None => return 0,
     };
@@ -1863,7 +1860,8 @@ pub fn retry_failed() -> usize {
 
 /// Persistent diagnostic snapshot, also available after the device list is gone.
 pub fn command_faults() -> Vec<(usize, String)> {
-    XHCI.lock().iter().enumerate()
+    let Some(hosts) = XHCI.take() else { return Vec::new() };
+    hosts.iter().enumerate()
         .filter_map(|(index, ctrl)| ctrl.command_fault.map(|fault| (index, fault.summary())))
         .collect()
 }
@@ -1888,7 +1886,7 @@ pub struct ExtendedCaps {
 /// показывал `speed 0 (unknown)` и нельзя было понять, в какой половине
 /// списка портов вообще ждать флешку.
 pub fn extended_caps(controller: usize) -> Option<ExtendedCaps> {
-    let controllers = XHCI.try_lock()?;
+    let controllers = XHCI.take()?;
     let ctrl = controllers.get(controller)?;
     Some(ctrl.extended.clone())
 }
@@ -1913,7 +1911,7 @@ pub struct PortStatus {
 /// порты вообще видят подключение, какую скорость отдают и что было
 /// перечислено. Без этого остаётся только гадать по общему логу.
 pub fn ports() -> Vec<PortStatus> {
-    let controllers = match XHCI.try_lock() {
+    let controllers = match XHCI.take() {
         Some(guard) => guard,
         None => return Vec::new(),
     };
@@ -1944,17 +1942,16 @@ pub fn ports() -> Vec<PortStatus> {
 
 /// Все найденные устройства (для `diag usb`).
 pub fn devices() -> Vec<UsbDeviceInfo> {
-    XHCI
-        .lock()
-        .iter()
+    let Some(hosts) = XHCI.take() else { return Vec::new() };
+    hosts.iter()
         .flat_map(|ctrl| ctrl.devices.iter().cloned())
         .collect()
 }
 
 /// Mass storage устройства, готовые к использованию.
-pub fn storage_devices() -> Vec<StorageInfo> {
+pub fn storage_devices() -> Option<Vec<StorageInfo>> {
     let mut result = Vec::new();
-    for (index, ctrl) in XHCI.lock().iter().enumerate() {
+    for (index, ctrl) in XHCI.take()?.iter().enumerate() {
         if ctrl.command_fault.is_some() { continue; }
         for dev in &ctrl.storage {
             if !ctrl.slots.iter().any(|s| s.slot == dev.slot && !s.failed) { continue; }
@@ -1972,7 +1969,7 @@ pub fn storage_devices() -> Vec<StorageInfo> {
             });
         }
     }
-    result
+    Some(result)
 }
 
 /// Control transfer к устройству по слоту.
@@ -1985,7 +1982,7 @@ pub fn control(
     index: u16,
     data: Option<&mut [u8]>,
 ) -> Result<usize, UsbError> {
-    let mut controllers = XHCI.lock();
+    let mut controllers = XHCI.take().ok_or(UsbError::Busy)?;
     let Some(ctrl) = controllers.get_mut(controller) else {
         return Err(UsbError::NoDevice);
     };
@@ -2002,12 +1999,13 @@ pub fn bulk(
     connection: u64,
     dir_in: bool,
     data: &mut [u8],
+    wait: BulkWait,
 ) -> Result<usize, UsbError> {
     if data.is_empty() {
         return Ok(0);
     }
 
-    let mut controllers = XHCI.lock();
+    let mut controllers = XHCI.take().ok_or(UsbError::Busy)?;
     let Some(ctrl) = controllers.get_mut(controller) else {
         return Err(UsbError::NoDevice);
     };
@@ -2029,7 +2027,7 @@ pub fn bulk(
             return Err(UsbError::NoDevice);
         }
         let chunk = (data.len() - done).min(max_transfer.max(512));
-        let got = unsafe { bulk_chunk(ctrl, index, dir_in, dci, &mut data[done..done + chunk]) }?;
+        let got = unsafe { bulk_chunk(ctrl, index, dir_in, dci, &mut data[done..done + chunk], wait) }?;
         done += got;
         // Короткий пакет означает конец transfer.
         if got < chunk {
@@ -2046,6 +2044,7 @@ unsafe fn bulk_chunk(
     dir_in: bool,
     dci: u8,
     data: &mut [u8],
+    wait: BulkWait,
 ) -> Result<usize, UsbError> {
     let size = data.len().checked_mul(2).ok_or(UsbError::NoMemory)?;
     let Some(mut dma) = OwnedDma::allocate(ctrl.ac64, size) else {
@@ -2070,7 +2069,7 @@ unsafe fn bulk_chunk(
     ring.push(phys, data.len() as u32, trb_control);
     ctrl.doorbell(slot, dci as u32);
 
-    let event = ctrl.wait_transfer_event(slot, dci, trb, BULK_TIMEOUT_MS);
+    let event = ctrl.wait_transfer_event(slot, dci, trb, wait.timeout_ms(BULK_TIMEOUT_MS));
     let result = match event {
         Some((CC_SUCCESS | CC_SHORT_PACKET, residual)) => {
             let received = data.len().saturating_sub(residual);
@@ -2105,7 +2104,7 @@ unsafe fn bulk_chunk(
 /// Вызывается после STALL/timeout: без сброса BOT-сессия остаётся в
 /// рассогласованном состоянии (CSW от предыдущей команды).
 pub fn resolve_stall(controller: usize, slot: u8, connection: u64) -> Result<(), UsbError> {
-    let mut controllers = XHCI.lock();
+    let mut controllers = XHCI.take().ok_or(UsbError::Busy)?;
     let Some(ctrl) = controllers.get_mut(controller) else {
         return Err(UsbError::NoDevice);
     };
@@ -2130,7 +2129,7 @@ pub fn resolve_stall(controller: usize, slot: u8, connection: u64) -> Result<(),
 
 /// Краткий статус для `diag keyboard`.
 pub fn keyboard_status() -> String {
-    let controllers = XHCI.lock();
+    let Some(controllers) = XHCI.take() else { return String::from("xHCI busy") };
     if controllers.is_empty() {
         return String::from("no xHCI controller");
     }
@@ -2259,6 +2258,12 @@ unsafe fn bios_handoff(mmio: u64, hccparams1: u32) {
     }
 }
 
+/// Snapshot only after requesting firmware ownership transfer.
+unsafe fn handoff_caps(mmio: u64, hccparams1: u32) -> ExtendedCaps {
+    bios_handoff(mmio, hccparams1);
+    parse_extended_caps(mmio, hccparams1)
+}
+
 /// Регистры маршрутизации портов Intel в PCI-конфигурации xHCI.
 ///
 /// На чипсетах Intel USB2-порт физически может быть отдан либо EHCI, либо
@@ -2290,14 +2295,18 @@ pub fn enable_intel_port_routing(bus: u8, dev: u8, func: u8) -> Option<(u32, u32
         // Маска 0 у обоих регистров означает, что маршрутизации здесь нет
         // (не Intel PCH или порты не переключаются). Тогда не пишем ничего:
         // 0xD0..0xDC у чужих контроллеров заняты под другое.
-        if mask2 == 0 && mask3 == 0 {
+        if (mask2 == 0 && mask3 == 0)
+            || [before2, mask2, before3, mask3].contains(&u32::MAX)
+        {
             return None;
         }
 
-        // Значения те же, что у Linux: все 16 линий USB2 и 4 линии USB3.
-        // Контроллер сам оставит только реализованные биты.
-        crate::drivers::pci::pci_write_u32_config(bus, dev, func, USB_INTEL_XUSB2PR, 0x0000_FFFF);
-        crate::drivers::pci::pci_write_u32_config(bus, dev, func, USB_INTEL_USB3_PSSEN, 0x0000_000F);
+        // Enable SuperSpeed terminations before switching the USB2 wires.
+        // Otherwise a USB3 device may initially connect at USB2 speed.
+        // USB2PRM/USB3PRM identify the switchable ports. Fixed 16/4-port
+        // constants both write unadvertised bits and miss larger port sets.
+        crate::drivers::pci::pci_write_u32_config(bus, dev, func, USB_INTEL_USB3_PSSEN, mask3);
+        crate::drivers::pci::pci_write_u32_config(bus, dev, func, USB_INTEL_XUSB2PR, mask2);
 
         let after2 = crate::drivers::pci::pci_read_u32_config(
             bus, dev, func, USB_INTEL_XUSB2PR,
@@ -2379,7 +2388,9 @@ pub fn init_controller(bar_phys: u64, mmio_virt: u64) -> bool {
             println!("[xHCI] no xECP (no supported protocol info)");
         }
 
-        bios_handoff(mmio_virt, hccparams1);
+        // Store the state after the ownership request. A pre-handoff snapshot
+        // would keep reporting bios_owned even after firmware released it.
+        let extended = handoff_caps(mmio_virt, hccparams1);
 
         // 1. Останавливаем контроллер, если он запущен.
         if rd32(op + USBSTS) & USBSTS_HCH == 0 {
@@ -2541,7 +2552,7 @@ pub fn init_controller(bar_phys: u64, mmio_virt: u64) -> bool {
             "[xHCI] {:#x}: running, enumeration deferred (scratchpad {} page(s))",
             bar_phys, controller.scratchpad_pages
         );
-        XHCI.lock().push(controller);
+        XHCI.take().expect("exclusive USB init").push(controller);
         true
     }
 }
@@ -2624,6 +2635,25 @@ mod tests {
 
     unsafe fn completion(ctrl: &Controller, index: usize, ptr: u64, slot: u8, code: u32) {
         ctrl.ev.write_trb(index, ptr, code << 24, command_control(TRB_COMMAND_COMPLETION, slot, 0) | 1);
+    }
+
+    #[test]
+    fn legacy_diagnostics_use_post_handoff_ownership() {
+        let mut mmio = [0u32; 64];
+        let base = mmio.as_mut_ptr() as u64;
+        let hcc = 0x10 << 16; // extended capability at byte 0x40
+        mmio[0x40 / 4] = 1 | (1 << 16);
+        mmio[0x44 / 4] = u32::MAX;
+        assert!(unsafe { parse_extended_caps(base, hcc) }.bios_owned);
+        crate::timer::with_ticking_clock(4, move || unsafe {
+            wr32(base + 0x40, rd32(base + 0x40) & !(1 << 16));
+        }, || {
+            let caps = unsafe { handoff_caps(base, hcc) };
+            assert!(caps.legacy_support);
+            assert!(!caps.bios_owned);
+            assert!(caps.os_owned);
+        });
+        assert_eq!(mmio[0x44 / 4], 0);
     }
 
     #[test]
@@ -2925,11 +2955,11 @@ mod tests {
         // First port remains physically connected. Disconnect the last
         // port, but don't acknowledge Disable Slot on the command ring.
         unsafe { wr32(ctrl.port_reg(1), PORTSC_CCS | PORTSC_PED) };
-        XHCI.lock().push(ctrl);
+        XHCI.take().unwrap().push(ctrl);
         let before = DROPS.get();
         let first_poll = poll_hotplug();
         let second_poll = poll_hotplug();
-        let ctrl = XHCI.lock().pop().unwrap();
+        let ctrl = XHCI.take().unwrap().pop().unwrap();
         assert_eq!(first_poll, (0, 2));
         assert_eq!(second_poll, (0, 0));
         assert!(ctrl.devices.is_empty());
@@ -3033,6 +3063,28 @@ mod tests {
     }
 
     #[test]
+    fn slow_cache_status_has_a_separate_bounded_wait() {
+        for (wait, at, accepted) in [
+            (BulkWait::Normal, 1_100, false),
+            (BulkWait::CacheStatus, 1_100, true),
+            (BulkWait::CacheStatus, 5_000, false),
+        ] {
+            let mut mmio = [0; 512];
+            let mut ctrl = controller(&mut mmio);
+            let event = ctrl.ev.virt;
+            crate::timer::with_ticking_clock(at, move || unsafe {
+                wr64(event, 0x8100);
+                wr32(event + 8, CC_SUCCESS << 24);
+                wr32(event + 12, command_control(TRB_TRANSFER_EVENT, 1, 3) | 1);
+            }, || unsafe {
+                let result = ctrl.wait_transfer_event(1, 3, 0x8100, wait.timeout_ms(BULK_TIMEOUT_MS));
+                assert_eq!(result, accepted.then_some((CC_SUCCESS, 0)));
+                assert_eq!(ctrl.ev.index, usize::from(accepted));
+            });
+        }
+    }
+
+    #[test]
     fn late_bulk_event_cannot_complete_next_transfer_or_release_its_dma() {
         let mut mmio = [0; 512];
         let mut ctrl = controller(&mut mmio);
@@ -3072,7 +3124,7 @@ mod tests {
         let before = DROPS.get();
         let mut dst = [0xaa; 512];
         unsafe {
-            assert_eq!(bulk_chunk(&mut ctrl, 0, true, 3, &mut dst), Err(UsbError::Timeout));
+            assert_eq!(bulk_chunk(&mut ctrl, 0, true, 3, &mut dst, BulkWait::Normal), Err(UsbError::Timeout));
             assert_eq!(rd32(ctrl.cmd.virt + 12), 0x0103_3c01); // Stop Endpoint
         }
         assert_eq!(dst, [0xaa; 512]);

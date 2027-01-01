@@ -2,7 +2,7 @@
 use super::*;
 use alloc::sync::Arc;
 
-fn write_all(dst: &mut dyn PendingWrite, mut data: &[u8]) -> Result<(), FsError> {
+pub(super) fn write_all(dst: &mut dyn PendingWrite, mut data: &[u8]) -> Result<(), FsError> {
     while !data.is_empty() {
         let n = dst.write(data)?;
         if n == 0 || n > data.len() {
@@ -13,7 +13,7 @@ fn write_all(dst: &mut dyn PendingWrite, mut data: &[u8]) -> Result<(), FsError>
     Ok(())
 }
 
-fn publish<T>(
+pub(super) fn publish<T>(
     mut dst: Box<dyn PendingWrite>,
     fill: impl FnOnce(&mut dyn PendingWrite) -> Result<T, FsError>,
 ) -> Result<T, FsError> {
@@ -103,7 +103,7 @@ impl core::fmt::Display for TransferError {
     }
 }
 
-fn stream(src: &mut dyn File, dst: &mut dyn PendingWrite) -> Result<u64, TransferError> {
+pub(super) fn stream(src: &mut dyn File, dst: &mut dyn PendingWrite) -> Result<u64, TransferError> {
     let size = src.size();
     let mut buf = alloc::vec![0; 16 * 1024];
     let mut total = 0;
@@ -272,4 +272,23 @@ mod file_operations {
         dst.1 = 0;
         assert_eq!(write_all(&mut dst, b"x"), Err(FsError::IoError));
     }
+}
+
+/// Only publish a new download after the producer confirms the entire stream.
+pub(crate) fn download(
+    name: &str,
+    fill: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<(), FsError>) -> Result<usize, FsError>,
+) -> Result<usize, FsError> {
+    let path = resolve_path(&get_current_dir(), name);
+    let (handle, target, ro) = resolve_fs(&path)?;
+    if ro { return Err(FsError::ReadOnly); }
+    let pending = handle.with(|fs| {
+        if !matches!(fs.name(), "fat32" | "ramfs") { return Err(FsError::NotSupported); }
+        fs.stage(&target, false)
+    })?;
+    publish(pending, |file| {
+        let count = fill(&mut |chunk| write_all(file, chunk))?;
+        if crate::poll_cancel() { return Err(FsError::Cancelled); }
+        Ok(count)
+    })
 }

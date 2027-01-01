@@ -445,6 +445,15 @@ pub fn find_device_by_id(vendor: u16, device: u16) -> Option<PciDevice> {
     devices.iter().find(|d| d.vendor_id == vendor && d.device_id == device).copied()
 }
 
+/// Find every device from a PCI vendor, preserving enumeration order.
+pub fn find_all_devices_by_vendor(vendor: u16) -> Vec<PciDevice> {
+    PCI_DEVICES.lock()
+        .iter()
+        .filter(|device| device.vendor_id == vendor)
+        .copied()
+        .collect()
+}
+
 /// Записать 16-битное значение в PCI конфигурационное пространство
 pub unsafe fn pci_write_u16_config(bus: u8, dev: u8, func: u8, offset: u8, value: u16) {
     pci_write_u16(bus, dev, func, offset, value);
@@ -480,6 +489,15 @@ pub unsafe fn pci_read_u32_config(bus: u8, dev: u8, func: u8, offset: u8) -> u32
 /// два бита, и запись «как будто» по 0xD1 молча уйдёт в 0xD0.
 pub unsafe fn pci_write_u32_config(bus: u8, dev: u8, func: u8, offset: u8, value: u32) {
     pci_write_u32(bus, dev, func, offset & 0xFC, value);
+}
+
+/// Enable port I/O and bus mastering for a device with an I/O BAR.
+pub unsafe fn enable_io_bus_master(bus: u8, dev: u8, func: u8) {
+    config_io(|| {
+        outl(CONFIG_ADDR, config_address(bus, dev, func, 0x04));
+        let command = inl(CONFIG_DATA) as u16;
+        outw(CONFIG_DATA, command | 5);
+    });
 }
 
 /// Включить Bus Master (bit 2) для PCI устройства — необходимо для DMA

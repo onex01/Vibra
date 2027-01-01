@@ -62,6 +62,9 @@ fn range(sector: u64, len: usize) -> Result<std::ops::Range<usize>, FsError> {
 }
 
 impl DiskIo for MemDisk {
+    fn sectors_512(&self) -> Option<u64> {
+        Some((self.0.lock().unwrap().image.len() / 512) as u64)
+    }
     fn flush(&mut self) -> Result<(), FsError> {
         let mut state = self.0.lock().unwrap();
         state.flushes += 1;

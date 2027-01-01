@@ -26,13 +26,6 @@ timeout_seconds="${BIG_FS_TEST_TIMEOUT:-180}"
 ready_timeout="${BOOT_READY_TIMEOUT:-60}"
 QEMU="${QEMU:-qemu-system-x86_64}"
 
-big2t="$log_dir/fs-big-2t.img"
-fat16="$log_dir/fs-big-fat16.img"
-labelfs="$log_dir/fs-big-label.img"
-exfat="$log_dir/fs-big-exfat.img"
-gpt3t="$log_dir/fs-big-gpt3t.img"
-mbr4k="$log_dir/fs-big-mbr4k.img"
-
 for tool in "$QEMU" mkntfs ntfscp mcopy mkfs.fat python3; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "missing required tool: $tool" >&2
@@ -46,10 +39,17 @@ for file in "$hdd" "$repo_root/OVMF.fd"; do
     fi
 done
 
-cleanup() {
-    rm -f "$big2t" "$gpt3t" "$mbr4k" "$fat16" "$labelfs" "$exfat"
-}
-trap cleanup EXIT
+# Keep sparse devices and all intermediate files private to this run.
+log_dir="$(mktemp -d "$repo_root/build/big-fs.XXXXXX")"
+trap 'rm -rf -- "$log_dir"' EXIT
+cp --sparse=always "$hdd" "$log_dir/boot.img"
+hdd="$log_dir/boot.img"
+big2t="$log_dir/fs-big-2t.img"
+fat16="$log_dir/fs-big-fat16.img"
+labelfs="$log_dir/fs-big-label.img"
+exfat="$log_dir/fs-big-exfat.img"
+gpt3t="$log_dir/fs-big-gpt3t.img"
+mbr4k="$log_dir/fs-big-mbr4k.img"
 
 echo "==> Preparing NTFS 2T (whole disk)"
 truncate -s 2T "$big2t"
@@ -59,7 +59,7 @@ ntfscp -f "$big2t" "$log_dir/fs-big-2t.txt" /HELLO.TXT
 
 echo "==> Preparing GPT 3T with a partition above 2TB"
 truncate -s 3T "$gpt3t"
-# Раздел 2.2 ТБ … 2.328 ТБ — LBA больше 2^32/2, проверяет 64-битную арифметику.
+# Начало раздела выше LBA 2^32, размер 128 МиБ.
 python3 - "$gpt3t" <<'PY'
 import struct
 import sys
@@ -100,7 +100,7 @@ hdr[8:12] = struct.pack("<I", 0x00010000)
 hdr[12:16] = struct.pack("<I", 92)
 hdr[24:32] = struct.pack("<Q", 1)
 hdr[32:40] = struct.pack("<Q", total - 1)
-hdr[40:48] = struct.pack("<Q", 6)
+hdr[40:48] = struct.pack("<Q", 34)
 hdr[48:56] = struct.pack("<Q", total - 34)
 hdr[56:72] = uuid.uuid4().bytes_le
 hdr[72:80] = struct.pack("<Q", 2)
@@ -109,6 +109,15 @@ hdr[84:88] = struct.pack("<I", 128)
 hdr[88:92] = struct.pack("<I", entries_crc)
 hdr[16:20] = struct.pack("<I", zlib.crc32(hdr) & 0xFFFFFFFF)
 img.seek(1 * ss)
+img.write(hdr)
+# Mirror the complete array and seal the backup header at the last LBA.
+img.seek((total - 33) * ss)
+img.write(entries)
+hdr[16:20] = bytes(4)
+hdr[24:32] = struct.pack("<Q", total - 1)
+hdr[32:40] = struct.pack("<Q", 1)
+hdr[72:80] = struct.pack("<Q", total - 33)
+hdr[16:20] = struct.pack("<I", zlib.crc32(hdr) & 0xFFFFFFFF)
 img.write(hdr)
 img.close()
 PY
@@ -147,27 +156,6 @@ with open(image, "r+b") as f:
                 break
             f.write(chunk)
 PY
-
-qemu_key() {
-    case "$1" in
-        ' ') echo "spc" ;;
-        $'\n') echo "ret" ;;
-        '/') echo "slash" ;;
-        '.') echo "dot" ;;
-        '-') echo "minus" ;;
-        '=') echo "equal" ;;
-        [A-Z]) printf 'shift-%s\n' "$(printf '%s' "$1" | tr 'A-Z' 'a-z')" ;;
-        *) echo "$1" ;;
-    esac
-}
-send_text() {
-    local text="$1" ch
-    for ((i = 0; i < ${#text}; i++)); do
-        ch="${text:i:1}"
-        echo "sendkey $(qemu_key "$ch")"
-        sleep 0.06
-    done
-}
 
 qemu_key() {
     case "$1" in

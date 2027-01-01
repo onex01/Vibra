@@ -8,6 +8,12 @@ image="${UEFI_USB_IMAGE:-$build_dir/vibra-uefi.img}"
 limine_dir="${LIMINE_DIR:-$repo_root/limine-bin}"
 kernel="${KERNEL_ELF:-$repo_root/target/x86_64-unknown-none/${PROFILE:-debug}/vibra}"
 partition_start=2048
+part_name=VIBRA-ESP
+if [[ "${FIELD_CHECK:-0}" == 1 ]]; then
+    part_name=VIBRA-CHECK
+    command -v python3 >/dev/null
+    grep -qx '    cmdline: log=ram' "$repo_root/limine.conf"
+fi
 
 if [[ "$image" != /* ]]; then
     image="$repo_root/$image"
@@ -47,6 +53,10 @@ for file in "$kernel" "$repo_root/limine.conf" "$limine_dir/BOOTX64.EFI"; do
     fi
 done
 
+if [[ -L "$image" || ( -e "$image" && ! -f "$image" ) ]]; then
+    echo "output must be a regular file" >&2
+    exit 1
+fi
 if [[ -e "$image" && "${UEFI_USB_OVERWRITE:-0}" != "1" ]]; then
     echo "refusing to overwrite existing image: $image" >&2
     echo "choose UEFI_USB_IMAGE=... or set UEFI_USB_OVERWRITE=1" >&2
@@ -63,8 +73,8 @@ partition_image="$(mktemp "$build_dir/uefi-esp.XXXXXX.img")"
 trap 'rm -f "$partition_image"' EXIT
 
 host_run truncate -s "${size_mb}M" "$image"
-printf 'label: gpt\nunit: sectors\nfirst-lba: %s\n\nstart=%s, size=%s, type=U, name="VIBRA-ESP"\n' \
-    "$partition_start" "$partition_start" "$partition_sectors" \
+printf 'label: gpt\nunit: sectors\nfirst-lba: %s\n\nstart=%s, size=%s, type=U, name="%s"\n' \
+    "$partition_start" "$partition_start" "$partition_sectors" "$part_name" \
     | host_run sfdisk --wipe always "$image"
 
 host_run dd if=/dev/zero of="$partition_image" bs=512 count="$partition_sectors" status=none
@@ -73,6 +83,10 @@ host_run mmd -i "$partition_image" ::/EFI ::/EFI/BOOT ::/limine
 host_run mcopy -o -i "$partition_image" "$limine_dir/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
 host_run mcopy -o -i "$partition_image" "$kernel" ::/kernel.elf
 host_run mcopy -o -i "$partition_image" "$repo_root/limine.conf" ::/limine/limine.conf
+if [[ "$part_name" == VIBRA-CHECK ]]; then
+    python3 -c 'import sys; sys.stdout.buffer.write(bytes(((i*29) ^ (i>>8) ^ (i>>16) ^ 0xa5) & 255 for i in range(262147)))' | host_run mcopy -i "$partition_image" - ::/PROBE.BIN
+    host_run fsck.fat -n "$partition_image"
+fi
 host_run dd if="$partition_image" of="$image" bs=512 seek="$partition_start" conv=notrunc status=none
 
 host_run sfdisk --verify "$image"

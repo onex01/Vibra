@@ -43,10 +43,16 @@ fn dynamic_block_nodes_are_bounded_read_only_and_never_rebind() {
     let mut fs = DevTmpFs::new();
     fs.mount().unwrap();
     for name in CHAR_DEVICES {
-        assert_eq!(fs.stat(name).unwrap().permissions.to_octal(), 0o666);
+        assert_eq!(fs.stat(name).unwrap().permissions.to_octal(), char_mode(name));
         assert!(fs.readdir("/").unwrap().iter().any(|e| e.name == name));
     }
     assert_eq!(fs.open("/null").unwrap().write(b"discard"), Ok(7));
+    for name in ["random", "urandom"] {
+        let mut device = fs.open(name).unwrap();
+        assert_eq!(fs.stat(name).unwrap().permissions.to_octal(), 0o444);
+        assert_eq!(device.write(b"seed"), Err(FsError::ReadOnly));
+        assert_eq!(device.read(&mut []), Ok(0));
+    }
     assert!(!fs.exists(DISK));
     assert!(matches!(fs.open(PART), Err(FsError::NotFound)));
 

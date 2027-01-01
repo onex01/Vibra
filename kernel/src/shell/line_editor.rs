@@ -82,9 +82,15 @@ impl LineEditor {
         let mut last_heartbeat_ms = crate::timer::uptime_ms();
         let mut last_log_flush_ms = last_heartbeat_ms;
         let mut last_hotplug_ms = last_heartbeat_ms;
+        let mut last_net_ms = last_heartbeat_ms;
 
         loop {
             let now_ms = crate::timer::uptime_ms();
+            if now_ms.saturating_sub(last_net_ms) >= 10 {
+                last_net_ms = now_ms;
+                crate::net::poll_recv_once();
+                crate::net::netlog::poll();
+            }
             // Hotplug опрашивается из цикла ввода: только здесь ядро
             // проводит время в ожидании, прерывание PORTSC само по себе
             // устройство не перечисляет.

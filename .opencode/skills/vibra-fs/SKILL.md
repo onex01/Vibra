@@ -44,7 +44,7 @@ make file-operations-test edit-test # VFS, FAT32, отказ и отмена
 make foreign-disk-test             # посторонние образы неизменны
 make fs-test          # FAT32/ext2/ext4/NTFS + MBR via serial
 make debug-image-test # 3-partition USB image, VIBRALOG write-back
-make iso-debug-test   # debug ISO as USB
+make iso-debug-test   # persisted log, isolated ESP and full ISO over xHCI USB
 ```
 
 `scripts/qemu-fs-test.sh` creates images with `mkfs.fat`, `mke2fs -t ext2`,
@@ -52,9 +52,20 @@ make iso-debug-test   # debug ISO as USB
 
 ## Debug images
 
-`make usb-debug` → GPT: `VIBRA-ESP`, `VIBRA` (kernel), `VIBRALOG`.
+`make usb-debug` creates a GPT with `VIBRA-ESP`, `VIBRA` and `VIBRALOG`.
 `make iso-debug` → hybrid ISO with appended `VIBRA` and `VIBRALOG`.
-Limine loads the kernel via `fslabel(VIBRA):/kernel.elf`.
+Limine loads the kernel via `boot():/kernel.elf`. The FAT32 ESP contains
+`EFI/BOOT/BOOTX64.EFI`, `limine/limine.conf` and `kernel.elf`.
+`scripts/build-debug-esp.sh` creates it with a default size of 64 MiB.
+Use `DEBUG_ESP_MB` for ISO images and `USB_DEBUG_ESP_MB` for USB images.
+VIBRA stores an additional kernel/configuration copy. ISO9660 copies remain
+available for BIOS/CD. Builders run `scripts/check-debug-boot-image.py`
+to compare the finished payload against the expected files.
+`make iso-debug-test` also boots the exact ESP without VIBRA or ISO9660,
+then the complete image over xHCI USB through `qemu-debug-boot-test.py`.
+This test requires serial output and leaves the source artifact unchanged.
+Rebuild and reflash the test image after changing the boot layout. QEMU
+results do not establish physical firmware compatibility.
 Для debug нужен `log=vibralog`. CD/DVD доступен только для чтения.
 По умолчанию оба журнала остаются в RAM. В `fs/operations.rs` публикация
 замены происходит после полной записи. `create` не усекает существующий файл.

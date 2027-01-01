@@ -510,7 +510,7 @@ kernel/src/commands/mv.rs
 
 Воспроизведение:
 
-cp /cfg/hostname /tmp/old
+cp /etc/hostname /tmp/old
 mv /tmp/old /tmp/new
 mv /tmp/old /tmp/new
 cat /tmp/new
@@ -545,7 +545,7 @@ kernel/src/fs/ramfs.rs
 Воспроизведение:
 
 cd /tmp
-cp /cfg/hostname note
+cp /etc/hostname note
 cp note /tmp/note
 
 Подтверждено:

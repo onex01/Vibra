@@ -3,7 +3,7 @@
 <p align="center"><b>Экспериментальное x86_64-ядро на Rust</b></p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.2.0--rc.25.8--Foundation-blue?style=flat-square" alt="Version"/>
+  <img src="https://img.shields.io/badge/status-experimental-blue?style=flat-square" alt="Experimental"/>
   <img src="https://img.shields.io/badge/target-x86__64-orange?style=flat-square" alt="Target"/>
   <img src="https://img.shields.io/badge/Rust-no__std-red?style=flat-square" alt="Rust"/>
   <img src="https://img.shields.io/badge/license-MIT-yellow?style=flat-square" alt="License"/>
@@ -13,9 +13,11 @@
 
 Vibra — **не операционная система и не готовый дистрибутив**. Это раннее
 монолитное ядро для x86_64, разрабатываемое для освоения bare-metal Rust и
-достижения устойчивой работы на реальном оборудовании. Версия `0.2.0-rc.25.8`
-обозначает prerelease этапа Foundation; API, структура репозитория и форматы образов могут
-меняться без обратной совместимости.
+достижения устойчивой работы на реальном оборудовании. Текущая версия
+указана в [kernel/src/version.rs](kernel/src/version.rs), правила её изменения —
+в [документации релиза](docs/release.md). API, структура репозитория и форматы
+образов могут меняться без обратной совместимости. Аппаратная готовность
+подтверждается отдельно для каждой платформы.
 
 Текущая цель — надёжный запуск с UEFI/Limine, диагностика через serial и
 framebuffer, безопасная память, прерывания, PCI, блочное I/O и базовые
@@ -33,13 +35,15 @@ framebuffer, безопасная память, прерывания, PCI, бл�
 - PMM, heap и экспериментальный VMM;
 - PS/2-клавиатура, ACPI и PCI-инвентаризация;
 - AHCI/NVMe/ATAPI (CD), IDE/PATA, e1000/RTL8139, xHCI и UHCI (USB 1.1);
-- FAT32 (rw для `VIBRALOG`), ext2/3/4 (ro, включая extents и 64bit),
+- FAT32 (явный rw, том VIBRALOG зарезервирован для журналов), ext2/3/4 (ro, включая extents и 64bit),
   NTFS (ro), exFAT (ro, включая contiguous-файлы и FAT-цепочки) и ISO9660
   на CD/DVD (ro, Joliet/Rock Ridge);
+- [установка UEFI](docs/install.md) на существующую FAT32 с сохранением имени хоста, DNS и сетевого профиля
+- [IPv4](docs/commands.md#сеть), DHCP с ручным продлением, DNS, ping, UDP и TCP для одного HTTP GET
 - RAM-файловая система, встроенная shell, `vktst` и `disks` для диагностики.
 
 Это не подтверждает работу соответствующих драйверов на реальном железе.
-В частности, OHCI, автомонтирование дисков, DHCP/TCP и ARM64 не реализованы;
+В частности, OHCI, автомонтирование дисков и ARM64 не реализованы;
 HID boot keyboard, UHCI-клавиатура, USB-накопители на xHCI и EHCI работают в
 QEMU (`make keyboard-test`, `make uhci-test`, `make usb-storage-test`,
 `make ehci-test`), но на физическом железе подтверждены не для всех платформ.

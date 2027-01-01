@@ -58,7 +58,11 @@ impl VM {
 
     pub fn run(&mut self, program: &Program) -> ScriptResult {
         for stmt in program {
-            if let Err(e) = self.exec(stmt) { return ScriptResult::Error(e); }
+            match self.exec(stmt) {
+                Ok(true) => return ScriptResult::Exit,
+                Ok(false) => {}
+                Err(e) => return ScriptResult::Error(e),
+            }
             if crate::is_cancelled() {
                 crate::reset_cancel();
                 self.println("\n[Script] Cancelled by user");
@@ -68,45 +72,63 @@ impl VM {
         ScriptResult::Ok
     }
 
-    fn exec(&mut self, stmt: &Stmt) -> Result<(), String> {
-        if crate::poll_cancel() { return Ok(()); }
+    fn exec(&mut self, stmt: &Stmt) -> Result<bool, String> {
+        if crate::poll_cancel() { return Ok(false); }
         match stmt {
-            Stmt::VarDecl(name, expr) => { let v = self.eval(expr); self.set_var(name, v); Ok(()) }
-            Stmt::Assign(name, expr) => { let v = self.eval(expr); self.set_var(name, v); Ok(()) }
+            Stmt::VarDecl(name, expr) => { let v = self.eval(expr); self.set_var(name, v); Ok(false) }
+            Stmt::Assign(name, expr) => { let v = self.eval(expr); self.set_var(name, v); Ok(false) }
             Stmt::Print(exprs) => {
                 let strs: Vec<String> = exprs.iter().map(|e| self.eval(e).to_str()).collect();
                 let mut first = true;
                 for s in &strs { if !first { self.print(" "); } self.print(s); first = false; }
-                self.println(""); Ok(())
+                self.println(""); Ok(false)
             }
             Stmt::If { cond, then_body, else_body } => {
-                if self.eval(cond).to_num() != 0 { for s in then_body { self.exec(s)?; } }
-                else { for s in else_body { self.exec(s)?; } }
-                Ok(())
+                let body = if self.eval(cond).to_num() != 0 { then_body } else { else_body };
+                for s in body { if self.exec(s)? { return Ok(true); } }
+                Ok(false)
             }
             Stmt::While { cond, body } => {
                 // Ограничиваем бесконечный цикл даже без ввода пользователя.
                 const MAX_ITERATIONS: u64 = 10_000_000;
                 let mut iterations = 0u64;
                 while self.eval(cond).to_num() != 0 {
-                    if crate::poll_cancel() { return Ok(()); }
+                    if crate::poll_cancel() { return Ok(false); }
                     iterations += 1;
                     if iterations > MAX_ITERATIONS {
                         return Err(String::from("[Script] iteration limit exceeded"));
                     }
-                    for s in body { self.exec(s)?; }
+                    for s in body { if self.exec(s)? { return Ok(true); } }
                 }
-                Ok(())
+                Ok(false)
             }
-            Stmt::Beep(expr) => { let f = self.eval(expr).to_num() as u32; crate::devices::pc_speaker::beep(f); Ok(()) }
+            Stmt::For { name, start, end, body } => {
+                let first = self.eval(start).to_num();
+                let last = self.eval(end).to_num();
+                let step = if first <= last { 1 } else { -1 };
+                let mut value = first;
+                loop {
+                    if crate::poll_cancel() { return Ok(false); }
+                    self.set_var(name, Value::Num(value));
+                    for statement in body { if self.exec(statement)? { return Ok(true); } }
+                    if value == last { break; }
+                    value = value.checked_add(step).ok_or_else(|| String::from("[Script] for-loop overflow"))?;
+                }
+                Ok(false)
+            }
+            Stmt::Block(body) => {
+                for statement in body { if self.exec(statement)? { return Ok(true); } }
+                Ok(false)
+            }
+            Stmt::Beep(expr) => { let f = self.eval(expr).to_num() as u32; crate::devices::pc_speaker::beep(f); Ok(false) }
             Stmt::Sleep(expr) => {
                 let ticks = self.eval(expr).to_num() as u64;
                 crate::task::sleep_task(crate::task::current_task_id().unwrap_or(0), ticks);
                 crate::task::yield_now();
-                Ok(())
+                Ok(false)
             }
-            Stmt::Exit => Ok(()),
-            Stmt::Expr(expr) => { self.eval(expr); Ok(()) }
+            Stmt::Exit => Ok(true),
+            Stmt::Expr(expr) => { self.eval(expr); Ok(false) }
         }
     }
 }

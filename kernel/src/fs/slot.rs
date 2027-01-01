@@ -2,7 +2,7 @@
 use super::FsError;
 use spin::Mutex;
 
-pub struct IoSlot<T>(Mutex<Option<T>>);
+pub struct IoSlot<T>(pub(crate) Mutex<Option<T>>);
 
 impl<T> IoSlot<T> {
     pub fn new(value: T) -> Self {

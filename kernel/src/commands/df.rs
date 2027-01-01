@@ -2,12 +2,8 @@ use super::CmdResult;
 use crate::framebuffer::{Console, COLOR_CYAN, COLOR_DARK_GRAY, COLOR_GREEN, COLOR_RED, COLOR_WHITE, COLOR_YELLOW};
 use alloc::format;
 
-/// df — использование смонтированных файловых систем.
-///
-/// Раньше команда печатала выдуманные размеры: размер ramfs брался из
-/// статистики heap, а procfs/sysfs/devtmpfs всегда показывали 0. Теперь
-/// источник — реальная таблица монтирования; размер известен только для
-/// ramfs (он живёт в heap), у остальных стоит `-`.
+/// FAT32 capacity is counted from the active FAT. RAM usage is reported
+/// separately because the shared heap is not a filesystem allocation map.
 pub fn run(_args: &[&str], console: &mut Console) -> CmdResult {
     let mem = crate::memory::meminfo();
 
@@ -27,25 +23,22 @@ pub fn run(_args: &[&str], console: &mut Console) -> CmdResult {
     }
 
     for (path, fs_name, readonly) in entries {
-        // Размер есть только у ramfs: остальные ФС не отдают статистику.
-        let (size, used, avail) = if fs_name == "ramfs" {
-            (
-                crate::memory::format_bytes(mem.heap_total),
-                crate::memory::format_bytes(mem.heap_used),
-                crate::memory::format_bytes(mem.heap_total.saturating_sub(mem.heap_used)),
-            )
-        } else {
-            (
-                alloc::string::String::from("-"),
-                alloc::string::String::from("-"),
-                alloc::string::String::from("-"),
-            )
-        };
-
-        let pct = if fs_name == "ramfs" && mem.heap_total > 0 {
-            format!("{}%", (mem.heap_used * 100) / mem.heap_total)
-        } else {
-            alloc::string::String::from("-")
+        if crate::poll_cancel() { return CmdResult::Ok; }
+        let (size, used, avail, pct) = match crate::fs::allocation_report(&path, false) {
+            Ok(r) => {
+                let total = u64::from(r.total - r.bad) * u64::from(r.unit_bytes);
+                let free = u64::from(r.free) * u64::from(r.unit_bytes);
+                let used = total - free;
+                (crate::memory::format_bytes(total), crate::memory::format_bytes(used),
+                    crate::memory::format_bytes(free), format!("{}%", used * 100 / total.max(1)))
+            }
+            Err(crate::fs::FsError::Cancelled) => return CmdResult::Ok,
+            Err(error) => {
+                if error != crate::fs::FsError::NotSupported {
+                    console.print_colored(&format!("df: {path}: {error}\n"), COLOR_RED);
+                }
+                ("-".into(), "-".into(), "-".into(), "-".into())
+            }
         };
 
         console.print(&format!("{:<12} ", fs_name));
@@ -73,5 +66,30 @@ pub fn run(_args: &[&str], console: &mut Console) -> CmdResult {
         COLOR_DARK_GRAY,
     );
 
+    CmdResult::Ok
+}
+
+/// Read-only consistency report, including clusters unreachable from the root.
+pub fn fsck(args: &[&str], console: &mut Console) -> CmdResult {
+    let [path] = args else {
+        console.print("Usage: fsck <fat32-mount>\n");
+        return CmdResult::Ok;
+    };
+    match crate::fs::allocation_report(path, true) {
+        Ok(r) => {
+            console.print(&format!("FAT32 clusters={} bytes/cluster={} free={} bad={}\n",
+                r.total, r.unit_bytes, r.free, r.bad));
+            if let Some(n) = r.orphans {
+                console.print_colored(&format!("Unreferenced clusters={}\n", n),
+                    if n == 0 { COLOR_GREEN } else { COLOR_YELLOW });
+            }
+            match r.free_hint {
+                Some(n) if n == r.free => console.print("FSInfo free count matches FAT\n"),
+                Some(n) => console.print_colored(&format!("FSInfo mismatch: hinted {n}, counted {}\n", r.free), COLOR_YELLOW),
+                None => console.print("FSInfo free count unavailable\n"),
+            }
+        }
+        Err(e) => console.print_colored(&format!("fsck: {path}: {e}\n"), COLOR_RED),
+    }
     CmdResult::Ok
 }

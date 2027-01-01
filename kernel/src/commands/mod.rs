@@ -17,6 +17,7 @@ pub mod pwd;
 pub mod uptime;
 pub mod quit;
 pub mod diag;
+mod field;
 pub mod diag_hw;
 pub mod diag_usb;
 pub mod log;
@@ -33,6 +34,7 @@ pub mod id;
 pub mod free;
 pub mod ps;
 pub mod hostname;
+pub mod install;
 pub mod date;
 pub mod lspci;
 pub mod beep;
@@ -40,6 +42,7 @@ pub mod kill;
 pub mod run;
 pub mod history;
 pub mod net;
+pub mod netlog;
 pub mod vktst;
 pub mod umount;
 pub mod sync;
@@ -68,6 +71,7 @@ pub struct Command {
 }
 
 pub const COMMANDS: &[Command] = &[
+    Command { name: "netlog", help: "export retained logs over UDP", func: netlog::run },
     Command { name: "vktst",   help: "Vibra Kernel Tests (interactive)", func: vktst::run },
     Command { name: "help",    help: "show this help",             func: help::run },
     Command { name: "version", help: "show OS/kernel version",     func: version::run },
@@ -84,6 +88,7 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "edit",    help: "edit/create file contents",  func: edit::run },
     Command { name: "echo",    help: "print text to screen",       func: echo::run },
     Command { name: "rm",      help: "remove file or directory",   func: rm::run },
+    Command { name: "fsck",    help: "inspect FAT32 allocation without repairs", func: df::fsck },
     Command { name: "df",      help: "show disk/filesystem usage", func: df::run },
     Command { name: "uptime",  help: "show system uptime",         func: uptime::run },
     Command { name: "neofetch", help: "system info (logo + info)",  func: neofetch::run },
@@ -102,13 +107,21 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "su",       help: "switch user",               func: su::run },
     Command { name: "free",     help: "show memory usage",         func: free::run },
     Command { name: "ps",       help: "show running processes",    func: ps::run },
+    Command { name: "install", help: "install UEFI files from RO media to a FAT32 rw mount", func: install::install },
+    Command { name: "config", help: "check, apply and persist /etc configuration", func: install::config },
     Command { name: "hostname", help: "show/set system hostname",  func: hostname::run },
     Command { name: "date",     help: "show current time",        func: date::run },
     Command { name: "lspci",   help: "list PCI devices",          func: lspci::run },
     Command { name: "quit",    help: "halt the system",            func: quit::run },
     Command { name: "history", help: "show command history",       func: history::run },
-    Command { name: "ping",    help: "ICMP ping to IP address",    func: net::ping },
-    Command { name: "ifconfig", help: "show network interface",    func: net::ifconfig },
+    Command { name: "ping",    help: "ICMP ping to IPv4 or host",    func: net::ping },
+    Command { name: "dhcp", help: "acquire or renew an IPv4 lease", func: net::dhcp },
+    Command { name: "wget", help: "download HTTP into a new file", func: net::wget },
+    Command { name: "nslookup", help: "DNS lookup over UDP (A or AAAA)", func: net::nslookup },
+    Command { name: "udpecho", help: "Verify a UDP echo reply", func: net::udpecho },
+    Command { name: "ifconfig", help: "show Ethernet, up enables Intel PCIe",    func: net::ifconfig },
+    Command { name: "wifi",    help: "show supported Wi-Fi adapter status", func: net::wifi },
+    Command { name: "sshd", help: "serve SSH using /etc/sshd.conf or explicit key paths", func: net::sshd },
     Command { name: "run",     help: "run Vibra Script (.vs) file or -e code", func: run::run },
     Command { name: "beep",    help: "PC speaker: beep <hz> [ms]",  func: beep::run },
     Command { name: "kill",    help: "terminate process by PID",    func: kill::run },

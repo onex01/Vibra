@@ -15,6 +15,10 @@ const CHAR_DEVICES: [&str; 4] = ["null", "zero", "random", "urandom"];
 const CHAR_MODE: u16 = 0o666;
 const BLOCK_MODE: u16 = 0o444;
 
+fn char_mode(name: &str) -> u16 {
+    if matches!(name, "random" | "urandom") { 0o444 } else { CHAR_MODE }
+}
+
 fn block_size(entry: &DiskEntry) -> Option<usize> {
     if !matches!(entry.kind, "disk" | "partition")
         || entry.sectors == 0
@@ -84,7 +88,7 @@ impl FileSystem for DevTmpFs {
             return Err(if self.exists(path) { FsError::NotADirectory } else { FsError::NotFound });
         }
         let manager = super::get_disk_manager().lock();
-        Ok(CHAR_DEVICES.iter().map(|name| device_entry(name, 0, CHAR_MODE))
+        Ok(CHAR_DEVICES.iter().map(|name| device_entry(name, 0, char_mode(name)))
             .chain(manager.entries().iter().filter_map(|entry| {
                 Some(device_entry(&entry.name, block_size(entry)?, BLOCK_MODE))
             }))
@@ -113,7 +117,7 @@ impl DevTmpFs {
             return Ok((FileType::Directory, 0, 0o555));
         }
         if CHAR_DEVICES.contains(&name) {
-            return Ok((FileType::Device, 0, CHAR_MODE));
+            return Ok((FileType::Device, 0, char_mode(name)));
         }
         let manager = super::get_disk_manager().lock();
         let index = manager.find_by_name(name).ok_or(FsError::NotFound)?;
@@ -219,12 +223,11 @@ impl File for ZeroDev {
 struct RandomDev;
 impl File for RandomDev {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, FsError> {
-        for (i, b) in buf.iter_mut().enumerate() {
-            *b = (i as u8).wrapping_mul(0x9E) ^ 0x55;
-        }
+        crate::random::fill(buf).map_err(|_| FsError::IoError)?;
         Ok(buf.len())
     }
-    fn write(&mut self, buf: &[u8]) -> Result<usize, FsError> { Ok(buf.len()) }
+    // There is no entropy pool to seed. Reject unsupported writes explicitly.
+    fn write(&mut self, _: &[u8]) -> Result<usize, FsError> { Err(FsError::ReadOnly) }
     fn seek(&mut self, _: SeekFrom) -> Result<u64, FsError> { Ok(0) }
     fn position(&self) -> u64 { 0 }
     fn size(&self) -> usize { 0 }

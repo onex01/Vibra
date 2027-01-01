@@ -15,6 +15,7 @@ pub enum FsError {
     NotFound,
     PermissionDenied,
     IoError,
+    CrossLink(u32),
     InvalidPath,
     AlreadyExists,
     NotEmpty,
@@ -40,6 +41,7 @@ impl fmt::Display for FsError {
             FsError::NotFound => write!(f, "File or directory not found"),
             FsError::PermissionDenied => write!(f, "Permission denied"),
             FsError::IoError => write!(f, "I/O error"),
+            FsError::CrossLink(cluster) => write!(f, "Multiple owners or a cycle at cluster {cluster}"),
             FsError::InvalidPath => write!(f, "Invalid path"),
             FsError::AlreadyExists => write!(f, "File already exists"),
             FsError::NotEmpty => write!(f, "Directory not empty"),
@@ -193,11 +195,25 @@ impl CommitError {
     }
 }
 
+/// Allocation units from the on-disk allocation table. Orphans require a tree walk.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AllocationReport {
+    pub unit_bytes: u32,
+    pub total: u32,
+    pub free: u32,
+    pub bad: u32,
+    pub orphans: Option<u32>,
+    pub free_hint: Option<u32>,
+}
+
 /// Трейт для файловой системы
 pub trait FileSystem: Send + Sync {
     /// Preflight sibling names before merging into an existing directory.
     fn check_merge_names(&self, _dir: &str, _entries: &[DirEntry]) -> Result<(), FsError> { Ok(()) }
     fn name(&self) -> &str;
+    fn allocation_report(&self, _check_owners: bool) -> Result<AllocationReport, FsError> {
+        Err(FsError::NotSupported)
+    }
     fn mount(&mut self) -> Result<(), FsError>;
     fn unmount(&mut self) -> Result<(), FsError>;
     fn is_unavailable_usb(&self) -> bool { false }
@@ -213,6 +229,8 @@ pub trait FileSystem: Send + Sync {
     fn touch(&mut self, _path: &str) -> Result<(), FsError> {
         Err(FsError::NotSupported)
     }
+    /// Persistent FAT32 serial from the extended BPB, independent of the device registration.
+    fn fat_serial(&self) -> Option<u32> { None }
     /// Идентичность одного тома при нескольких монтированиях в этой загрузке.
     fn volume_id(&self) -> Option<(usize, u64)> { None }
     fn same_file(&self, source: &str, dest: &str) -> Result<bool, FsError> {
@@ -237,21 +255,21 @@ pub trait FileSystem: Send + Sync {
     fn chown(&mut self, _path: &str, _uid: u32, _gid: u32) -> Result<(), FsError> { Err(FsError::NotSupported) }
 }
 
-/// Обёртка файла на read-only томе: чтение/seek разрешены, запись — нет.
-///
-/// Нужна, чтобы флаг `MountPoint.readonly` работал даже для ФС, которые сами
-/// не проверяют режим (ramfs, ext2).
-pub struct ReadOnlyFile {
+/// Pin the mount until close or drop, including while inner.close performs I/O.
+pub(super) struct MountedFile {
     pub inner: Box<dyn File>,
+    pub readonly: bool,
+    pub _mount: super::mount::FsHandle,
 }
 
-impl File for ReadOnlyFile {
+impl File for MountedFile {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, FsError> {
         self.inner.read(buf)
     }
 
-    fn write(&mut self, _buf: &[u8]) -> Result<usize, FsError> {
-        Err(FsError::ReadOnly)
+    fn write(&mut self, buf: &[u8]) -> Result<usize, FsError> {
+        if self.readonly { return Err(FsError::ReadOnly); }
+        self.inner.write(buf)
     }
 
     fn seek(&mut self, pos: SeekFrom) -> Result<u64, FsError> {

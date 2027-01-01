@@ -1,6 +1,22 @@
 use crate::{cp, framebuffer::Console, fs::*, memdisk::MemDisk, mv, touch, CANCEL_AFTER};
 
 #[test]
+fn fat32_creates_and_reopens_long_file_names() {
+    let disk = MemDisk::fat32();
+    let mut fs = Fat32Fs::new_rw(Box::new(disk.clone())).unwrap();
+
+    let mut file = fs.create("/Long file name.txt").unwrap();
+    assert_eq!(file.write(b"long-name-data"), Ok(14));
+    fs.sync("/").unwrap();
+
+    let reopened = Fat32Fs::new(Box::new(disk)).unwrap();
+    let mut file = reopened.open("/Long file name.txt").unwrap();
+    let mut contents = [0; 14];
+    assert_eq!(file.read(&mut contents), Ok(contents.len()));
+    assert_eq!(&contents, b"long-name-data");
+}
+
+#[test]
 fn fat32_rw_mount_requires_a_working_barrier_before_any_write() {
     let disk = MemDisk::fat32();
     let before = disk.snapshot();
@@ -861,6 +877,14 @@ fn failed_directory_write_keeps_both_files() {
     assert_eq!(read_file("/src/file").unwrap(), b"new");
     assert_eq!(read_file("/dst/file").unwrap(), b"old");
     disk.0.lock().unwrap().fail_write = None;
+    // The driver cannot distinguish failure before a sector write from
+    // failure after it. Retry only after reopening and checking the image.
+    let before_retry = disk.snapshot();
+    assert_eq!(move_file("/src/file", "/dst/file"), Err(FsError::IoError));
+    assert_eq!(disk.snapshot(), before_retry);
+    vfs_unmount("/dst").unwrap();
+    mount_fat32_rw("/dst", Box::new(disk.clone())).unwrap();
+    assert_eq!(read_file("/dst/file").unwrap(), b"old");
     move_file("/src/file", "/dst/file").unwrap();
     assert_eq!(read_file("/src/file"), Err(FsError::NotFound));
     assert_eq!(read_file("/dst/file").unwrap(), b"new");
@@ -882,4 +906,346 @@ fn mounted_not_found_does_not_fall_back() {
     assert_eq!(read_file("/covered/private").unwrap(), b"hidden");
     assert!(!dir_exists("/covered/private"));
     assert_eq!(vfs_unmount("/covered/.."), Err(FsError::PermissionDenied));
+}
+
+#[test]
+fn fat_lfn_aliases_unicode_limits_and_invalid_records() {
+    let disk = MemDisk::fat32();
+    let mut fs = Fat32Fs::new_rw(Box::new(disk.clone())).unwrap();
+    fs.create("/LONGFI~1.TXT").unwrap();
+    fs.create("/Long file name.txt").unwrap();
+    assert!(fs.same_file("/LONGFI~2.TXT", "/Long file name.txt").unwrap());
+    fs.mkdir("/Документы 2026").unwrap();
+    let path = format!("/документы 2026/{}😀{}", "a".repeat(12), "b".repeat(241));
+    fs.create(&path).unwrap();
+    assert!(fs.exists(&path));
+    assert!(matches!(fs.create(&path.to_uppercase()), Err(FsError::AlreadyExists)));
+    let before = disk.snapshot();
+    for invalid in ["/bad?name", "/tail.", "/tail ", "/bad|name", &format!("{path}x")] {
+        assert!(matches!(fs.create(invalid), Err(FsError::InvalidPath)));
+    }
+    assert_eq!(disk.snapshot(), before);
+    for byte in [0, 12, 13, 26] {
+        disk.0.lock().unwrap().image[2 * 512 + 32 + byte] ^= 1;
+        assert!(matches!(fs.open("/LONGFI~2.TXT"), Err(FsError::IoError)));
+        disk.0.lock().unwrap().image[2 * 512 + 32 + byte] ^= 1;
+    }
+}
+
+#[test]
+fn fat_rename_changes_only_one_sector_and_preserves_the_chain() {
+    let disk = MemDisk::fat32();
+    let mut fs = Fat32Fs::new_rw(Box::new(disk.clone())).unwrap();
+    fs.create("/REPORT~1.TXT").unwrap().write(b"neighbor").unwrap();
+    let mut old = fs.create("/A.TXT").unwrap();
+    old.write(&[42; 1150]).unwrap();
+    let (cluster, size, slot) = fs.lookup("/A.TXT").unwrap().unwrap();
+    let mut src = "/A.TXT";
+    for dst in ["/Report with spaces.txt", "/Отчёт за год 😀.txt", "/B.TXT"] {
+        let before = disk.snapshot();
+        let writes = disk.0.lock().unwrap().writes;
+        fs.rename(src, dst).unwrap();
+        assert_eq!(disk.0.lock().unwrap().writes, writes + 1);
+        let after = disk.snapshot();
+        let base = slot.sector as usize * 512;
+        assert_eq!(before[..base + 32], after[..base + 32]);
+        assert_eq!(before[base + 512..], after[base + 512..]);
+        assert_eq!(old.write(b"!"), Err(FsError::Busy));
+        let ro = Fat32Fs::new(Box::new(disk.clone())).unwrap();
+        assert!(!ro.exists(src));
+        let (head, bytes, _) = ro.lookup(dst).unwrap().unwrap();
+        assert_eq!((head, bytes), (cluster, size));
+        if dst.starts_with("/Report") { assert!(ro.same_file(dst, "/REPORT~2.TXT").unwrap()); }
+        src = dst;
+    }
+    let before = disk.snapshot();
+    assert_eq!(fs.rename(src, "/REPORT~1.TXT"), Err(FsError::NotSupported));
+    assert_eq!(fs.rename(src, "/bad?name"), Err(FsError::InvalidPath));
+    assert_eq!(fs.rename(src, &format!("/{}", "a".repeat(255))), Err(FsError::NotSupported));
+    assert_eq!(before, disk.snapshot());
+}
+
+#[test]
+fn fat_uncertain_directory_write_retires_mutations() {
+    for op in ["rename", "remove", "truncate"] {
+        for flush in [false, true] {
+            let disk = MemDisk::fat32();
+            let mut fs = Fat32Fs::new_rw(Box::new(disk.clone())).unwrap();
+            fs.create("/A").unwrap().write(b"file").unwrap();
+            {
+                let mut state = disk.0.lock().unwrap();
+                if flush { state.fail_flush = Some(state.flushes + 1); }
+                else { state.fail_after_write = Some(2); }
+            }
+            let result = match op {
+                "rename" => fs.rename("/A", "/new long name"),
+                "remove" => fs.remove("/A"),
+                _ => fs.truncate("/A"),
+            };
+            assert_eq!(result, Err(FsError::IoError));
+            let writes = disk.0.lock().unwrap().writes;
+            assert_eq!(fs.mkdir("/NEW"), Err(FsError::IoError));
+            assert_eq!(disk.0.lock().unwrap().writes, writes);
+        }
+    }
+}
+
+#[test]
+fn fat_lfn_staged_suffix_is_hidden_if_publication_fails() {
+    let disk = MemDisk::fat32();
+    let mut fs = Fat32Fs::new_rw(Box::new(disk.clone())).unwrap();
+    let path = format!("/{}", "x".repeat(255));
+    disk.0.lock().unwrap().fail_write = Some(2);
+    assert!(fs.create(&path).is_err());
+    disk.0.lock().unwrap().fail_write = None;
+    let mut reopened = Fat32Fs::new_rw(Box::new(disk)).unwrap();
+    assert!(reopened.readdir("/").unwrap().is_empty());
+    reopened.create(&path).unwrap();
+    assert!(reopened.exists(&path));
+}
+
+#[test]
+#[ignore = "requires mkfs.fat, mtype and fsck.fat"]
+fn fat_lfn_external_image() {
+    use std::{fs::File, os::unix::fs::FileExt, process::Command};
+    struct Image(File);
+    impl DiskIo for Image {
+        fn read(&mut self, sector: u64, data: &mut [u8]) -> Result<(), FsError> {
+            self.0.read_exact_at(data, sector * 512).map_err(|_| FsError::IoError)
+        }
+        fn write(&mut self, sector: u64, data: &[u8]) -> Result<(), FsError> {
+            self.0.write_all_at(data, sector * 512).map_err(|_| FsError::IoError)
+        }
+        fn flush(&mut self) -> Result<(), FsError> {
+            self.0.sync_data().map_err(|_| FsError::IoError)
+        }
+    }
+    let tmp = std::env::temp_dir().join(format!("vibra-lfn-{}", std::process::id()));
+    std::fs::create_dir(&tmp).unwrap();
+    let path = tmp.join("volume.img");
+    let file = File::create_new(&path).unwrap();
+    file.set_len(64 << 20).unwrap();
+    assert!(Command::new("mkfs.fat").args(["-F", "32"]).arg(&path).status().unwrap().success());
+    let mut fs = Fat32Fs::new_rw(Box::new(Image(file))).unwrap();
+    fs.mkdir("/Test directory").unwrap();
+    fs.create("/Test directory/Long file name.txt").unwrap().write(b"vibra").unwrap();
+    fs.rename("/Test directory/Long file name.txt", "/Test directory/Renamed file with spaces.txt").unwrap();
+    fs.create(&format!("/{}", "x".repeat(255))).unwrap();
+    fs.sync("/").unwrap();
+    let out = Command::new("mtype").arg("-i").arg(&path).arg("::/Test directory/Renamed file with spaces.txt").output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"vibra");
+    assert!(Command::new("fsck.fat").arg("-n").arg(&path).status().unwrap().success());
+    fs.remove("/Test directory/Renamed file with spaces.txt").unwrap();
+    fs.rmdir("/Test directory").unwrap();
+    fs.remove(&format!("/{}", "x".repeat(255))).unwrap();
+    fs.unmount().unwrap();
+    drop(fs);
+    let open = || Box::new(Image(File::options().read(true).write(true).open(&path).unwrap()));
+    let name = "/Repeated replacement.bin";
+    for cycle in 0..100u8 {
+        let mut fs = Fat32Fs::new_rw(open()).unwrap();
+        fs.mount().unwrap();
+        let mut pending = fs.stage(name, true).unwrap();
+        let content = [cycle; 1025];
+        assert_eq!(pending.write(&content).unwrap(), content.len());
+        pending.commit().unwrap();
+        fs.sync("/").unwrap();
+        fs.unmount().unwrap();
+        drop(fs);
+        let check = Command::new("fsck.fat").arg("-n").arg(&path).output().unwrap();
+        assert!(check.status.success(), "cycle {cycle}: {check:?}");
+        let out = Command::new("mtype").arg("-i").arg(&path).arg(format!("::{name}")).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, content, "cycle {cycle}");
+    }
+
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(tmp).unwrap();
+}
+
+#[test]
+fn fat_lfn_delete_across_three_sectors_preserves_neighbors() {
+    let disk = MemDisk::fat32();
+    let mut fs = Fat32Fs::new_rw(Box::new(disk.clone())).unwrap();
+    for n in 0..15 { fs.create(&format!("/F{n}")).unwrap(); }
+    let name = format!("/{}", "x".repeat(255));
+    fs.mkdir(&name).unwrap();
+    let child = format!("{name}/long child name");
+    fs.create(&child).unwrap().write(b"content").unwrap();
+    fs.create("/after").unwrap();
+    assert_eq!(fs.rmdir(&name), Err(FsError::NotEmpty));
+    fs.remove(&child).unwrap();
+    fs.rmdir(&name).unwrap();
+    fs.sync("/").unwrap();
+    let mut reopened = Fat32Fs::new(Box::new(disk)).unwrap();
+    assert_eq!(reopened.readdir("/").unwrap().len(), 16);
+    assert!(reopened.exists("/F14") && reopened.exists("/after"));
+    assert!(!reopened.exists(&name));
+}
+
+#[test]
+fn fat_fsinfo_requires_all_signatures_and_preserves_unknown_counts() {
+    for (valid, count, expected) in [(false, 50u32, 50u32), (true, 50, 49),
+        (true, u32::MAX, u32::MAX), (true, 500, u32::MAX), (true, 0, u32::MAX)] {
+        let disk = MemDisk::fat32();
+        {
+            let mut state = disk.0.lock().unwrap();
+            let image = &mut state.image;
+            image.copy_within(512..1024, 1024);
+            image[14] = 2;
+            image[48] = 1;
+            let info = &mut image[512..1024];
+            info.fill(0);
+            info[..4].copy_from_slice(&0x41615252u32.to_le_bytes());
+            info[484..488].copy_from_slice(&0x61417272u32.to_le_bytes());
+            info[488..492].copy_from_slice(&count.to_le_bytes());
+            if valid { info[510..512].copy_from_slice(&[0x55, 0xaa]); }
+        }
+        let mut fs = Fat32Fs::new_rw(Box::new(disk.clone())).unwrap();
+        fs.mkdir("/test").unwrap();
+        let read = |offset| u32::from_le_bytes(disk.snapshot()[offset..offset+4].try_into().unwrap());
+        let report = fs.allocation_report(true).unwrap();
+        assert_eq!(report.free_hint, (valid && expected != u32::MAX).then_some(expected));
+        assert_eq!(report.free, 123);
+        assert_eq!(report.orphans, Some(0));
+        assert_eq!(read(1000usize), expected);
+        assert_eq!(read(1004), if valid { 4 } else { 0 });
+        fs.rmdir("/test").unwrap();
+        assert_eq!(read(1000), if expected == u32::MAX { u32::MAX } else { count });
+    }
+}
+
+#[test]
+fn unmount_waits_for_open_files_even_with_force() {
+    let disk = MemDisk::fat32();
+    let root = "/pin-fat32";
+    let path = "/pin-fat32/FILE.TXT";
+    mount_fat32_rw(root, Box::new(disk.clone())).unwrap();
+    let mut writer = vfs_create(path).unwrap();
+    assert_eq!(vfs_unmount(root), Err(FsError::Busy));
+    writer.write(b"ok").unwrap();
+    writer.close().unwrap();
+    vfs_unmount(root).unwrap();
+    mount_fat32(root, Box::new(disk)).unwrap();
+    let mut reader = vfs_open(path).unwrap();
+    assert_eq!(vfs_unmount_force(root), Err(FsError::Busy));
+    let mut buf = [0; 2];
+    assert_eq!(reader.read(&mut buf), Ok(2));
+    assert_eq!(&buf, b"ok");
+    assert_eq!(reader.write(b"no"), Err(FsError::ReadOnly));
+    drop(reader);
+    vfs_unmount(root).unwrap();
+}
+
+#[test]
+fn staged_append_does_not_rescan_the_chain_for_every_chunk() {
+    let disk = MemDisk::fat32();
+    let fs = Fat32Fs::new_rw(Box::new(disk.clone())).unwrap();
+    let mut pending = fs.stage("/STREAM", false).unwrap();
+    let mut expected = Vec::new();
+    for n in 0..80 {
+        let data = vec![n; if n % 2 == 0 { 511 } else { 513 }];
+        pending.write(&data).unwrap();
+        pending.write(&[]).unwrap();
+        expected.extend_from_slice(&data);
+    }
+    let reads = disk.0.lock().unwrap().reads;
+    assert!(reads < 80 * 12, "{reads} reads for 80 clusters");
+    pending.commit().unwrap();
+    let mut buf = vec![0; expected.len()];
+    let mut reopened = Fat32Fs::new(Box::new(disk)).unwrap().open("/STREAM").unwrap();
+    assert_eq!(reopened.read(&mut buf), Ok(expected.len()));
+    assert_eq!(buf, expected);
+}
+
+#[test]
+fn fat32_stale_reader_never_reads_a_recycled_chain() {
+    let disk = MemDisk::fat32();
+    mount_fat32_rw("/recycled", Box::new(disk)).unwrap();
+    write_file("/recycled/F", b"one").unwrap();
+    let mut reader = vfs_open("/recycled/F").unwrap();
+    write_file("/recycled/F", b"two").unwrap();
+    write_file("/recycled/G", b"new").unwrap();
+    let mut buf = [0; 3];
+    assert_eq!(reader.read(&mut buf), Err(FsError::Busy));
+    assert_eq!(buf, [0; 3]);
+    drop(reader);
+    vfs_unmount("/recycled").unwrap();
+}
+
+#[test]
+fn fat32_failed_directory_publication_blocks_new_and_inflight_writes() {
+    let disk = MemDisk::fat32();
+    let mut fs = Fat32Fs::new_rw(Box::new(disk.clone())).unwrap();
+    let mut pending = fs.stage("/PENDING", false).unwrap();
+    let mut file = fs.create("/FILE").unwrap();
+    let mut writer = fs.stage("/NEW", false).unwrap();
+    writer.write(b"new").unwrap();
+    disk.0.lock().unwrap().fail_after_write = Some(2);
+    assert_eq!(writer.commit(), Err(FsError::IoError));
+    disk.0.lock().unwrap().fail_after_write = None;
+    let before = disk.snapshot();
+    assert_eq!(pending.write(b"pending"), Err(FsError::IoError));
+    assert_eq!(file.write(b"bad"), Err(FsError::IoError));
+    assert_eq!(fs.remove("/NEW"), Err(FsError::IoError));
+    assert!(matches!(fs.stage("/MORE", false), Err(FsError::IoError)));
+    assert_eq!(disk.snapshot(), before);
+}
+
+#[test]
+fn recycled_identical_directory_record_invalidates_old_writer_and_replacement() {
+    let disk = MemDisk::fat32();
+    let mut fs = Fat32Fs::new_rw(Box::new(disk.clone())).unwrap();
+    let mut stale = fs.create("/A").unwrap();
+    stale.write(b"old").unwrap();
+    let mut pending = fs.stage("/A", true).unwrap();
+    pending.write(b"pending").unwrap();
+    let old_record = disk.snapshot()[1024..1056].to_vec();
+    fs.remove("/A").unwrap();
+    fs.create("/A").unwrap().write(b"new").unwrap();
+    assert_eq!(disk.snapshot()[1024..1056], old_record);
+    assert_eq!(stale.write(b"x"), Err(FsError::Busy));
+    assert_eq!(pending.commit(), Err(FsError::Busy));
+    let mut data = [0; 3];
+    fs.open("/A").unwrap().read(&mut data).unwrap();
+    assert_eq!(&data, b"new");
+}
+
+#[test]
+fn fat_allocation_report_counts_orphans_bad_clusters_and_crosslinks_without_changes() {
+    let disk = MemDisk::fat32();
+    let mut fs = Fat32Fs::new_rw(Box::new(disk.clone())).unwrap();
+    fs.create("/A").unwrap().write(&[1; 700]).unwrap();
+    fs.create("/B").unwrap().write(&[2; 512]).unwrap();
+    let (_, _, b) = fs.lookup("/B").unwrap().unwrap();
+    drop(fs);
+    {
+        let mut state = disk.0.lock().unwrap();
+        state.image[536..540].copy_from_slice(&7u32.to_le_bytes());
+        state.image[540..544].copy_from_slice(&0x0fff_ffffu32.to_le_bytes());
+        state.image[544..548].copy_from_slice(&0x0fff_fff7u32.to_le_bytes());
+        state.read_only = true;
+        state.writes = 0;
+    }
+    let root = "/fsck-report";
+    mount_fat32(root, Box::new(disk.clone())).unwrap();
+    let before = disk.snapshot();
+    let expected = AllocationReport { total: 126, free: 119, bad: 1, unit_bytes: 512,
+        orphans: Some(2), free_hint: None };
+    assert_eq!(allocation_report(root, true).unwrap(), expected);
+    assert_eq!(allocation_report(root, false).unwrap(), AllocationReport { orphans: None, ..expected });
+    assert_eq!(allocation_report("/fsck-report/A", true), Err(FsError::NotFound));
+    for check in [false, true] {
+        CANCEL_AFTER.set(Some(0));
+        assert_eq!(allocation_report(root, check), Err(FsError::Cancelled));
+    }
+    assert_eq!(disk.snapshot(), before);
+    let offset = b.sector as usize * 512 + b.offset + 26;
+    disk.0.lock().unwrap().image[offset..offset+2].copy_from_slice(&4u16.to_le_bytes());
+    assert_eq!(allocation_report(root, true), Err(FsError::CrossLink(4)));
+    disk.0.lock().unwrap().image[528..532].copy_from_slice(&3u32.to_le_bytes());
+    assert!(allocation_report(root, true).is_err());
+    assert_eq!(disk.0.lock().unwrap().writes, 0);
+    vfs_unmount(root).unwrap();
 }

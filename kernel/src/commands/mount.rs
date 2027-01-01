@@ -53,6 +53,7 @@ pub fn run(args: &[&str], console: &mut Console) -> CmdResult {
         console.print("  mount <path> auto <disk_id|name>     - auto-detect (read-only)\n");
         console.print("  mount <path> fat32 <disk_id|name>    - mount FAT32 (read-only)\n");
         console.print("  mount <path> fat32 <disk_id|name> rw - mount FAT32 read/write\n");
+        console.print("  mount <path> vibrafs <disk_id|name> rw - mount VibraFS read/write\n");
         console.print("  mount <path> ext <disk_id|name>      - mount EXT2/3/4 (read-only)\n");
         console.print("  mount <path> ntfs <disk_id|name>     - mount NTFS (read-only)\n");
         console.print("  mount <path> btrfs <disk_id|name>    - mount supported Btrfs volumes (read-only)\n");
@@ -135,8 +136,8 @@ pub fn run(args: &[&str], console: &mut Console) -> CmdResult {
         );
         return CmdResult::Ok;
     }
-    if write && !matches!(fs_type, "auto" | "fat32" | "vfat") {
-        console.print_colored("FAILED: only FAT32 supports rw\n", COLOR_RED);
+    if write && !matches!(fs_type, "auto" | "fat32" | "vfat" | "vibrafs") {
+        console.print_colored("FAILED: this filesystem has no rw mount path\n", COLOR_RED);
         return CmdResult::Ok;
     }
     let result = fs::mount_entry(path, &entry, write, fs_type)

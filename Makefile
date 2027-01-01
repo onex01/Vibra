@@ -26,6 +26,8 @@ NOSERIAL_USB_IMAGE ?= $(BUILD_DIR)/vibra-usb-debug-noserial_$(BUILD_DATE)_$(VERS
 UEFI_IMG ?= $(BUILD_DIR)/vibra-uefi_$(BUILD_DATE)_$(VERSION).img
 USB_IMG ?= $(BUILD_DIR)/vibra-usb_$(BUILD_DATE)_$(VERSION).img
 USB_DEBUG_IMG ?= $(BUILD_DIR)/vibra-usb-debug_$(BUILD_DATE)_$(VERSION).img
+INSTALL_USB_IMAGE ?= $(BUILD_DIR)/vibra-installer.img
+INSTALL_ISO_IMAGE ?= $(BUILD_DIR)/vibra-installer.iso
 
 # Загрузчик и прошивку можно закрепить на конкретной версии и SHA256.
 # По умолчанию поведение прежнее (latest), но для воспроизводимой сборки:
@@ -103,7 +105,7 @@ ifeq ($(ENABLE_USB),1)
 QEMU_FLAGS += $(USB_FLAGS)
 endif
 
-.PHONY: all build build-release run-release kernel smoke run clean setup install-kernel iso iso-release iso-smoke usb uefi-usb run-iso run-bios qemu-usb fs-test keyboard-test uhci-test clock-test ramfs-test ro-mount-test bad-fs-test nvme-test big-fs-test iso-test usb3-test ehci-test shell-test noserial-test serial-input-test check dist release-notes debug-variants iso-debug-noserial usb-debug-noserial build-script-test boot-log-kernel boot-log-test usb-storage-test usb-debug iso-debug read-boot-log vktst-test debug-image-test iso-debug-test
+.PHONY: all build build-release run-release kernel smoke run clean setup install-kernel iso iso-release install-iso iso-smoke usb uefi-usb install-usb-image install-to-disk run-iso run-bios qemu-usb fs-test keyboard-test uhci-test clock-test ramfs-test ro-mount-test bad-fs-test nvme-test big-fs-test iso-test usb3-test ehci-test shell-test noserial-test serial-input-test check dist release-notes debug-variants iso-debug-noserial usb-debug-noserial build-script-test boot-log-kernel boot-log-test usb-storage-test usb-debug iso-debug read-boot-log vktst-test debug-image-test iso-debug-test iso-debug-noserial-test
 
 all: run
 
@@ -240,13 +242,25 @@ foreign-disk-test: build
 	@QEMU="$(QEMU)" python3 scripts/qemu-foreign-disk-test.py
 
 # Два dev-профиля с контролем предупреждений и настоящая release-сборка.
-check:
+check: version-check
 	@$(MAKE) kernel
 	@$(MAKE) kernel SERIAL_DEBUG=0
 	@$(MAKE) kernel RELEASE=1 SERIAL_DEBUG=0
 	@python3 scripts/check-warning-budget.py
 	@$(MAKE) build-script-test
 	@$(MAKE) host-test
+	@python3 scripts/test-prepare-ssh-keys.py
+	@python3 scripts/test-netlog-tools.py
+	@python3 -B scripts/test-version.py
+	@python3 -B scripts/test-debug-boot-image.py
+
+.PHONY: version-check task-version-check
+version-check:
+	@python3 -B scripts/version.py check
+
+VERSION_BASE ?= HEAD
+task-version-check:
+	@python3 -B scripts/version.py check --base "$(VERSION_BASE)"
 
 # Локальная сборка релиза: все образы текущей версии, контрольные суммы,
 # манифест и текст описания релиза — в `dist/`. То же самое делает
@@ -513,6 +527,7 @@ uefi-usb:
 # Минимальный FAT32 — 33 МиБ; держим запас, но не раздуваем ISO.
 LOG_PARTITION_MB ?= 48
 KERNEL_PARTITION_MB ?= 40
+DEBUG_ESP_MB ?= 64
 USB_DEBUG_SIZE_MB ?= 256
 USB_DEBUG_ESP_MB ?= 64
 USB_DEBUG_KERNEL_MB ?= 64
@@ -533,12 +548,31 @@ boot-log-readonly-test: build
 usb-storage-test: build
 	@QEMU="$(QEMU)" bash scripts/qemu-usb-storage-test.sh
 
-# GPT-образ флешки: ESP (VIBRA-ESP) + раздел для лога (VIBRALOG).
+# GPT-образ флешки: загрузочная ESP + VIBRA + VIBRALOG.
 usb-debug: boot-log-kernel
 	@USB_DEBUG_SIZE_MB="$(USB_DEBUG_SIZE_MB)" USB_DEBUG_ESP_MB="$(USB_DEBUG_ESP_MB)" \
 		USB_DEBUG_KERNEL_MB="$(USB_DEBUG_KERNEL_MB)" \
 		KERNEL_ELF="$(KERNEL_ELF)" USB_DEBUG_IMAGE="$(USB_DEBUG_IMG)" bash scripts/build-usb-debug.sh
+	@python3 scripts/check-debug-boot-image.py "$(USB_DEBUG_IMG)" "$(KERNEL_ELF)" limine-debug.conf
 	@ln -sf $(notdir $(USB_DEBUG_IMG)) $(BUILD_DIR)/vibra-usb-debug.img
+
+# Создаёт установочный UEFI USB image как файл; никакие физические диски не пишет.
+install-usb-image: boot-log-kernel
+	@USB_DEBUG_SIZE_MB="$(USB_DEBUG_SIZE_MB)" USB_DEBUG_ESP_MB="$(USB_DEBUG_ESP_MB)" \
+		USB_DEBUG_KERNEL_MB="$(USB_DEBUG_KERNEL_MB)" KERNEL_ELF="$(KERNEL_ELF)" \
+		bash scripts/build-installer-image.sh "$(abspath $(INSTALL_USB_IMAGE))"
+
+# Compact UEFI-only installer ISO: release kernel, RAM-only logs, no VIBRALOG.
+install-iso:
+	@$(MAKE) RELEASE=1 SERIAL_DEBUG=0 kernel
+	@KERNEL_ELF="$(abspath target/$(TARGET)/release/$(KERNEL_NAME))" \
+		LIMINE_DIR="$(abspath $(LIMINE_DIR))" \
+		bash scripts/build-install-iso.sh "$(abspath $(INSTALL_ISO_IMAGE))"
+
+# Explicitly writes the built image to a physical whole-disk device.
+install-to-disk: install-usb-image
+	@test -n "$(INSTALL_TARGET)" || { echo "Usage: make install-to-disk INSTALL_TARGET=/dev/sdX" >&2; exit 2; }
+	@bash scripts/install-to-disk.sh "$(abspath $(INSTALL_USB_IMAGE))" "$(INSTALL_TARGET)"
 
 # Гибридный ISO (UEFI+BIOS) + приложенный раздел VIBRALOG (xorriso).
 #
@@ -556,7 +590,10 @@ iso-debug: boot-log-kernel
 	@cp limine-debug.conf $(BUILD_DIR)/iso_debug_root/limine/limine.conf
 	@cp $(LIMINE_DIR)/BOOTX64.EFI $(BUILD_DIR)/iso_debug_root/EFI/BOOT/
 	@cp $(LIMINE_DIR)/limine-bios-cd.bin $(BUILD_DIR)/iso_debug_root/limine/
-	@cp $(LIMINE_DIR)/limine-uefi-cd.bin $(BUILD_DIR)/iso_debug_root/limine/
+# The El Torito EFI image is also the USB-visible ESP. Keep a complete boot
+# payload there so firmware does not need to expose a second FAT volume.
+	@KERNEL_ELF="$(KERNEL_ELF)" LIMINE_DIR="$(LIMINE_DIR)" \
+		bash scripts/build-debug-esp.sh $(BUILD_DIR)/iso_debug_root/limine/limine-uefi-cd.bin "$(DEBUG_ESP_MB)"
 # Без limine-bios.sys BIOS-ветка El Torito не находит stage2 — образ грузится
 # только через UEFI. Файл должен лежать внутри ISO рядом с limine-bios-cd.bin.
 	@cp $(LIMINE_DIR)/limine-bios.sys $(BUILD_DIR)/iso_debug_root/limine/
@@ -565,6 +602,8 @@ iso-debug: boot-log-kernel
 	@mkfs.fat -F 32 -n VIBRA $(BUILD_DIR)/kernel-partition.img >/dev/null
 	@mcopy -i $(BUILD_DIR)/kernel-partition.img $(KERNEL_ELF) ::/kernel.elf
 	@mcopy -i $(BUILD_DIR)/kernel-partition.img limine-debug.conf ::/limine.conf
+# Keep xorriso's automatic EFI load size (0 beyond 65535 sectors). Forcing
+# four sectors would truncate the El Torito partition view used by OVMF.
 	@LOG_IMG=$$(bash scripts/build-log-partition.sh "$(LOG_PARTITION_MB)" "$(BUILD_DIR)/log-partition.img"); \
 	xorriso -as mkisofs \
 		-b limine/limine-bios-cd.bin -no-emul-boot -boot-load-size 4 -boot-info-table \
@@ -573,6 +612,7 @@ iso-debug: boot-log-kernel
 		-append_partition 2 0x0c "$(BUILD_DIR)/kernel-partition.img" \
 		-append_partition 3 0x0c "$$LOG_IMG" \
 		-o $(DEBUG_ISO_IMAGE) $(BUILD_DIR)/iso_debug_root
+	@python3 scripts/check-debug-boot-image.py "$(DEBUG_ISO_IMAGE)" "$(KERNEL_ELF)" limine-debug.conf
 # Гибридный MBR (limine bios-install) здесь не ставим: у образа GPT
 # (EFI-раздел + добавленный VIBRALOG), и limine требует отдельный BIOS boot
 # partition. Для загрузки с CD достаточно El Torito (`-b limine-bios-cd.bin`
@@ -602,6 +642,10 @@ iso-debug-noserial:
 	@$(MAKE) SERIAL_DEBUG=0 iso-debug DEBUG_ISO_IMAGE=$(NOSERIAL_ISO_IMAGE)
 	@ln -sf $(notdir $(NOSERIAL_ISO_IMAGE)) $(BUILD_DIR)/vibra-debug-noserial.iso
 
+# End-to-end validation of the exact no-serial ISO and its persisted VIBRALOG.
+iso-debug-noserial-test: iso-debug-noserial
+	@bash scripts/iso-debug-noserial-test.sh "$(NOSERIAL_ISO_IMAGE)"
+
 usb-debug-noserial:
 	@$(MAKE) SERIAL_DEBUG=0 usb-debug USB_DEBUG_IMG=$(NOSERIAL_USB_IMAGE)
 	@ln -sf $(notdir $(NOSERIAL_USB_IMAGE)) $(BUILD_DIR)/vibra-usb-debug-noserial.img
@@ -616,6 +660,7 @@ debug-variants: iso-debug usb-debug iso-debug-noserial usb-debug-noserial
 
 iso-debug-test: iso-debug
 	@bash scripts/qemu-debug-image-test.sh "$(DEBUG_ISO_IMAGE)"
+	@QEMU="$(QEMU)" python3 scripts/qemu-debug-boot-test.py "$(DEBUG_ISO_IMAGE)"
 
 # Прочитать лог с образа/флешки без монтирования: make read-boot-log LOG_DEVICE=/dev/sdX
 read-boot-log:
@@ -624,3 +669,62 @@ read-boot-log:
 .PHONY: btrfs-test
 btrfs-test: build
 	@QEMU="$(QEMU)" python3 scripts/qemu-btrfs-test.py
+
+.PHONY: write-test udp-test
+write-test:
+	@PATH="$$PATH:/usr/sbin" bash scripts/host-test.sh --lib fat_lfn_external_image -- --ignored
+
+udp-test: build
+	@python3 scripts/qemu-udp-test.py
+
+.PHONY: install-test
+install-test:
+	@$(MAKE) kernel RELEASE=1 SERIAL_DEBUG=1
+	@QEMU="$(QEMU)" python3 scripts/qemu-install-test.py
+
+.PHONY: http-test
+http-test:
+	@$(MAKE) kernel RELEASE=1 SERIAL_DEBUG=1
+	@QEMU="$(QEMU)" python3 scripts/qemu-http-test.py
+
+.PHONY: ssh-test
+ssh-test:
+	@$(MAKE) kernel RELEASE=1 SERIAL_DEBUG=1
+	@QEMU="$(QEMU)" python3 scripts/qemu-ssh-test.py
+
+.PHONY: ssh-noserial-test
+ssh-noserial-test:
+	@$(MAKE) kernel RELEASE=1 SERIAL_DEBUG=0
+	@QEMU="$(QEMU)" python3 scripts/qemu-ssh-noserial-test.py
+
+# Diagnostic UEFI stick with RAM logging and a known, unaligned test file.
+FIELD_IMG ?= $(BUILD_DIR)/vibra-field-$(shell git rev-parse --short HEAD).img
+.PHONY: field-image field-test
+field-image:
+	@$(MAKE) kernel RELEASE=1 SERIAL_DEBUG=0
+	@FIELD_CHECK=1 UEFI_USB_OVERWRITE=0 USB_SIZE_MB=128 UEFI_USB_IMAGE="$(FIELD_IMG)" \
+		KERNEL_ELF=target/$(TARGET)/release/$(KERNEL_NAME) bash scripts/build-uefi-usb.sh
+
+field-test:
+	@QEMU="$(QEMU)" python3 scripts/qemu-field-test.py "$(FIELD_IMG)"
+
+.PHONY: netlog-test
+netlog-test:
+	@$(MAKE) kernel RELEASE=1 SERIAL_DEBUG=1
+	@QEMU="$(QEMU)" python3 scripts/qemu-netlog-test.py
+
+.PHONY: virtio-net-test
+virtio-net-test:
+	@$(MAKE) kernel RELEASE=1 SERIAL_DEBUG=1
+	@QEMU="$(QEMU)" python3 scripts/qemu-virtio-net-test.py
+
+.PHONY: icmp-recv-test
+icmp-recv-test:
+	@$(MAKE) kernel RELEASE=1 SERIAL_DEBUG=1
+	@QEMU="$(QEMU)" python3 scripts/qemu-icmp-recv-test.py
+
+HYBRID_USB_ISO ?= $(BUILD_DIR)/vibra-debug-noserial.iso
+.PHONY: hybrid-usb-probe-test
+hybrid-usb-probe-test:
+	@$(MAKE) kernel RELEASE=1 SERIAL_DEBUG=1
+	@QEMU="$(QEMU)" python3 scripts/qemu-hybrid-usb-probe-test.py "$(HYBRID_USB_ISO)"

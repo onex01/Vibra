@@ -1,6 +1,6 @@
 # Vibra Kernel — статус проекта
 
-**Версия:** `0.2.0-rc.25.8` «Foundation RC25.8»
+**Версия** указана в [kernel/src/version.rs](../kernel/src/version.rs).
 **Поддерживаемая архитектура:** только `x86_64-unknown-none`  
 **Загрузка:** Limine через UEFI; QEMU — основная тестовая среда
 
@@ -16,16 +16,16 @@ Vibra Kernel — экспериментальное ядро на Rust `no_std`,
 Подтверждено только прохождение компиляции и QEMU-путь, когда он явно
 зафиксирован тестом. Наличие исходного файла не является поддержкой железа.
 
-| Подсистема | Состояние 0.2.0-rc.25.8 |
+| Подсистема | Состояние в рабочей ветке |
 |---|---|
 | Limine, serial, framebuffer | базовый x86_64 boot path |
 | PMM, heap, paging/VMM | экспериментально, требуется стресс на железе |
 | PS/2, PIC/PIT, GDT/IDT | базовый диагностический путь |
 | PCI/ACPI | инвентаризация и частичная инициализация |
-| AHCI/IDE/NVMe/ATAPI, FAT32/ext2/3/4/NTFS/exFAT/ISO9660 | AHCI + IDE + NVMe + ATAPI CD + block layer + MBR/EBR/GPT + mount/umount/sync; FAT32 rw для `VIBRALOG`, ext/NTFS/exFAT ro (ext4: extents/64bit) в QEMU |
+| AHCI/IDE/NVMe/ATAPI, FAT32/ext2/3/4/NTFS/exFAT/ISO9660 | AHCI + IDE + NVMe + ATAPI CD + block layer + MBR/EBR/GPT + mount/umount/sync; FAT32 с явным rw, отдельная политика для `VIBRALOG`, ext/NTFS/exFAT ro (ext4: extents/64bit) в QEMU |
 | xHCI/UHCI/HID/storage | lifecycle, HID boot keyboard, BOT+SCSI mass storage и hotplug в QEMU; UHCI — клавиатура |
 | EHCI (USB 2.0) | lifecycle, mass storage и hotplug в QEMU; на реальном железе не подтверждён |
-| e1000/RTL8139, IPv4/ICMP | QEMU-ориентированный прототип, без DHCP/TCP |
+| e1000/e1000e/RTL8139 | DHCP, ping и HTTP GET в QEMU. [I218-V](intel-lan.md) требует аппаратной проверки |
 | ARM64 / Orange Pi Zero 3 | не поддерживается |
 
 ## Границы репозитория
@@ -40,6 +40,7 @@ Vibra Kernel — экспериментальное ядро на Rust `no_std`,
 | Команда | Что проверяет |
 |---|---|
 | `make build` | сборка ядра и установка его в `build/hdd.img` |
+| `make field-image`, `make field-test` | [USB для ThinkPad T450](hardware/t450/field.md), PS/2 и контрольное чтение без COM1 |
 | `make host-test` | VFS, FAT32, редактор, параметры mount и политика журналов без QEMU |
 | `make foreign-disk-test` | побайтовая проверка посторонних томов после загрузки и `sync` |
 | `make smoke` | UEFI-загрузка в QEMU, маркеры boot-пути и heartbeat |
@@ -117,7 +118,14 @@ ISO, UEFI/USB образы, `SHA256SUMS` и GitHub Release. Подробност
 
 ## Версионирование
 
-Единственная публичная версия — версия ядра. До `0.5.0` minor-версии отражают
-достигнутые проверяемые hardware milestones, а не количество файлов или
-демонстраций. `0.2.0-rc.25.8` — prerelease Foundation. Финальный `0.2.0` ждёт
-закрытия `rc.25.2`–`rc.32`, CI, QEMU boot matrix и проверки на реальном x86_64.
+Единственная публичная версия — версия ядра из
+[kernel/src/version.rs](../kernel/src/version.rs). Каждая завершённая и
+проверенная задача, меняющая поведение ядра, получает следующий patch и
+отдельный коммит. Изменения документации, тестов и инструментов без изменения
+поведения ядра сохраняют номер версии. Minor и major изменяются по явному
+решению владельца проекта. Подробные правила и проверка согласованности
+описаны в [release.md](release.md).
+
+Аппаратная готовность подтверждается отдельно в
+[verified-hardware.md](verified-hardware.md). Исторический план rc-кандидатов
+сохранён в [roadmap.md](roadmap.md) вместе с незавершёнными критериями.

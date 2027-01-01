@@ -31,6 +31,7 @@ pub mod display;
 pub mod timer;
 pub mod acpi;
 pub mod net;
+pub mod random;
 
 // === Limine requests (нужны в lib crate для линкера) ===
 use limine::request::{FramebufferRequest, HhdmRequest, MemmapRequest, ExecutableAddressRequest, RsdpRequest, SmbiosRequest};
@@ -222,10 +223,13 @@ pub fn init() -> BootConsole {
     boot_log::checkpoint();
 
     println!("[BOOT] Step 7.5: Network");
-    if let Some(mac) = crate::drivers::e1000::get_mac() {
+    if let Some(mac) = crate::drivers::e1000::get_mac()
+        .or_else(crate::drivers::rtl8139::get_mac)
+        .or_else(crate::drivers::virtio_net::get_mac)
+    {
         crate::net::init(mac);
     } else {
-        println!("[NET] e1000 not found; network not initialized");
+        println!("[NET] supported Ethernet controller not found; network not initialized");
     }
 
     println!("[BOOT] Step 8: Timer (RTC)");
@@ -249,27 +253,29 @@ pub fn init() -> BootConsole {
     // The log sink and VFS must share the same physical disk registration.
     // Attach before VFS init so that early filesystem diagnostics can be saved.
     fs::init_block_devices();
+    // Probe settings read-only before a dedicated log writer takes leases.
+    let settings = boot_log::usb::CMDLINE.response()
+        .map_or(Ok(None), |r| fs::settings::load(r.cmdline()));
     crate::boot_log::usb::attach();
 
     println!("[BOOT] Step 9: Filesystem");
     // init_filesystem сам монтирует единственный корневой RamFS в VFS.
     fs::init_filesystem();
+    match settings.and_then(|record| record.map(|s| s.apply()).transpose()) {
+        Ok(Some(())) => println!("[CONFIG] Settings restored"),
+        Ok(None) => (),
+        Err(e) => println!("[CONFIG] Using defaults ({:?})", e),
+    }
     boot_log::checkpoint();
     boot_log::init();
 
     kernel::init();
     task::init();
     users::init();
-
-    kernel::device::register("console", kernel::device::DeviceType::Console);
-    kernel::device::register("keyboard", kernel::device::DeviceType::Keyboard);
-    kernel::device::register("framebuffer", kernel::device::DeviceType::Display);
-    kernel::device::register("ramfs", kernel::device::DeviceType::Disk);
-    kernel::device::register("pit-timer", kernel::device::DeviceType::Timer);
-
-    kernel::driver::register("ps2-keyboard", version::KERNEL_VERSION, &[kernel::device::DeviceType::Keyboard]);
-    kernel::driver::register("vga-console", version::KERNEL_VERSION, &[kernel::device::DeviceType::Console]);
-    kernel::driver::register("fbdev", version::KERNEL_VERSION, &[kernel::device::DeviceType::Display]);
+    match fs::system_config::apply_users() {
+        Ok(count) => println!("[CONFIG] Account metadata applied ({})", count),
+        Err(error) => println!("[CONFIG] Default account metadata retained ({:?})", error),
+    }
 
     let exec_addr_response = EXECUTABLE_ADDR_REQUEST.response();
     let (kernel_phys_base, kernel_virt_base) = match exec_addr_response {
@@ -318,6 +324,20 @@ pub fn init() -> BootConsole {
     // Проверяем, что IRQ-тики реально доставляются, и при необходимости
     // поднимаем LAPIC timer. Делается после interrupts::enable().
     crate::timer::post_init();
+
+    // Disk handles are closed and IRQ clocks are running before DHCP starts.
+    let profile = fs::settings::network();
+    if profile != net::profile::Profile::Default {
+        if !net::is_initialized() {
+            println!("[CONFIG] No network device for {}", profile);
+        } else {
+            match net::apply_profile(profile) {
+                Ok(()) => println!("[CONFIG] Network {} active {}", profile,
+                    core::net::Ipv4Addr::from(net::get_local_ip())),
+                Err(error) => println!("[CONFIG] Network setup failed {:?}", error),
+            }
+        }
+    }
 
     // Диагностическая печать ожидающих клавиш и счётчика IRQ — помогает отладить
     // ситуацию, когда ввод в shell не доходит. Выводится один раз во время boot.
@@ -393,6 +413,7 @@ pub fn shell_loop(mut bc: BootConsole) -> ! {
     loop {
         // Опрос сетевых пакетов
         crate::net::poll_recv_once();
+        crate::net::netlog::poll();
 
         let current_dir = fs::get_current_dir();
         let mut prompt_buf = [0u8; 128];

@@ -10,6 +10,7 @@ doctest = false
 
 [dependencies]
 spin = "0.9.8"
+base64ct = { version = "1", default-features = false }
 
 [[test]]
 name = "editor"
@@ -18,3 +19,31 @@ path = "../editor.rs"
 [[test]]
 name = "usb"
 path = "../usb.rs"
+
+[[test]]
+name = "kernel_registry"
+path = "../kernel_registry.rs"
+
+[[test]]
+name = "net_ip"
+path = "../net_ip.rs"
+
+[[test]]
+name = "vibra_script"
+path = "../vibra_script.rs"
+
+[[test]]
+name = "net_tcp_server"
+path = "../net_tcp_server.rs"
+
+[[test]]
+name = "ssh_keys"
+path = "../ssh_keys.rs"
+
+[[test]]
+name = "virtio_net"
+path = "../virtio_net.rs"
+
+[[test]]
+name = "netlog"
+path = "../netlog.rs"

@@ -5,7 +5,7 @@ use spin::Mutex;
 pub type ModuleId = u64;
 
 /// Состояние модуля
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModuleState {
     Unloaded,
     Loaded,
@@ -29,11 +29,13 @@ pub trait Module: Send + Sync {
     fn cleanup(&mut self) -> Result<(), &'static str> { Ok(()) }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModuleInfo {
     pub id: ModuleId,
     pub name: String,
     pub version: String,
     pub author: String,
+    pub description: String,
     pub state: ModuleState,
 }
 
@@ -45,27 +47,29 @@ pub fn init() {
     // Регистрируем встроенные модули (built-in)
     register_builtin("vfs", crate::version::KERNEL_VERSION, "OneX01", "Virtual File System");
     register_builtin("console", crate::version::KERNEL_VERSION, "OneX01", "Console Manager");
-    register_builtin("scheduler", crate::version::KERNEL_VERSION, "OneX01", "Task Scheduler (stub)");
+    register_builtin("scheduler", crate::version::KERNEL_VERSION, "OneX01", "Kernel task scheduler");
 }
 
-fn register_builtin(name: &str, version: &str, author: &str, _desc: &str) {
-    let id = MODULES.lock().len() as ModuleId + 1;
+fn register_builtin(name: &str, version: &str, author: &str, description: &str) {
+    let mut modules = MODULES.lock();
+    let id = modules.last().map_or(1, |module| module.id.saturating_add(1));
     let info = ModuleInfo {
         id,
         name: String::from(name),
         version: String::from(version),
         author: String::from(author),
+        description: String::from(description),
         state: ModuleState::Initialized,
     };
-    MODULES.lock().push(info);
+    modules.push(info);
 }
 
 pub fn shutdown_all() {
-    crate::println!("[KERNEL] Stopping all modules...");
+    crate::println!("[KERNEL] Module registry contains metadata only; no unloadable module instances are registered");
 }
 
 pub fn list() -> Vec<ModuleInfo> {
-    Vec::new() // TODO
+    MODULES.lock().clone()
 }
 
 pub fn count() -> usize {

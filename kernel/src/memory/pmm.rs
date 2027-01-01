@@ -8,8 +8,7 @@
 // там живёт Limine-стек BSP, который нужен вплоть до Шага 4 (свои page
 // tables + свой стек будут на этапе планировщика).
 //
-// Внешний API (init/alloc_frame/free_frame) не менялся; добавлены
-// alloc_frame_zeroed, alloc_contiguous, stats — задел под Шаги 3-4.
+// Внешний API включает одиночное/непрерывное выделение, zeroed frame и stats.
 //
 // Все операции берут единый лок через interrupts::without_interrupts(),
 // чтобы ISR никогда не отобрал лок у держателя (страховка от дедлоков
@@ -190,13 +189,16 @@ pub fn free_contiguous(addr: usize, count: usize) -> bool {
     })
 }
 
-// Выделяет один фрейм и возвращает его виртуальный адрес через HHDM,
-// заполненный нулями. Предназначен для page tables Шага 4: им нужен
-// гарантированно чистый 4 КБ-блок. Пока не вызывается (задел).
-#[allow(dead_code)]
+/// Выделяет фрейм и возвращает его HHDM-адрес, предварительно очищая страницу.
 pub fn alloc_frame_zeroed(hhdm: u64) -> Option<u64> {
     let phys = alloc_frame()?;
-    let virt = hhdm as usize + phys;
+    let virt = match (hhdm as usize).checked_add(phys) {
+        Some(virt) => virt,
+        None => {
+            free_frame(phys);
+            return None;
+        }
+    };
     unsafe {
         let ptr = virt as *mut u8;
         // 4096 байт = 64 * 64 байта; пишем u64 для скорости.

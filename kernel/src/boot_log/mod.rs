@@ -49,6 +49,7 @@ static RAMFS_SHELL_WRITTEN: AtomicUsize = AtomicUsize::new(0);
 
 mod policy;
 mod append;
+pub(crate) mod query;
 pub mod usb;
 
 // ==========================================

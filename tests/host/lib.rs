@@ -8,8 +8,11 @@ pub use std::println;
 mod exfat_image_write;
 mod ext2_image_write;
 mod file_operations;
+mod vibrafs;
 #[path = "../../kernel/src/boot_log/append.rs"]
 mod log_append;
+#[path = "../../kernel/src/boot_log/query.rs"]
+mod log_query;
 #[path = "../../kernel/src/drivers/ahci_protocol.rs"]
 mod ahci_protocol;
 #[path = "../../kernel/src/commands/cp.rs"]
@@ -18,12 +21,15 @@ mod cp;
 mod deadline;
 #[path = "../../kernel/src/fs/mod.rs"]
 pub mod fs;
+#[path = "../../kernel/src/users/mod.rs"]
+pub mod users;
 #[path = "../log_policy.rs"]
 mod log_policy;
 #[path = "../../kernel/src/commands/ls.rs"]
 mod ls;
 mod ls_metadata;
-mod memdisk;
+pub mod memdisk;
+mod net { pub fn poll_recv_once() {} pub mod netlog { pub fn poll() {} } pub mod profile { include!("../../kernel/src/net/profile.rs"); } }
 #[path = "../mount_args.rs"]
 mod mount_args;
 #[path = "../../kernel/src/commands/mv.rs"]
@@ -146,3 +152,20 @@ fn poll_cancel() -> bool {
     CANCEL_AFTER.set(n.and_then(|v| v.checked_sub(1)));
     n == Some(0)
 }
+
+#[path = "../../kernel/src/drivers/intel_lan.rs"]
+pub mod intel_lan;
+
+#[path = "../../kernel/src/random.rs"]
+pub mod random;
+
+#[path = "../../kernel/src/drivers/iwlwifi/firmware.rs"]
+mod wifi_firmware;
+
+#[path = "../../kernel/src/drivers/iwlwifi/registers.rs"]
+#[allow(dead_code)]
+mod wifi_registers;
+
+#[path = "../../kernel/src/drivers/virtio_net_protocol.rs"]
+#[allow(dead_code)]
+mod virtio_net_protocol;
