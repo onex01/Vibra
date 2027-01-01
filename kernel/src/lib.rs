@@ -31,6 +31,7 @@ pub mod display;
 pub mod timer;
 pub mod acpi;
 pub mod net;
+pub mod random;
 
 // === Limine requests (нужны в lib crate для линкера) ===
 use limine::request::{FramebufferRequest, HhdmRequest, MemmapRequest, ExecutableAddressRequest, RsdpRequest, SmbiosRequest};

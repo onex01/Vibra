@@ -95,6 +95,7 @@ fn decode(src: [u8; 4], dst: [u8; 4], p: &[u8], peer: Peer) -> Option<Packet> {
 }
 
 pub(super) fn receive(src: [u8; 4], dst: [u8; 4], bytes: &[u8]) {
+    super::tcp_server::receive(src, dst, bytes);
     let mut guard = INBOX.lock();
     if let Some(inbox) = guard.as_mut() {
         if inbox.packets.len() < 8 {
@@ -228,12 +229,15 @@ fn poll() -> Result<Option<Packet>, Error> {
     Ok(INBOX.lock().as_mut().and_then(|i| i.packets.pop_front()))
 }
 
+pub(super) fn client_active() -> bool { INBOX.lock().is_some() }
+
 pub fn exchange(
     addr: [u8; 4],
     port: u16,
     request: &[u8],
     sink: impl FnMut(&[u8]) -> bool,
 ) -> Result<(), Error> {
+    if super::tcp_server::status().is_some() { return Err(Error::Busy); }
     if request.is_empty() || request.len() > 536 || port == 0 || addr[0] == 0 || addr[0] >= 224 {
         return Err(Error::Unsupported);
     }

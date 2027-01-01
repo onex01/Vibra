@@ -7,6 +7,7 @@ pub mod ip;
 pub mod udp;
 pub mod dns;
 pub mod tcp;
+pub mod tcp_server;
 pub mod http;
 pub mod icmp;
 

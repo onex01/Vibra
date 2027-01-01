@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 extern crate alloc;
+#[path="../kernel/src/random.rs"] mod random;
 pub use std::println;
 
 mod net {
@@ -13,6 +14,7 @@ mod net {
     pub fn get_subnet_mask() -> [u8; 4] { [255, 255, 255, 0] }
     pub fn get_local_mac() -> [u8; 6] { [0; 6] }
     pub mod udp { include!("../kernel/src/net/udp.rs"); }
+    pub mod tcp_server { include!("../kernel/src/net/tcp_server.rs"); }
     pub mod tcp { include!("../kernel/src/net/tcp.rs"); }
     pub mod http { include!("../kernel/src/net/http.rs"); }
     pub mod dhcp { include!("../kernel/src/net/dhcp.rs"); }

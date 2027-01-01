@@ -151,3 +151,6 @@ fn poll_cancel() -> bool {
 
 #[path = "../../kernel/src/drivers/intel_lan.rs"]
 pub mod intel_lan;
+
+#[path = "../../kernel/src/random.rs"]
+pub mod random;

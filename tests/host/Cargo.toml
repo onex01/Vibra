@@ -30,3 +30,7 @@ path = "../net_ip.rs"
 [[test]]
 name = "vibra_script"
 path = "../vibra_script.rs"
+
+[[test]]
+name = "net_tcp_server"
+path = "../net_tcp_server.rs"
